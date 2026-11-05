@@ -157,6 +157,12 @@ impl Buffer {
         self.inner.len()
     }
 
+    /// Returns the maximum length that may be published via `publish_read_len`.
+    #[inline]
+    pub(crate) fn max_publish_len(&self) -> usize {
+        self.max_publish_len
+    }
+
     /// Returns whether the buffer contains no bytes.
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
@@ -266,10 +272,10 @@ impl Clone for Buffer {
 
 impl From<Vec<u8>> for Buffer {
     fn from(inner: Vec<u8>) -> Self {
-        let len = inner.len();
+        let cap = inner.capacity();
         Self {
             inner: ManuallyDrop::new(inner),
-            max_publish_len: len,
+            max_publish_len: cap,
         }
     }
 }

@@ -1300,11 +1300,12 @@ impl IoProvider for MioBackend {
                             // SAFETY: `as_mut_ptr` + `capacity()` describe exactly
                             // the allocation. libc::read writes at most that many
                             // bytes and never reads them.
+                            let max_read = buffer.max_publish_len().min(buffer.capacity());
                             let ret = unsafe {
                                 libc::read(
                                     effective_fd,
                                     buffer.as_mut_ptr() as *mut libc::c_void,
-                                    buffer.capacity(),
+                                    max_read,
                                 )
                             };
                             if ret < 0 {
