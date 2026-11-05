@@ -40,9 +40,11 @@ impl PipePair {
         let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
         assert_eq!(rc, 0, "pipe creation failed");
         // SAFETY: pipe(2) returned two valid, distinct, exclusively owned fds.
-        Self {
-            read_end: unsafe { OwnedFd::from_raw_fd(fds[0]) },
-            write_end: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+        unsafe {
+            Self {
+                read_end: OwnedFd::from_raw_fd(fds[0]),
+                write_end: OwnedFd::from_raw_fd(fds[1]),
+            }
         }
     }
 }
@@ -52,6 +54,8 @@ impl PipePair {
 // SAFETY: the caller owns the lifecycle of the queried fd number for the
 // duration of the call; F_GETFD is a pure query.
 fn fd_is_open(raw_fd: i32) -> bool {
+    // SAFETY: the caller owns the lifecycle of the queried fd number for the
+    // duration of the call; F_GETFD is a pure query.
     unsafe { libc::fcntl(raw_fd, libc::F_GETFD) != -1 }
 }
 

@@ -3115,12 +3115,18 @@ impl MultiCoreRuntime {
         F: Future<Output = ()> + Send + 'static,
     {
         let _admission = self.begin_admission()?;
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let is_worker = current_core_id().is_some();
+        let (reply_tx, reply_rx) = if is_worker {
+            (None, None)
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (Some(tx), Some(rx))
+        };
         // Send task to selected core
         let message = CoreMessage::Task {
             id: task_id,
             future: Box::pin(DetachedTaskFuture::new(future)),
-            reply: Some(reply_tx),
+            reply: reply_tx,
         };
 
         match self.core_senders[core_id].try_send(message) {
@@ -3138,7 +3144,9 @@ impl MultiCoreRuntime {
         }
 
         tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
-        self.await_task_admission(reply_rx)?;
+        if let Some(reply_rx) = reply_rx {
+            self.await_task_admission(reply_rx)?;
+        }
         Ok(task_id)
     }
 
@@ -3160,9 +3168,12 @@ impl MultiCoreRuntime {
     fn spawn_on_any_core(
         &self,
         start_core: usize,
-        mut future: Pin<Box<dyn Future<Output = ()> + Send>>,
+        future: Pin<Box<dyn Future<Output = ()> + Send>>,
     ) -> Result<TaskId> {
         let _admission = self.begin_admission()?;
+        let is_worker = current_core_id().is_some();
+        let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
+            Box::pin(DetachedTaskFuture::new(future));
         let mut disconnected = 0usize;
 
         for offset in 0..self.num_cores {
@@ -3179,16 +3190,23 @@ impl MultiCoreRuntime {
                 }
             }
             let task_id = self.next_task_id_for_core(core_id)?;
-            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            let (reply_tx, reply_rx) = if is_worker {
+                (None, None)
+            } else {
+                let (tx, rx) = std::sync::mpsc::channel();
+                (Some(tx), Some(rx))
+            };
             let message = CoreMessage::Task {
                 id: task_id,
-                future: Box::pin(DetachedTaskFuture::new(future)),
-                reply: Some(reply_tx),
+                future,
+                reply: reply_tx,
             };
             match self.core_senders[core_id].try_send(message) {
                 Ok(()) => {
                     self.notify_core(core_id);
-                    self.await_task_admission(reply_rx)?;
+                    if let Some(reply_rx) = reply_rx {
+                        self.await_task_admission(reply_rx)?;
+                    }
                     return Ok(task_id);
                 }
                 Err(TrySendError::Full(CoreMessage::Task {
@@ -3224,26 +3242,36 @@ impl MultiCoreRuntime {
     async fn send_task_with_backpressure_any(
         &self,
         start_core: usize,
-        mut future: Pin<Box<dyn Future<Output = ()> + Send>>,
+        future: Pin<Box<dyn Future<Output = ()> + Send>>,
         timeout: Duration,
     ) -> Result<TaskId> {
         let _admission = self.begin_admission()?;
+        let is_worker = current_core_id().is_some();
+        let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
+            Box::pin(DetachedTaskFuture::new(future));
         let deadline = Instant::now() + timeout;
 
         loop {
             for offset in 0..self.num_cores {
                 let core_id = (start_core + offset) % self.num_cores;
                 let task_id = self.next_task_id_for_core(core_id)?;
-                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                let (reply_tx, reply_rx) = if is_worker {
+                    (None, None)
+                } else {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    (Some(tx), Some(rx))
+                };
                 let message = CoreMessage::Task {
                     id: task_id,
-                    future: Box::pin(DetachedTaskFuture::new(future)),
-                    reply: Some(reply_tx),
+                    future,
+                    reply: reply_tx,
                 };
                 match self.core_senders[core_id].try_send(message) {
                     Ok(()) => {
                         self.notify_core(core_id);
-                        self.await_task_admission(reply_rx)?;
+                        if let Some(reply_rx) = reply_rx {
+                            self.await_task_admission(reply_rx)?;
+                        }
                         tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
                         return Ok(task_id);
                     }
@@ -3279,23 +3307,33 @@ impl MultiCoreRuntime {
         &self,
         core_id: usize,
         task_id: TaskId,
-        mut future: Pin<Box<dyn Future<Output = ()> + Send>>,
+        future: Pin<Box<dyn Future<Output = ()> + Send>>,
         timeout: Duration,
     ) -> Result<TaskId> {
         let _admission = self.begin_admission()?;
+        let is_worker = current_core_id().is_some();
+        let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
+            Box::pin(DetachedTaskFuture::new(future));
         let deadline = Instant::now() + timeout;
 
         loop {
-            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            let (reply_tx, reply_rx) = if is_worker {
+                (None, None)
+            } else {
+                let (tx, rx) = std::sync::mpsc::channel();
+                (Some(tx), Some(rx))
+            };
             let message = CoreMessage::Task {
                 id: task_id,
-                future: Box::pin(DetachedTaskFuture::new(future)),
-                reply: Some(reply_tx),
+                future,
+                reply: reply_tx,
             };
             match self.core_senders[core_id].try_send(message) {
                 Ok(()) => {
                     self.notify_core(core_id);
-                    self.await_task_admission(reply_rx)?;
+                    if let Some(reply_rx) = reply_rx {
+                        self.await_task_admission(reply_rx)?;
+                    }
                     tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
                     return Ok(task_id);
                 }

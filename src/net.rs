@@ -53,60 +53,94 @@ impl AsyncTcpListener {
     }
 
     pub async fn accept(&mut self) -> io::Result<(AsyncTcpStream, Option<SocketAddr>)> {
-        if self.accept_token.is_none() {
-            match self.inner.accept() {
-                Ok((stream, addr)) => {
-                    let async_stream = AsyncTcpStream::new(stream)?;
-                    return Ok((async_stream, Some(addr)));
+        loop {
+            if self.accept_token.is_none() {
+                match self.inner.accept() {
+                    Ok((stream, addr)) => match AsyncTcpStream::new(stream) {
+                        Ok(async_stream) => return Ok((async_stream, Some(addr))),
+                        Err(err) if is_transient_stream_setup_error(&err) => {
+                            tracing::trace!(
+                                "Discarding accepted stream failed during synchronous setup: {err}"
+                            );
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    },
+                    Err(err) if is_wouldblock(&err) => {}
+                    Err(err) if is_transient_accept_error(&err) => {
+                        tracing::trace!("Discarding transient synchronous accept error: {err}");
+                        continue;
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) if is_wouldblock(&err) => {}
-                Err(err) => return Err(err),
             }
-        }
-        let token = match self.accept_token {
-            Some(token) => token,
-            None => {
-                let op = crate::io::Op::Accept {
-                    fd: self.inner.as_raw_fd(),
-                };
-                let token =
-                    with_io_state(|state| state.io_backend.submit(op)).map_err(io::Error::from)?;
-                self.accept_token = Some(token);
-                token
+            let token = match self.accept_token {
+                Some(token) => token,
+                None => {
+                    let op = crate::io::Op::Accept {
+                        fd: self.inner.as_raw_fd(),
+                    };
+                    let token = with_io_state(|state| state.io_backend.submit(op))
+                        .map_err(io::Error::from)?;
+                    self.accept_token = Some(token);
+                    token
+                }
+            };
+            let result = await_accept(&mut self.accept_token, token).await;
+            let (supports_multishot, streams_nonblocking) = with_io_state(|state| {
+                (
+                    state.io_backend.supports_multishot_accept(),
+                    state.io_backend.accepted_streams_are_nonblocking(),
+                )
+            });
+            if !supports_multishot {
+                self.accept_token = None;
             }
-        };
-        let result = await_accept(&mut self.accept_token, token).await;
-        let (supports_multishot, streams_nonblocking) = with_io_state(|state| {
-            (
-                state.io_backend.supports_multishot_accept(),
-                state.io_backend.accepted_streams_are_nonblocking(),
-            )
-        });
-        if !supports_multishot {
-            self.accept_token = None;
-        }
-        // Terminal CQE/error disarms multishot operation.  Do not retain a
-        // dead token and wait forever on the next accept call; next call will
-        // issue a fresh operation (or use the synchronous fallback).
-        if result.is_err() {
-            self.accept_token = None;
-        }
-        match result? {
-            crate::io::CompletionKind::Accept { fd, addr } => {
-                // `CompletionKind::Accept` owns the descriptor until this
-                // conversion; TcpStream takes ownership exactly once.
-                let stream = std::net::TcpStream::from(fd);
-                let async_stream = if streams_nonblocking {
-                    AsyncTcpStream::from_nonblocking(stream)?
-                } else {
-                    AsyncTcpStream::new(stream)?
-                };
-                Ok((async_stream, addr))
+            // Terminal CQE/error disarms multishot operation.  Do not retain a
+            // dead token and wait forever on the next accept call; next call will
+            // issue a fresh operation (or use the synchronous fallback).
+            if result.is_err() {
+                self.accept_token = None;
             }
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Unexpected completion: {other:?}"),
-            )),
+            let completion = match result {
+                Ok(comp) => comp,
+                Err(err) => {
+                    let io_err = io::Error::from(err);
+                    if is_transient_accept_error(&io_err) {
+                        tracing::trace!("Discarding transient async accept error: {io_err}");
+                        continue;
+                    }
+                    return Err(io_err);
+                }
+            };
+            match completion {
+                crate::io::CompletionKind::Accept { fd, addr } => {
+                    // `CompletionKind::Accept` owns the descriptor until this
+                    // conversion; TcpStream takes ownership exactly once.
+                    let stream = std::net::TcpStream::from(fd);
+                    let async_stream = if streams_nonblocking {
+                        AsyncTcpStream::from_nonblocking(stream)
+                    } else {
+                        AsyncTcpStream::new(stream)
+                    };
+                    match async_stream {
+                        Ok(s) => return Ok((s, addr)),
+                        Err(err) if is_transient_stream_setup_error(&err) => {
+                            tracing::trace!(
+                                "Discarding accepted stream failed during async setup: {err}"
+                            );
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Unexpected completion: {other:?}"),
+                    ));
+                }
+            }
         }
     }
 
@@ -1609,6 +1643,36 @@ fn is_wouldblock(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::WouldBlock
         || err.raw_os_error() == Some(libc::EAGAIN)
         || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
+#[inline]
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+    ) || matches!(
+        err.raw_os_error(),
+        Some(libc::ECONNABORTED) | Some(libc::ECONNRESET) | Some(libc::EINTR) | Some(libc::EPROTO)
+    )
+}
+
+#[inline]
+fn is_transient_stream_setup_error(err: &io::Error) -> bool {
+    is_transient_accept_error(err)
+        || matches!(
+            err.kind(),
+            io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidInput
+        )
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL)
+                | Some(libc::ENOTCONN)
+                | Some(libc::EPIPE)
+                | Some(libc::ECONNRESET)
+                | Some(libc::ECONNABORTED)
+        )
 }
 
 /// Termination results a multishot arm may post that must NOT fail

@@ -513,6 +513,7 @@ impl CpuIoState {
         // We must recycle the slot index immediately instead of leaving it marked `discarded = true`
         // waiting for a terminal CQE that will never arrive.
         if !self.io_backend.uses_completion_io() && cancel_requested {
+            // SAFETY: slots is exclusive to this CpuCore thread.
             if let Some(slot) = unsafe { Self::live_slot(slots, token) } {
                 slot.token_id = 0;
                 slot.waker = None;

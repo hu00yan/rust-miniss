@@ -977,8 +977,9 @@ impl UringBackend {
     /// its previous operation reached terminal completion and its cpu-side
     /// slot was fully consumed.
     fn allocate_io_token(&self) -> Result<IoToken, IoError> {
-        // SAFETY: `free_io_slots` and `io_slot_generations` are shard-local; submit runs on the owner thread.
+        // SAFETY: `io_slot_generations` is shard-local; submit runs on the owner thread.
         let generations = unsafe { &mut *self.io_slot_generations.get() };
+        // SAFETY: `free_io_slots` is shard-local; submit runs on the owner thread.
         let free = unsafe { &mut *self.free_io_slots.get() };
         if let Some(id) = free.pop() {
             let slot = (id & 0xffff_ffff) as usize;
@@ -2290,6 +2291,7 @@ impl IoProvider for UringBackend {
             return;
         }
         generations[slot] = 0;
+        // SAFETY: `free_io_slots` is shard-local and accessed on the owner thread.
         unsafe { &mut *self.free_io_slots.get() }.push(Self::recycled_token_id(token));
     }
 

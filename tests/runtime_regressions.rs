@@ -948,3 +948,72 @@ mod borrowed_repoll_tests {
         assert_eq!(io_state.io_backend.retained_descriptor_count(), 0);
     }
 }
+
+#[test]
+fn multicore_worker_cross_core_spawn_does_not_deadlock() {
+    let runtime = MultiCoreRuntime::new(Some(3)).expect("create 3-core runtime");
+    let guard = RuntimeGuard::new(Arc::clone(&runtime));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let rt = Arc::clone(&runtime);
+
+    // Core 0 spawns task on Core 1, which spawns task on Core 2, which spawns task on Core 0.
+    // Worker-to-worker dispatches must be non-blocking and never circular-deadlock.
+    runtime
+        .spawn_on(0, async move {
+            let rt1 = Arc::clone(&rt);
+            rt.spawn_on(1, async move {
+                let rt2 = Arc::clone(&rt1);
+                rt1.spawn_on(2, async move {
+                    rt2.spawn_on(0, async move {
+                        let _ = done_tx.send(());
+                    })
+                    .expect("spawn on 0");
+                })
+                .expect("spawn on 2");
+            })
+            .expect("spawn on 1");
+        })
+        .expect("spawn on 0");
+
+    let received = done_rx.recv_timeout(Duration::from_millis(500));
+    assert!(received.is_ok(), "circular cross-core spawn deadlocked");
+
+    guard.finish();
+}
+
+#[test]
+fn accept_transient_client_rst_does_not_break_listener() {
+    use socket2::Socket;
+    use std::io::Write;
+    use std::net::SocketAddr;
+
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let mut listener =
+            rust_miniss::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .unwrap();
+        let server_addr = listener.local_addr().unwrap();
+
+        // 1. Transient aborts: 5 clients connect, set SO_LINGER(0) and abort before accept().
+        // On Darwin / Linux, embryonic sockets with RST queued are placed in the backlog.
+        // The listener's accept loop must absorb the transient aborts without failing.
+        for _ in 0..5 {
+            let sock = std::net::TcpStream::connect(server_addr).expect("connect rst");
+            let s = Socket::from(sock);
+            s.set_linger(Some(Duration::ZERO)).expect("set linger");
+            drop(s);
+        }
+
+        // 2. Legitimate client connects and sends payload.
+        let mut client = std::net::TcpStream::connect(server_addr).expect("connect client");
+        client.write_all(b"PING").expect("client write");
+
+        let (server_stream, _) = listener.accept().await.expect("accept probe");
+        let (n, buf) = server_stream
+            .read_rent(rust_miniss::Buffer::with_capacity(32))
+            .await
+            .expect("read probe");
+        assert_eq!(&buf[..n], b"PING");
+    });
+}
