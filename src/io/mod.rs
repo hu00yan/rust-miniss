@@ -28,10 +28,8 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::io;
-use std::os::fd::{AsRawFd as StdAsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::io::RawFd;
-use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -77,134 +75,17 @@ pub trait AsRawFd {
 ///
 /// `0` = unprobed, `1` = socket, `2` = not a socket. Every lease of a
 /// registered descriptor shares one cell, so the kernel only has to be asked
-/// once per descriptor lifetime. The cell dies with the descriptor's `Arc`,
-/// so a cached class can never outlive the fd it was probed on and cannot
-/// alias a reused descriptor number.
-pub(crate) const DESCRIPTOR_CLASS_UNKNOWN: u8 = 0;
-pub(crate) const DESCRIPTOR_CLASS_SOCKET: u8 = 1;
-pub(crate) const DESCRIPTOR_CLASS_NOT_SOCKET: u8 = 2;
+pub use crate::lease::{
+    desc_state, DescriptorClosed, DescriptorInFlight, DescriptorOpen, DescriptorQuarantined,
+    DescriptorState, DESCRIPTOR_CLASS_NOT_SOCKET, DESCRIPTOR_CLASS_SOCKET,
+    DESCRIPTOR_CLASS_UNKNOWN,
+};
 
-#[doc(hidden)]
-pub struct RegisteredDescriptor {
-    fd: Arc<OwnedFd>,
-    class: Arc<std::sync::atomic::AtomicU8>,
-}
+/// Primary registered descriptor holding ownership of a socket or file.
+pub type RegisteredDescriptor = crate::lease::DescriptorLease<DescriptorOpen>;
 
-impl std::fmt::Debug for RegisteredDescriptor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RegisteredDescriptor")
-            .field("fd", &self.fd.as_raw_fd())
-            .finish_non_exhaustive()
-    }
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct DescriptorLease {
-    fd: Arc<OwnedFd>,
-    class: Arc<std::sync::atomic::AtomicU8>,
-}
-
-#[allow(dead_code)]
-impl RegisteredDescriptor {
-    /// Transfer an already-owned descriptor into operation-safe ownership.
-    pub(crate) fn from_owned(owned: OwnedFd) -> Self {
-        Self {
-            fd: Arc::new(owned),
-            class: Arc::new(std::sync::atomic::AtomicU8::new(DESCRIPTOR_CLASS_UNKNOWN)),
-        }
-    }
-
-    /// Import one descriptor identity into shard-local ownership.
-    pub fn acquire(fd: RawFd) -> io::Result<Self> {
-        // SAFETY: dup returns a fresh descriptor owned by this call on
-        // success; OwnedFd takes ownership exactly once.
-        let duplicate = unsafe { libc::dup(fd) };
-        if duplicate < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: duplicate is newly created and exclusively owned here.
-        let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
-        Ok(Self::from_owned(owned))
-    }
-
-    /// Create one operation-local lease without another descriptor syscall.
-    #[inline]
-    pub fn lease(&self) -> DescriptorLease {
-        DescriptorLease {
-            fd: Arc::clone(&self.fd),
-            class: Arc::clone(&self.class),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-
-    /// Transfer the descriptor to a raw-fd caller. If a kernel operation still
-    /// owns a lease, return a duplicate and let the original live to terminal
-    /// completion; otherwise transfer the original identity without a syscall.
-    pub(crate) fn into_raw_fd(self) -> io::Result<RawFd> {
-        match Arc::try_unwrap(self.fd) {
-            Ok(owned) => Ok(owned.into_raw_fd()),
-            Err(shared) => {
-                // SAFETY: dup creates a new descriptor owned by the caller.
-                let duplicate = unsafe { libc::dup(shared.as_raw_fd()) };
-                if duplicate < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(duplicate)
-                }
-            }
-        }
-    }
-}
-
-#[allow(dead_code)]
-impl DescriptorLease {
-    /// Duplicate `fd`, acquiring ownership before an SQE is queued.
-    pub fn acquire(fd: RawFd) -> io::Result<Self> {
-        RegisteredDescriptor::acquire(fd).map(|registered| registered.lease())
-    }
-
-    /// Create another operation-local lease without duplicating the descriptor.
-    #[inline]
-    pub fn lease(&self) -> Self {
-        Self {
-            fd: Arc::clone(&self.fd),
-            class: Arc::clone(&self.class),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-
-    /// Cached socket classification for this descriptor identity, if probed.
-    /// Only the owner thread probes and stores; relaxed ordering is enough
-    /// because a stale "unprobed" answer merely repeats the probe.
-    pub(crate) fn socket_class(&self) -> Option<bool> {
-        match self.class.load(std::sync::atomic::Ordering::Relaxed) {
-            DESCRIPTOR_CLASS_SOCKET => Some(true),
-            DESCRIPTOR_CLASS_NOT_SOCKET => Some(false),
-            _ => None,
-        }
-    }
-
-    /// Publish a probe result to every lease of this descriptor.
-    pub(crate) fn store_socket_class(&self, is_socket: bool) {
-        let class = if is_socket {
-            DESCRIPTOR_CLASS_SOCKET
-        } else {
-            DESCRIPTOR_CLASS_NOT_SOCKET
-        };
-        self.class
-            .store(class, std::sync::atomic::Ordering::Relaxed);
-    }
-}
+/// In-flight operation lease passed into driver submission.
+pub type DescriptorLease = crate::lease::DescriptorLease<DescriptorInFlight>;
 
 #[cfg(all(test, unix))]
 mod descriptor_lease_tests {

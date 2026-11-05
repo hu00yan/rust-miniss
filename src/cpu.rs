@@ -512,18 +512,16 @@ impl CpuIoState {
         // Therefore, if cancel succeeded on a non-completion backend, the op is retired immediately.
         // We must recycle the slot index immediately instead of leaving it marked `discarded = true`
         // waiting for a terminal CQE that will never arrive.
-        if !self.io_backend.uses_completion_io() {
-            if cancel_requested {
-                if let Some(slot) = unsafe { Self::live_slot(slots, token) } {
-                    slot.token_id = 0;
-                    slot.waker = None;
-                    slot.completed = None;
-                    slot.pending_task = None;
-                    slot.discarded = false;
-                }
-                self.io_backend.recycle_io_slot(token);
-                return;
+        if !self.io_backend.uses_completion_io() && cancel_requested {
+            if let Some(slot) = unsafe { Self::live_slot(slots, token) } {
+                slot.token_id = 0;
+                slot.waker = None;
+                slot.completed = None;
+                slot.pending_task = None;
+                slot.discarded = false;
             }
+            self.io_backend.recycle_io_slot(token);
+            return;
         }
 
         // Even if the future was dropped before its first poll (so `live_slot` was None),
@@ -1347,16 +1345,18 @@ mod tests {
         (generation << 32) | slot
     }
 
-    fn adversarial_state_with_completion(
-        cancel_consumes_terminal: bool,
-        uses_completion_io: bool,
-    ) -> (
+    type AdversarialStateHandles = (
         CpuIoState,
         std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
         std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
         std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
         std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-    ) {
+    );
+
+    fn adversarial_state_with_completion(
+        cancel_consumes_terminal: bool,
+        uses_completion_io: bool,
+    ) -> AdversarialStateHandles {
         let recycled = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let cancels = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let discards = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -1373,25 +1373,11 @@ mod tests {
         (state, terminal_tokens, recycled, cancels, discards)
     }
 
-    fn adversarial_state(
-        cancel_consumes_terminal: bool,
-    ) -> (
-        CpuIoState,
-        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-    ) {
+    fn adversarial_state(cancel_consumes_terminal: bool) -> AdversarialStateHandles {
         adversarial_state_with_completion(cancel_consumes_terminal, true)
     }
 
-    fn adversarial_readiness_state() -> (
-        CpuIoState,
-        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
-    ) {
+    fn adversarial_readiness_state() -> AdversarialStateHandles {
         adversarial_state_with_completion(false, false)
     }
 

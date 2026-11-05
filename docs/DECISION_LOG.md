@@ -232,3 +232,31 @@ ccaf11b → 3 条命令（docs-audit、check-backends、test-regular）；脚本
 - 若租约状态机 Phase 2 完成且已将 `src/net.rs`、`src/io/uring.rs`、`src/io/mod.rs` 等遗留原语完全替换，并通过所有端到端集成测试，则按计划整体变基合入主线；
 - 若自派发直接本地分发破坏了跨核负载公平性或产生新的递归深度问题，需引入分片本地延迟分发队列。
 
+## 2026-11-05 线性租约状态机（RentLease / DescriptorLease）接入生产与隔离安全闭环
+
+**选择了什么：**
+1. 完整实现线性类型状态机并替换遗留驱动原语：
+   - 内存租约 `RentLease<B, State>`：类型状态 `Unsubmitted`（完全独占读写）→ `Submitted`（编译期封锁切片访问与变形）→ `Quarantined`（撤销后隔离）→ `Returned`（终态回收）。在 `AsyncTcpStream` 接入 `read_rent_lease` / `write_rent_lease`，原 `read_rent` / `write_rent` 无缝运行在状态机之上；
+   - 描述符租约 `DescriptorLease<State>`：类型状态 `DescriptorOpen`（原 `RegisteredDescriptor`）→ `DescriptorInFlight`（原 `DescriptorLease`）→ `DescriptorQuarantined` → `DescriptorClosed`。在 `src/io/mod.rs` 将遗留 `RegisteredDescriptor` 与 `DescriptorLease` 全面收敛为 `DescriptorLease<DescriptorOpen>` 与 `DescriptorLease<DescriptorInFlight>`，在 `UringBackend` 与 `MioBackend` 释放端显式执行 `.complete()` 线性终态推进；
+2. 隔离池（Quarantine）安全闭环：
+   - 解决 Phase 1 隔离池无界盲目回收漏洞（攻防探针 #1-#5）：为隔离条目绑定 `IoToken` 与 `terminal_confirmed` 标记；
+   - `reclaim_buffer_quarantine` / `reclaim_descriptor_quarantine` 与 `drain_*` 严格拒绝回收或暴露未确认终态完成（CQE 未到）的在途资源，返回 0 并累计 `premature_reclaims_detected`；
+   - 描述符在隔离期间维持 OS fd 开启，彻底封死数值 fd 复用劫持（Finding #43）；终态 CQE 到达或驱动退出确认时，才允许安全释放 fd 与内存；
+   - 修复 `Buffer::recycle_vec` 在线程局部存储注销期间因 `BUFFER_POOL.with` 引发的 `cannot access TLS during destruction` 崩溃，改为 `try_with`。
+
+**拒绝了什么：**
+- 拒绝在在途 I/O 未确认完成时允许盲目清空隔离池（消除此前“文档契约无代码断言”的 BROKEN 状态）；
+- 拒绝维持 `RegisteredDescriptor` 与 `DescriptorLease` 两套非类型化结构并存；
+- 拒绝直接在 `DescriptorInFlight` 析构时无条件隔离（避免普通短连接正常释放时将 fd 泄漏进隔离池导致引用泄露）。
+
+**证据：**
+- `tests/lease_adversarial.rs` 10 项攻防对抗测试全绿（通过率 10/10，原 BROKEN 判定全部转为 HELD）；
+- `tests/buffer_pool_attacks.rs`（4/4）、`tests/runtime_regressions.rs`（12/12）、`tests/multicore_tests.rs`（44/44）全绿；
+- `cargo test --doc lease` 6 项文档测试全绿（含 3 项状态权限阻止与 3 项关闭态方法缺失 compile_fail 断言）；
+- `just fast` **exit 0**（191 lib 测试 + 6 纯 CPU 性质模型，Tier 1 负清单与 arch-audit 0 违规）；
+- `just check-backends` 与 `just docs-audit` 通过；
+- `cargo clippy --all-targets -- -D warnings` 0 警告 0 错误。
+
+**推翻条件：**
+- 若生产端在途租约状态机导致吞吐相比同机 baseline 产生 >2% 不可归因回退，需分析慢路径对象开销并收敛 PhantomData 布局。
+

@@ -372,7 +372,8 @@ impl MioBackend {
         if tables.pending_ops[slot].take().is_some() {
             self.ledger.op_released();
         }
-        if tables.descriptor_leases[slot].take().is_some() {
+        if let Some(lease) = tables.descriptor_leases[slot].take() {
+            let _ = lease.complete();
             self.ledger.lease_released();
         }
         tables.descriptor_lease_tokens[slot] = None;

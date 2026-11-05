@@ -97,6 +97,13 @@ rules:
       - {platform: any, backend: host, cmd: "cargo test --all-features --test tls_tests -- --test-threads=1"}
       - {platform: linux, backend: epoll, cmd: "cargo test --all-features --test tls_tests -- --test-threads=1"}
 
+  # ── 租约状态机 / 线性类型状态架构 ──────────────────────────────
+  - match: ["src/lease.rs", "tests/lease_adversarial.rs"]
+    comment: "租约状态机与对抗测试:lease_adversarial + buffer_pool_attacks"
+    legs:
+      - {platform: any, backend: host, cmd: "cargo test --test lease_adversarial --test buffer_pool_attacks -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test lease_adversarial --test buffer_pool_attacks -- --test-threads=1"}
+
   # ── gRPC / Tonic / Tower 适配面 ─────────────────────────────
   - match: ["src/grpc.rs", "tests/tonic_grpc.rs", "tests/microservice_ux_test.rs"]
     comment: "Tonic gRPC + Shard-local Tower 集成套件(单核/多核 SO_REUSEPORT 与 DST 故障注入)"

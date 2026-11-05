@@ -36,7 +36,7 @@ impl Buffer {
         if vec.capacity() > MAX_RECYCLED_CAPACITY {
             return;
         }
-        BUFFER_POOL.with(|pool| {
+        let _ = BUFFER_POOL.try_with(|pool| {
             // SAFETY: BUFFER_POOL is thread-local. Runtime accesses it only
             // from owning worker thread, so no concurrent aliases exist.
             unsafe {
@@ -49,25 +49,28 @@ impl Buffer {
     }
 
     fn acquire_vec(capacity: usize) -> Option<Vec<u8>> {
-        BUFFER_POOL.with(|pool| {
-            // SAFETY: BUFFER_POOL is thread-local. Runtime accesses it only
-            // from owning worker thread, so no concurrent aliases exist.
-            unsafe {
-                let pool = &mut *pool.get();
-                // Take the most recently recycled buffer (hot in cache).
-                // If it's not large enough, just skip — heap alloc is fine.
-                let buf = pool.pop()?;
-                if buf.capacity() >= capacity {
-                    Some(buf)
-                } else {
-                    // Return smaller buffer for reuse at its own capacity.
-                    if buf.capacity() >= 64 && pool.len() < POOL_CAPACITY {
-                        pool.push(buf);
+        BUFFER_POOL
+            .try_with(|pool| {
+                // SAFETY: BUFFER_POOL is thread-local. Runtime accesses it only
+                // from owning worker thread, so no concurrent aliases exist.
+                unsafe {
+                    let pool = &mut *pool.get();
+                    // Take the most recently recycled buffer (hot in cache).
+                    // If it's not large enough, just skip — heap alloc is fine.
+                    let buf = pool.pop()?;
+                    if buf.capacity() >= capacity {
+                        Some(buf)
+                    } else {
+                        // Return smaller buffer for reuse at its own capacity.
+                        if buf.capacity() >= 64 && pool.len() < POOL_CAPACITY {
+                            pool.push(buf);
+                        }
+                        None
                     }
-                    None
                 }
-            }
-        })
+            })
+            .ok()
+            .flatten()
     }
 
     /// Creates a buffer with zeroed contents of the requested length.

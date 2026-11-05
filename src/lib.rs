@@ -52,6 +52,7 @@ pub mod fs;
 pub mod http;
 pub mod hyper_rt;
 pub mod io;
+pub mod lease;
 pub mod metrics;
 pub mod multicore;
 pub mod net;
@@ -73,6 +74,10 @@ pub use hyper_rt::{MinissHyperExecutor, MinissHyperTimer};
 pub use io::{
     CompletionKind, DefaultEventLoopDriver, EventLoopDriver, IoContext, IoError, IoProvider,
     IoToken, NoopIoProvider, Op, ResourceBalanceSnapshot, SimulatedLoopDriver,
+};
+pub use lease::{
+    DescriptorClosed, DescriptorInFlight, DescriptorLease, DescriptorOpen, DescriptorQuarantined,
+    DescriptorState, Quarantined, RentLease, RentState, Returned, Submitted, Unsubmitted,
 };
 pub use metrics::{MetricsError, MetricsView};
 pub use multicore::{

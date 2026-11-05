@@ -440,7 +440,8 @@ impl UringBackend {
         if let Some(lease) = leases.get_mut(idx) {
             // Release side of the lease ledger: counted exactly when the
             // table entry is removed.
-            if lease.take().is_some() {
+            if let Some(lease) = lease.take() {
+                let _ = lease.complete();
                 self.ledger.lease_released();
             }
         }

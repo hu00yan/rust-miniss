@@ -38,6 +38,7 @@ tarpaulin-report.html
 .scratch/
 .agent-scratch/
 .serena/
+.mimosa/
 *.data.old
 
 # Debug tools (local only)
