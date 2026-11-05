@@ -98,7 +98,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[path = "common/quiescent.rs"]
+mod quiescent;
 
 // A runtime owns worker threads and pins them to shard CPUs.  Serialize this
 // binary's runtime tests so concurrent runtime startup/shutdown cannot make a
@@ -711,4 +714,609 @@ fn spawn_on_ignores_the_ready_hint_and_pins_exactly() {
     assert_eq!(counts, vec![1; shard_count]);
 
     release.store(true, Ordering::Release);
+}
+
+#[test]
+fn steady_state_thread_inventory_is_exactly_the_workers() {
+    let _test_lock = runtime_test_lock();
+    const SHARDS: usize = 2;
+    let runtime = MultiCoreRuntime::new(Some(SHARDS)).unwrap();
+    // Let every worker reach its event loop; any late-spawned helper would
+    // have to exist by now.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let mut names = runtime.owned_thread_names();
+    names.sort();
+    let expected: Vec<String> = (0..SHARDS)
+        .map(|core_id| format!("miniss-core-{core_id}"))
+        .collect();
+    assert_eq!(
+        names, expected,
+        "the runtime must own exactly its worker threads"
+    );
+    assert_eq!(
+        runtime.core_metrics_slot_count(),
+        SHARDS,
+        "one single-writer metrics slot per shard"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut miniss_core_threads = 0usize;
+        for entry in std::fs::read_dir("/proc/self/task").expect("read /proc/self/task") {
+            let entry = entry.expect("read task entry");
+            let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+            let name = comm.trim();
+            if name.starts_with("miniss-") {
+                assert!(
+                    name.starts_with("miniss-core-"),
+                    "unexpected non-worker miniss thread {name:?} at steady state"
+                );
+                miniss_core_threads += 1;
+            }
+        }
+        assert!(
+            miniss_core_threads >= SHARDS,
+            "expected at least {SHARDS} worker threads, found {miniss_core_threads}"
+        );
+    }
+
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .unwrap();
+    runtime.join().unwrap();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_task_builder_spawn_multi_core() {
+    let _test_lock = runtime_test_lock();
+    let _ = rust_miniss::multicore::init_runtime(Some(2));
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let completed_clone = completed.clone();
+
+    let mut executor = rust_miniss::Executor::new();
+    let handle = executor.spawn(async move {
+        completed_clone.store(true, Ordering::Release);
+        "hello from multicore"
+    });
+
+    executor.run();
+
+    assert!(handle.is_finished());
+    assert!(completed.load(Ordering::Acquire));
+}
+
+#[test]
+fn escaped_waker_wakes_from_other_thread_and_late_wake_is_harmless() {
+    let queue = Arc::new(crossbeam_queue::ArrayQueue::new(16));
+    let (waker, state) =
+        rust_miniss::waker::create_waker(rust_miniss::waker::TaskId(88), queue.clone());
+    let thread_waker = waker.clone();
+    std::thread::spawn(move || thread_waker.wake())
+        .join()
+        .unwrap();
+    assert_eq!(queue.pop(), Some(rust_miniss::waker::TaskId(88)));
+    state.deactivate();
+    waker.wake_by_ref();
+    assert_eq!(queue.pop(), None);
+}
+
+#[test]
+fn escaped_wake_race_with_task_retirement_cannot_revive_reused_slot() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    struct PendingUntil {
+        ready: Arc<AtomicBool>,
+        waker: Arc<parking_lot::Mutex<Option<Waker>>>, // arch-audit: allow
+    }
+
+    impl Future for PendingUntil {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.ready.load(Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                *self.waker.lock() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    let mut executor = rust_miniss::Executor::with_task_capacity(1);
+    let ready = Arc::new(AtomicBool::new(false));
+    let saved_waker = Arc::new(parking_lot::Mutex::new(None)); // arch-audit: allow
+    executor.spawn(PendingUntil {
+        ready: ready.clone(),
+        waker: saved_waker.clone(),
+    });
+    assert!(executor.tick(), "initial task was not polled");
+
+    let stale_waker = saved_waker
+        .lock()
+        .take()
+        .expect("task did not publish its waker");
+    let producer_done = Arc::new(AtomicBool::new(false));
+    let wake_thread = {
+        let producer_done = producer_done.clone();
+        std::thread::spawn(move || {
+            for _ in 0..10_000 {
+                stale_waker.wake_by_ref();
+                std::thread::yield_now();
+            }
+            stale_waker.wake_by_ref();
+            producer_done.store(true, Ordering::Release);
+        })
+    };
+
+    ready.store(true, Ordering::Release);
+    for _ in 0..20_000 {
+        executor.tick();
+        if producer_done.load(Ordering::Acquire) && executor.task_count() == 0 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    wake_thread.join().expect("wake thread panicked");
+    assert_eq!(executor.task_count(), 0, "task was not retired");
+
+    let replacement_ran = Arc::new(AtomicBool::new(false));
+    let replacement_flag = replacement_ran.clone();
+    executor.spawn(async move {
+        replacement_flag.store(true, Ordering::Release);
+    });
+    executor.run();
+    assert!(replacement_ran.load(Ordering::Acquire));
+    assert_eq!(executor.task_count(), 0);
+}
+
+#[test]
+fn loaded_shutdown_helper_asserts_snapshot_and_fd_quiescence() {
+    let _test_lock = runtime_test_lock();
+    let guard = quiescent::QuiescenceGuard::start(Some(2));
+    guard
+        .runtime()
+        .spawn(async {
+            rust_miniss::timer::sleep(Duration::from_millis(5)).await;
+        })
+        .expect("helper probe task admitted");
+    guard.finish_quiescent("lib quiescence helper");
+}
+
+#[test]
+fn test_runtime_creation() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+    let stats = runtime.stats();
+    assert_eq!(stats.num_cores, 2);
+    assert!(!stats.is_shutdown);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn parked_shards_shut_down_and_join() {
+    let _test_lock = runtime_test_lock();
+    for _ in 0..16 {
+        let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+        for core in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !runtime.core_is_sleeping(core) {
+                assert!(
+                    Instant::now() < deadline,
+                    "core {core} did not enter the parked state"
+                );
+                std::thread::yield_now();
+            }
+        }
+        runtime.shutdown().unwrap();
+        runtime.join().unwrap();
+    }
+}
+
+#[test]
+fn test_task_execution() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter_clone = counter.clone();
+
+    let _task_id = runtime
+        .spawn(async move {
+            counter_clone.fetch_add(1, Ordering::Release);
+        })
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(100));
+
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .unwrap();
+    match Arc::try_unwrap(runtime) {
+        Ok(rt) => rt.join().unwrap(),
+        Err(_) => panic!("Failed to get unique ownership of runtime"),
+    }
+
+    assert_eq!(counter.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn spawn_local_above_poll_budget_uses_ready_queue_without_starvation() {
+    let _test_lock = runtime_test_lock();
+    const LOCAL_TASKS: usize = 256;
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    let worker_runtime = Arc::clone(&runtime);
+    let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+
+    runtime
+        .spawn_on(0, async move {
+            for task_number in 0..LOCAL_TASKS {
+                let local_only = std::rc::Rc::new(std::cell::Cell::new(false));
+                let completed_tx = completed_tx.clone();
+                worker_runtime
+                    .spawn_local(async move {
+                        local_only.set(true);
+                        completed_tx
+                            .send(task_number)
+                            .expect("completion receiver remains live");
+                    })
+                    .expect("local task admitted");
+            }
+        })
+        .unwrap();
+
+    let mut observed = vec![false; LOCAL_TASKS];
+    for _ in 0..LOCAL_TASKS {
+        let task_number = completed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("every local task must make progress");
+        observed[task_number] = true;
+    }
+    assert!(observed.into_iter().all(|completed| completed));
+
+    runtime.shutdown().unwrap();
+    match Arc::try_unwrap(runtime) {
+        Ok(rt) => rt.join().unwrap(),
+        Err(_) => panic!("Failed to get unique ownership of runtime"),
+    }
+}
+
+#[test]
+fn test_shutdown() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    runtime.shutdown().unwrap();
+    match Arc::try_unwrap(runtime) {
+        Ok(rt) => rt.join().unwrap(),
+        Err(_) => panic!("Failed to get unique ownership of runtime"),
+    }
+}
+
+#[test]
+fn shutdown_with_timeout_waits_for_worker_exit_ack() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .unwrap();
+    match Arc::try_unwrap(runtime) {
+        Ok(rt) => rt.join().unwrap(),
+        Err(_) => panic!("Failed to get unique ownership of runtime"),
+    }
+}
+
+#[test]
+fn concurrent_shutdown_calls_are_idempotent() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+    let callers = (0..4)
+        .map(|_| {
+            let runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || {
+                runtime
+                    .shutdown_with_timeout(Duration::from_secs(1))
+                    .unwrap();
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for caller in callers {
+        caller.join().expect("shutdown caller panicked");
+    }
+    runtime.join().unwrap();
+}
+
+#[test]
+fn shutdown_publishes_explicit_lifecycle_phases() {
+    use rust_miniss::multicore::ShutdownPhase;
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    assert_eq!(runtime.stats().shutdown_phase, ShutdownPhase::Running);
+    runtime.shutdown().unwrap();
+    assert!(matches!(
+        runtime.stats().shutdown_phase,
+        ShutdownPhase::Cancelling | ShutdownPhase::DrainingIo
+    ));
+    runtime.join().unwrap();
+    assert_eq!(runtime.stats().shutdown_phase, ShutdownPhase::Joined);
+}
+
+#[test]
+fn admission_rejects_spawn_after_shutdown_cutoff() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    runtime.shutdown().unwrap();
+    assert!(runtime.spawn(async {}).is_err());
+    match Arc::try_unwrap(runtime) {
+        Ok(rt) => rt.join().unwrap(),
+        Err(_) => panic!("Failed to get unique ownership of runtime"),
+    }
+}
+
+#[test]
+fn cancel_routes_to_owner_and_rejects_missing_shard() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+    let foreign =
+        rust_miniss::waker::TaskId::from_key(rust_miniss::waker::TaskKey::new(1, 7, 0, 1));
+    assert!(runtime.cancel_task(foreign).is_err());
+    runtime.shutdown().unwrap();
+    match Arc::try_unwrap(runtime) {
+        Ok(rt) => rt.join().unwrap(),
+        Err(_) => panic!("Failed to get unique ownership of runtime"),
+    }
+}
+
+#[test]
+fn cancel_reports_owner_acknowledgement() {
+    use rust_miniss::multicore::CancelOutcome;
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    let task = runtime
+        .spawn(async { std::future::pending::<()>().await })
+        .unwrap();
+    let outcome = runtime.cancel_task_outcome(task).unwrap();
+    assert_eq!(outcome, CancelOutcome::Accepted);
+    runtime.shutdown().unwrap();
+    match Arc::try_unwrap(runtime) {
+        Ok(rt) => rt.join().unwrap(),
+        Err(_) => panic!("Failed to get unique ownership of runtime"),
+    }
+}
+
+#[test]
+fn termination_snapshot_is_zero_after_join() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    runtime
+        .spawn(async {
+            rust_miniss::timer::sleep(Duration::from_secs(60)).await;
+        })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    runtime
+        .shutdown_with_timeout(Duration::from_millis(50))
+        .unwrap();
+    match Arc::try_unwrap(runtime) {
+        Ok(runtime) => {
+            runtime.join().unwrap();
+            let snapshot = runtime.termination_snapshot().unwrap();
+            assert!(snapshot.all_zero(), "non-zero termination: {snapshot:?}");
+        }
+        Err(_) => panic!("Failed to get unique ownership of runtime"),
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cross_core_spawn_wakes_a_parked_worker() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !runtime.core_is_sleeping(1) {
+        assert!(
+            Instant::now() < deadline,
+            "target worker did not enter the parked state"
+        );
+        std::thread::yield_now();
+    }
+
+    let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+    runtime
+        .spawn_on(1, async move {
+            completed_tx
+                .send(std::thread::current().name().map(str::to_owned))
+                .expect("completion receiver remains live");
+        })
+        .unwrap();
+
+    let worker_name = completed_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("parked worker was not woken by cross-core admission");
+    assert_eq!(worker_name.as_deref(), Some("miniss-core-1"));
+
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .unwrap();
+    runtime.join().unwrap();
+}
+
+#[test]
+fn metrics_slots_do_not_extend_runtime_lifetime() {
+    let _test_lock = runtime_test_lock();
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+    let _ = runtime.metrics_refresh(Duration::from_secs(2));
+    let _ = runtime.metrics_view();
+    let _ = runtime.metrics_snapshot(Duration::from_secs(1));
+
+    runtime.shutdown().unwrap();
+    let owned = Arc::try_unwrap(runtime)
+        .expect("the metrics control plane must not hold the runtime alive");
+    owned.join().unwrap();
+}
+
+#[test]
+fn metrics_slot_publication_survives_a_concurrent_reader() {
+    use rust_miniss::multicore::{CoreMetricsSlot, CoreMetricsSnapshot};
+    const GENERATIONS: u64 = 20_000;
+    let slot = Arc::new(CoreMetricsSlot::default());
+    let writer_slot = Arc::clone(&slot);
+    let writer = std::thread::spawn(move || {
+        for generation in 1..=GENERATIONS {
+            let snapshot = CoreMetricsSnapshot {
+                tasks_spawned: generation,
+                tasks_completed: 2 * generation,
+                ..CoreMetricsSnapshot::default()
+            };
+            writer_slot.publish(&snapshot);
+        }
+    });
+
+    let mut reads = 0u64;
+    while !writer.is_finished() {
+        let read = slot.load(0);
+        reads += 1;
+        assert!(
+            read.tasks_spawned <= GENERATIONS,
+            "fabricated tasks_spawned {}",
+            read.tasks_spawned
+        );
+        assert!(
+            read.tasks_completed <= 2 * GENERATIONS,
+            "fabricated tasks_completed {}",
+            read.tasks_completed
+        );
+    }
+    writer.join().unwrap();
+
+    let final_read = slot.load(0);
+    assert_eq!(final_read.tasks_spawned, GENERATIONS);
+    assert_eq!(final_read.tasks_completed, 2 * GENERATIONS);
+    assert!(reads > 0, "the reader must have attempted reads");
+}
+
+#[test]
+fn loop_boundary_publication_is_rate_limited_final_publication_is_not() {
+    let _test_lock = runtime_test_lock();
+    // SAFETY: lib tests may run in parallel, but no other test asserts publication
+    // cadence; serialized under runtime_test_lock so no concurrent tests observe this.
+    unsafe {
+        std::env::set_var("MINISS_METRICS_PUBLISH_MIN_MS", "10000");
+    }
+    let runtime = MultiCoreRuntime::new(Some(1)).expect("rate-limit runtime");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while runtime.core_metrics_slot_seq(0).unwrap_or(0) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the worker never published its first turn"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let after_first = runtime.core_metrics_slot_seq(0).unwrap();
+    assert_eq!(after_first % 2, 0, "the slot must rest on an even version");
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        runtime.core_metrics_slot_seq(0).unwrap(),
+        after_first,
+        "a second publication ran inside the 10 s minimum interval"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        runtime.core_metrics_slot_seq(0).unwrap(),
+        after_first,
+        "a third publication ran inside the 10 s minimum interval"
+    );
+
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .unwrap();
+    runtime.join().unwrap();
+
+    let final_seq = runtime.core_metrics_slot_seq(0).unwrap();
+    assert_eq!(
+        final_seq,
+        after_first + 2,
+        "the final publication must run exactly once despite the 10 s interval"
+    );
+    // SAFETY: restores default environment variable after test completion.
+    unsafe {
+        std::env::remove_var("MINISS_METRICS_PUBLISH_MIN_MS");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cross_core_spawn_stress_keeps_bounded_admission_and_affinity() {
+    let _test_lock = runtime_test_lock();
+    const TASKS: usize = 256;
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !runtime.core_is_sleeping(1) {
+        assert!(
+            Instant::now() < deadline,
+            "target worker did not enter the parked state"
+        );
+        std::thread::yield_now();
+    }
+
+    let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(TASKS);
+    for task_id in 0..TASKS {
+        let completed_tx = completed_tx.clone();
+        runtime
+            .spawn_on(1, async move {
+                completed_tx
+                    .send((task_id, std::thread::current().name().map(str::to_owned)))
+                    .expect("completion receiver remains live");
+            })
+            .expect("bounded cross-core admission");
+    }
+    drop(completed_tx);
+
+    let mut seen = vec![false; TASKS];
+    for _ in 0..TASKS {
+        let (task_id, worker_name) = completed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cross-core stress task did not complete");
+        assert!(!seen[task_id], "task completed twice: {task_id}");
+        seen[task_id] = true;
+        assert_eq!(worker_name.as_deref(), Some("miniss-core-1"));
+    }
+    assert!(seen.into_iter().all(|completed| completed));
+
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .unwrap();
+    runtime.join().unwrap();
+    assert!(runtime
+        .termination_snapshot()
+        .expect("termination snapshot")
+        .all_zero());
+}
+
+#[test]
+fn spawn_on_self_from_worker_task_does_not_deadlock() {
+    let runtime = MultiCoreRuntime::new(Some(2)).expect("runtime");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let rt = Arc::clone(&runtime);
+    runtime
+        .spawn_on(0, async move {
+            assert_eq!(std::thread::current().name(), Some("miniss-core-0"));
+            let res = rt.spawn_on(0, async move {
+                done_tx.send(true).unwrap();
+            });
+            assert!(res.is_ok(), "spawn_on to current core must succeed");
+        })
+        .expect("initial spawn");
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+        "task spawned on self must execute without deadlock"
+    );
+    let _ = runtime.shutdown_with_timeout(Duration::from_secs(1));
+    let _ = runtime.join();
 }

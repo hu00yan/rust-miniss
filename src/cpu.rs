@@ -139,8 +139,8 @@ impl Default for CpuIoState {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_io_state<P>(provider: P) -> CpuIoState
+#[doc(hidden)]
+pub fn test_io_state<P>(provider: P) -> CpuIoState
 where
     P: IoProvider<Completion = (IoToken, Result<CompletionKind, IoError>)>,
 {
@@ -466,19 +466,61 @@ impl CpuIoState {
     /// The caller must own the shard and keep the token slot reserved until
     /// the backend reports terminal completion.
     pub(crate) unsafe fn cancel_and_discard(&self, token: IoToken) {
-        let _cancel_requested = self.io_backend.cancel(token);
-        let slots = &mut *self.io_slots.get();
+        let idx = token.slot_index();
         // SAFETY: the contract above says the caller owns the shard, so this thread
         // has exclusive `slots` access.
-        // If the slot is live and already holds a completion, no future terminal CQE will
-        // arrive for this operation. Clear the slot and recycle the index immediately.
+        let slots = &mut *self.io_slots.get();
+
+        // 1. Stale token check:
+        // If idx is within slots bounds, and the slot is active (token_id != 0)
+        // but belongs to a different token generation (token_id != token.id()),
+        // this token is STALE! Do NOT touch the slot, and do NOT touch the backend.
+        if idx < slots.len() && slots[idx].token_id != 0 && slots[idx].token_id != token.id() {
+            return;
+        }
+
+        let has_terminal = self.io_backend.has_terminal_completion(token);
+        // If the slot is live and already holds a completion, or if the backend
+        // already holds a terminal completion for it (e.g. a multishot terminal CQE
+        // that arrived before the stream was dropped), no future terminal CQE will
+        // arrive for this operation. Clear the slot, purge any multishot queue,
+        // and recycle the index immediately.
+        // SAFETY: the caller owns the shard, so this thread has exclusive `slots` access.
         if let Some(slot) = unsafe { Self::live_slot(slots, token) } {
-            if slot.completed.is_some() {
+            if slot.completed.is_some() || has_terminal {
+                self.io_backend.discard_multishot_recv_queue(token);
                 slot.token_id = 0;
                 slot.waker = None;
                 slot.completed = None;
                 slot.pending_task = None;
                 slot.discarded = false;
+                self.io_backend.recycle_io_slot(token);
+                return;
+            }
+        } else if has_terminal {
+            self.io_backend.discard_multishot_recv_queue(token);
+            self.io_backend.recycle_io_slot(token);
+            return;
+        }
+
+        // Operation is still in-flight in the kernel backend.
+        let cancel_requested = self.io_backend.cancel(token);
+        self.io_backend.discard_multishot_recv_queue(token);
+
+        // For readiness backends (mio/epoll/kqueue), cancel() deregisters/retires the op synchronously,
+        // and NO CQE/completion is ever published for this token.
+        // Therefore, if cancel succeeded on a non-completion backend, the op is retired immediately.
+        // We must recycle the slot index immediately instead of leaving it marked `discarded = true`
+        // waiting for a terminal CQE that will never arrive.
+        if !self.io_backend.uses_completion_io() {
+            if cancel_requested {
+                if let Some(slot) = unsafe { Self::live_slot(slots, token) } {
+                    slot.token_id = 0;
+                    slot.waker = None;
+                    slot.completed = None;
+                    slot.pending_task = None;
+                    slot.discarded = false;
+                }
                 self.io_backend.recycle_io_slot(token);
                 return;
             }
@@ -493,8 +535,7 @@ impl CpuIoState {
         slot.waker = None;
         slot.pending_task = None;
         slot.completed = None;
-        // A failed enqueue does not prove that the kernel operation is gone;
-        // retain the discard marker until a terminal CQE arrives.
+        // Retain the discard marker until a terminal CQE arrives.
         slot.discarded = true;
     }
 
@@ -645,7 +686,8 @@ thread_local! {
 /// The guard restores the complete previous context on normal return, panic,
 /// and nesting. It deliberately owns no reference to the installed state: the
 /// raw pointers are used only while the caller keeps the owner alive.
-pub(crate) struct RuntimeContextGuard {
+#[doc(hidden)]
+pub struct RuntimeContextGuard {
     previous_io: *const CpuIoState,
     previous_timer: *mut TimerWheel,
     previous_task: Option<crate::waker::TaskId>,
@@ -656,7 +698,7 @@ impl RuntimeContextGuard {
     /// # Safety
     /// `io_state` and `timer_wheel` must outlive the returned guard. Callers
     /// must keep both owners on this thread until the guard is dropped.
-    pub(crate) unsafe fn enter(
+    pub unsafe fn enter(
         io_state: &CpuIoState,
         timer_wheel: &mut TimerWheel,
         core_id: Option<usize>,
@@ -920,6 +962,10 @@ mod tests {
             Ok(IoToken::from_id(1))
         }
 
+        fn uses_completion_io(&self) -> bool {
+            true
+        }
+
         fn drain_completions(&self) -> Poll<Vec<Self::Completion>> {
             Poll::Pending
         }
@@ -1110,5 +1156,459 @@ mod tests {
             // The live generation is intact after the stale touches.
             assert!(state.take_waker(new).is_some());
         }
+    }
+
+    struct MultishotTerminalProvider {
+        terminal_token: std::rc::Rc<std::cell::Cell<u64>>,
+        recycled: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        discard_called: std::rc::Rc<std::cell::Cell<bool>>,
+        cancel_called: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl IoProvider for MultishotTerminalProvider {
+        type Completion = (IoToken, Result<CompletionKind, IoError>);
+
+        fn submit(&self, _op: Op) -> Result<IoToken, IoError> {
+            Ok(IoToken::from_id(1))
+        }
+
+        fn drain_completions(&self) -> Poll<Vec<Self::Completion>> {
+            Poll::Pending
+        }
+
+        fn cancel(&self, token: IoToken) -> bool {
+            self.cancel_called.set(true);
+            // Real UringBackend::cancel wipes the multishot queue if token is already terminal
+            if token.id() == self.terminal_token.get() {
+                self.terminal_token.set(0);
+            }
+            false
+        }
+
+        fn recycle_io_slot(&self, token: IoToken) {
+            self.recycled.borrow_mut().push(token.id());
+        }
+
+        fn has_terminal_completion(&self, token: IoToken) -> bool {
+            token.id() == self.terminal_token.get() && self.terminal_token.get() != 0
+        }
+
+        fn discard_multishot_recv_queue(&self, token: IoToken) {
+            if token.id() == self.terminal_token.get() {
+                self.discard_called.set(true);
+                self.terminal_token.set(0);
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_and_discard_on_multishot_terminal_completion_recycles_immediately() {
+        let recycled = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let token = packed(1, 42);
+        let terminal_token = std::rc::Rc::new(std::cell::Cell::new(token.id()));
+        let discard_called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let cancel_called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let provider = MultishotTerminalProvider {
+            terminal_token: std::rc::Rc::clone(&terminal_token),
+            recycled: std::rc::Rc::clone(&recycled),
+            discard_called: std::rc::Rc::clone(&discard_called),
+            cancel_called: std::rc::Rc::clone(&cancel_called),
+        };
+        let state = test_io_state(provider);
+        let waker = futures::task::noop_waker();
+        // SAFETY: the test owns this shard-local state on one thread.
+        unsafe {
+            state.store_waker(token, &waker);
+            // Simulate that the terminal CQE already arrived in the backend
+            // (e.g. peer closed while connection was idle) before stream drop.
+            state.cancel_and_discard(token);
+            assert_eq!(
+                *recycled.borrow(),
+                vec![token.id()],
+                "slot must be recycled immediately when backend already holds terminal completion"
+            );
+            // Must not be marked discarded or awaiting future CQE
+            assert!(!state.take_discarded(token));
+            // When already terminal, cancel() must not be called, but discard_multishot_recv_queue must be called.
+            assert!(discard_called.get());
+            assert!(!cancel_called.get());
+        }
+    }
+
+    #[test]
+    fn cancel_and_discard_before_multishot_terminal_completion_recycles_on_late_cqe() {
+        let recycled = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let token = packed(1, 43);
+        let terminal_token = std::rc::Rc::new(std::cell::Cell::new(0)); // not yet terminal
+        let discard_called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let cancel_called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let provider = MultishotTerminalProvider {
+            terminal_token: std::rc::Rc::clone(&terminal_token),
+            recycled: std::rc::Rc::clone(&recycled),
+            discard_called: std::rc::Rc::clone(&discard_called),
+            cancel_called: std::rc::Rc::clone(&cancel_called),
+        };
+        let state = test_io_state(provider);
+        let waker = futures::task::noop_waker();
+        // SAFETY: the test owns this shard-local state on one thread.
+        unsafe {
+            state.store_waker(token, &waker);
+            // Stream dropped before terminal CQE arrived:
+            state.cancel_and_discard(token);
+            assert!(
+                cancel_called.get(),
+                "cancel must be called when arm is active"
+            );
+            assert!(
+                recycled.borrow().is_empty(),
+                "slot must not be recycled yet while arm is still active in kernel"
+            );
+            // Late CQE arrives: take_discarded consumes discarded marker and recycles slot
+            assert!(state.take_discarded(token));
+            assert_eq!(
+                *recycled.borrow(),
+                vec![token.id()],
+                "slot must be recycled upon terminal CQE via take_discarded"
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Adversarial lifecycle probes (chaos/attack-probes). Pure CPU: no
+    // sockets, fds, threads, sleeps, or wall clocks (Tier 1 negative list).
+    // Each probe attacks one seam of the cancellation/discard protocol and
+    // records a verdict in its name and comments.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// Seam mock recording every backend call the discard protocol makes.
+    /// `terminal_tokens` models backends that hold an undrained terminal
+    /// marker (`has_terminal_completion`), `cancel_consumes_terminal` models
+    /// a backend whose `cancel` retires the op synchronously (readiness
+    /// backends: no follow-up completion is ever published).
+    struct AdversarialProvider {
+        terminal_tokens: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        recycled: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        cancels: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        discards: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        cancel_consumes_terminal: bool,
+        uses_completion_io: bool,
+    }
+
+    impl IoProvider for AdversarialProvider {
+        type Completion = (IoToken, Result<CompletionKind, IoError>);
+
+        fn submit(&self, _op: Op) -> Result<IoToken, IoError> {
+            Ok(IoToken::from_id(1))
+        }
+
+        fn uses_completion_io(&self) -> bool {
+            self.uses_completion_io
+        }
+
+        fn drain_completions(&self) -> Poll<Vec<Self::Completion>> {
+            Poll::Pending
+        }
+
+        fn cancel(&self, token: IoToken) -> bool {
+            self.cancels.borrow_mut().push(token.id());
+            if self.cancel_consumes_terminal {
+                self.terminal_tokens
+                    .borrow_mut()
+                    .retain(|id| *id != token.id());
+            }
+            true
+        }
+
+        fn recycle_io_slot(&self, token: IoToken) {
+            // Mirror the real backends: the pool entry derives from the token
+            // (same slot index, generation bumped).
+            self.recycled
+                .borrow_mut()
+                .push(recycled_identity(token.id()));
+        }
+
+        fn has_terminal_completion(&self, token: IoToken) -> bool {
+            self.terminal_tokens.borrow().contains(&token.id())
+        }
+
+        fn discard_multishot_recv_queue(&self, token: IoToken) {
+            self.discards.borrow_mut().push(token.id());
+            self.terminal_tokens
+                .borrow_mut()
+                .retain(|id| *id != token.id());
+        }
+    }
+
+    /// The identity a real backend pushes into its recycle pool for `id`:
+    /// same slot index, generation bumped (`wrapping_add(1).max(1)`).
+    fn recycled_identity(id: u64) -> u64 {
+        let slot = id & 0xffff_ffff;
+        let generation = ((id >> 32) as u32).wrapping_add(1).max(1) as u64;
+        (generation << 32) | slot
+    }
+
+    fn adversarial_state_with_completion(
+        cancel_consumes_terminal: bool,
+        uses_completion_io: bool,
+    ) -> (
+        CpuIoState,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+    ) {
+        let recycled = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let cancels = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let discards = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let terminal_tokens = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let provider = AdversarialProvider {
+            terminal_tokens: std::rc::Rc::clone(&terminal_tokens),
+            recycled: std::rc::Rc::clone(&recycled),
+            cancels: std::rc::Rc::clone(&cancels),
+            discards: std::rc::Rc::clone(&discards),
+            cancel_consumes_terminal,
+            uses_completion_io,
+        };
+        let state = test_io_state(provider);
+        (state, terminal_tokens, recycled, cancels, discards)
+    }
+
+    fn adversarial_state(
+        cancel_consumes_terminal: bool,
+    ) -> (
+        CpuIoState,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+    ) {
+        adversarial_state_with_completion(cancel_consumes_terminal, true)
+    }
+
+    fn adversarial_readiness_state() -> (
+        CpuIoState,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+    ) {
+        adversarial_state_with_completion(false, false)
+    }
+
+    /// VERDICT: FIXED.
+    ///
+    /// Stale token check prevents hijacking: a stale token (slot already released and
+    /// reissued under a newer generation) enters `cancel_and_discard`.
+    /// The stale check detects that `slots[idx].token_id != token.id()` and immediately
+    /// returns without wiping the newer generation's waker/pending task or corrupting
+    /// the recycle pool.
+    #[test]
+    fn adversarial_stale_token_into_cancel_and_discard_hijacks_the_reissued_live_slot() {
+        let (state, _terminal, recycled, _cancels, _discards) = adversarial_state(false);
+        let old = packed(1, 7);
+        let new = packed(2, 7);
+        let waker = futures::task::noop_waker();
+        // SAFETY: the test owns this shard-local state on one thread.
+        unsafe {
+            // Generation 1 completes and is consumed: its index is recycled.
+            state.store_waker(old, &waker);
+            state.insert_completed(old, Ok(CompletionKind::Nop));
+            assert!(state.take_completed(old).is_some());
+            assert_eq!(*recycled.borrow(), vec![recycled_identity(old.id())]);
+
+            // The backend reissues the index under generation 2. The new op
+            // is live with a stored waker and pending task.
+            state.store_waker_and_pending_task(new, &waker, Some(crate::waker::TaskId(9)));
+
+            // Attack: the abandoned generation-1 future drops NOW, after the
+            // index was reissued to generation 2.
+            state.cancel_and_discard(old);
+
+            // The live generation's registration is preserved:
+            assert!(
+                state.take_waker(new).is_some(),
+                "stale cancel_and_discard did not destroy the live generation's waker"
+            );
+            assert!(
+                state.take_pending_task(new).is_some(),
+                "stale cancel_and_discard did not destroy the live generation's pending task"
+            );
+            // ...the slot does NOT answer to the dead token...
+            assert!(
+                !state.take_discarded(old),
+                "the dead token did not take ownership of the reissued slot"
+            );
+            // ...and the recycle pool was not duplicated with the live identity.
+            assert_eq!(recycled.borrow().len(), 1);
+            assert_eq!(
+                *recycled.borrow(),
+                vec![recycled_identity(old.id())],
+                "only the initial generation 1 recycle identity is present"
+            );
+        }
+    }
+
+    /// VERDICT: FIXED.
+    ///
+    /// Even if the backend reports a stale terminal marker for the dead token,
+    /// `cancel_and_discard` checks for stale token first and refuses to recycle
+    /// without a matching live-slot guard.
+    #[test]
+    fn adversarial_stale_token_with_terminal_backend_recycles_a_live_identity() {
+        let (state, terminal, recycled, cancels, discards) = adversarial_state(false);
+        let old = packed(1, 5);
+        let new = packed(2, 5);
+        let waker = futures::task::noop_waker();
+        // The backend's terminal marker is keyed by slot index only, so the
+        // stale generation-1 token still sees a "terminal completion".
+        terminal.borrow_mut().push(old.id());
+        // SAFETY: the test owns this shard-local state on one thread.
+        unsafe {
+            state.store_waker_and_pending_task(new, &waker, Some(crate::waker::TaskId(3)));
+            state.cancel_and_discard(old);
+
+            // The live op itself is untouched:
+            assert!(
+                state.take_waker(new).is_some(),
+                "the live op keeps its waker"
+            );
+            assert!(
+                state.take_pending_task(new).is_some(),
+                "the live op keeps its pending task"
+            );
+            // Live identity was NOT recycled behind its back!
+            assert!(
+                recycled.borrow().is_empty(),
+                "stale token did not trigger recycling"
+            );
+            assert!(cancels.borrow().is_empty(), "stale token skipped cancel");
+            assert!(discards.borrow().is_empty(), "stale token skipped discard");
+        }
+    }
+
+    /// VERDICT: HELD.
+    ///
+    /// Attack: live slot that holds a completion AND has a backend terminal
+    /// marker at the same time. The combined condition recycles exactly once,
+    /// skips cancel, drains the queue, and leaves no discarded marker.
+    #[test]
+    fn adversarial_completed_slot_with_terminal_backend_recycles_exactly_once() {
+        let (state, terminal, recycled, cancels, discards) = adversarial_state(false);
+        let token = packed(1, 9);
+        let waker = futures::task::noop_waker();
+        terminal.borrow_mut().push(token.id());
+        // SAFETY: the test owns this shard-local state on one thread.
+        unsafe {
+            state.store_waker(token, &waker);
+            state.insert_completed(token, Ok(CompletionKind::Nop));
+            state.cancel_and_discard(token);
+            assert_eq!(
+                *recycled.borrow(),
+                vec![recycled_identity(token.id())],
+                "combined completion+terminal recycles exactly once"
+            );
+            assert!(cancels.borrow().is_empty());
+            assert_eq!(*discards.borrow(), vec![token.id()]);
+            assert!(!state.take_discarded(token));
+
+            // Repeating the abandonment after release must not recycle again.
+            state.cancel_and_discard(token);
+            assert_eq!(
+                recycled.borrow().len(),
+                1,
+                "no second release for a released slot"
+            );
+        }
+    }
+
+    /// VERDICT: HELD (release discipline), with a note.
+    ///
+    /// Attack: abandon the same token twice before any terminal completion.
+    /// The slot is never released twice and the marker survives, but the
+    /// backend sees TWO cancel requests — the primitive re-issues backend
+    /// work without checking whether the slot is already marked discarded.
+    /// Real backends tolerate a stale cancel (it no-ops), so this is
+    /// redundant work, not corruption.
+    #[test]
+    fn adversarial_cancel_and_discard_twice_never_releases_the_slot_twice() {
+        let (state, _terminal, recycled, cancels, discards) = adversarial_state(false);
+        let token = packed(1, 3);
+        let waker = futures::task::noop_waker();
+        // SAFETY: the test owns this shard-local state on one thread.
+        unsafe {
+            state.store_waker_and_pending_task(token, &waker, Some(crate::waker::TaskId(4)));
+            state.cancel_and_discard(token);
+            state.cancel_and_discard(token);
+            assert_eq!(
+                cancels.borrow().len(),
+                2,
+                "backend.cancel is re-issued on repeat abandonment"
+            );
+            assert_eq!(discards.borrow().len(), 2);
+            assert!(
+                recycled.borrow().is_empty(),
+                "no release before a terminal completion"
+            );
+            assert!(state.take_discarded(token));
+            assert_eq!(
+                recycled.borrow().len(),
+                1,
+                "single release despite double abandonment"
+            );
+            assert!(!state.take_discarded(token));
+            assert_eq!(recycled.borrow().len(), 1, "no double release");
+        }
+    }
+
+    /// VERDICT: FIXED.
+    ///
+    /// Readiness backends (mio/kqueue on macOS, epoll on Linux): `cancel` retires
+    /// the operation synchronously and NO completion is ever published.
+    /// `cancel_and_discard` recognizes non-completion backends and immediately
+    /// recycles the slot upon successful cancellation, preventing any slot index leak.
+    #[test]
+    fn adversarial_readiness_cancel_without_terminal_cqe_leaks_the_slot_index() {
+        // cancel_consumes_terminal = false and no terminal marker is ever
+        // registered: exactly the readiness-backend shape.
+        let (state, _terminal, recycled, cancels, _discards) = adversarial_readiness_state();
+        let token = packed(1, 4);
+        let waker = futures::task::noop_waker();
+        // SAFETY: the test owns this shard-local state on one thread.
+        unsafe {
+            state.store_waker_and_pending_task(token, &waker, Some(crate::waker::TaskId(5)));
+            state.cancel_and_discard(token);
+            assert_eq!(
+                *cancels.borrow(),
+                vec![token.id()],
+                "backend.cancel succeeded synchronously (op retired)"
+            );
+            assert_eq!(
+                *recycled.borrow(),
+                vec![recycled_identity(token.id())],
+                "the slot index returned to the recycle pool immediately upon synchronous cancel"
+            );
+            assert!(
+                !state.take_discarded(token),
+                "marker is not armed for non-existent CQE"
+            );
+        }
+    }
+
+    /// VERDICT: HELD (reasoned, not executed).
+    ///
+    /// Generation wraparound: `recycled_identity` of generation `u32::MAX`
+    /// wraps to 1 — but fresh identities are generation 1 only on
+    /// never-before-issued slot indices, and a wrapped recycled identity
+    /// names an index that WAS issued before. The two populations are
+    /// disjoint by construction, so no wraparound collision is reachable.
+    /// Fabricating a generation-`u32::MAX` token needs 2^32 recycle cycles,
+    /// which no test can execute; this probe documents the reasoning.
+    #[test]
+    fn adversarial_generation_wraparound_collides_with_nothing_by_construction() {
+        let maxgen = packed(u32::MAX, 11);
+        assert_eq!(recycled_identity(maxgen.id()), packed(1, 11).id());
+        // A fresh generation-1 identity for index 11 is only issued if index
+        // 11 was never issued before — impossible for an index that entered
+        // the recycle pool. (Documentation probe; no state exercised.)
     }
 }

@@ -19,6 +19,7 @@ const POOL_CAPACITY: usize = 256;
 #[derive(Debug, Default)]
 pub struct Buffer {
     inner: ManuallyDrop<Vec<u8>>,
+    max_publish_len: usize,
 }
 
 /// Owned buffer abstraction for rent-style I/O.
@@ -76,10 +77,12 @@ impl Buffer {
             vec.resize(len, 0);
             return Self {
                 inner: ManuallyDrop::new(vec),
+                max_publish_len: len,
             };
         }
         Self {
             inner: ManuallyDrop::new(vec![0u8; len]),
+            max_publish_len: len,
         }
     }
 
@@ -92,10 +95,12 @@ impl Buffer {
             vec.clear();
             return Self {
                 inner: ManuallyDrop::new(vec),
+                max_publish_len: len,
             };
         }
         Self {
             inner: ManuallyDrop::new(Vec::with_capacity(len)),
+            max_publish_len: len,
         }
     }
 
@@ -103,6 +108,7 @@ impl Buffer {
     pub fn empty() -> Self {
         Self {
             inner: ManuallyDrop::new(Vec::new()),
+            max_publish_len: 0,
         }
     }
 
@@ -112,10 +118,12 @@ impl Buffer {
             vec.clear();
             return Self {
                 inner: ManuallyDrop::new(vec),
+                max_publish_len: capacity,
             };
         }
         Self {
             inner: ManuallyDrop::new(Vec::with_capacity(capacity)),
+            max_publish_len: capacity,
         }
     }
 
@@ -127,10 +135,12 @@ impl Buffer {
             vec.extend_from_slice(data);
             return Self {
                 inner: ManuallyDrop::new(vec),
+                max_publish_len: len,
             };
         }
         Self {
             inner: ManuallyDrop::new(data.to_vec()),
+            max_publish_len: len,
         }
     }
 
@@ -166,17 +176,19 @@ impl Buffer {
     pub(crate) fn prepare_for_safe_read(&mut self) {
         let capacity = self.inner.capacity();
         self.inner.resize(capacity, 0);
+        self.max_publish_len = capacity;
     }
 
     /// Publishes bytes written by a kernel read into this buffer.
     ///
     /// Returns `false` and leaves the logical length unchanged when `len`
-    /// exceeds the allocation capacity. Callers must only use this after the
-    /// kernel or a safe read API has initialized the reported range.
+    /// exceeds the allocation capacity or the requested initial read length.
+    /// Callers must only use this after the kernel or a safe read API has
+    /// initialized the reported range.
     // Only fallback backend builds call this outside unit tests.
     #[allow(dead_code)]
     pub(crate) fn publish_read_len(&mut self, len: usize) -> bool {
-        if len > self.capacity() {
+        if len > self.max_publish_len || len > self.capacity() {
             return false;
         }
         // SAFETY: the caller contract above ensures the newly exposed range
@@ -188,6 +200,7 @@ impl Buffer {
     /// Resizes the buffer to the requested length, zero-filling new bytes.
     pub fn resize(&mut self, new_len: usize, value: u8) {
         self.inner.resize(new_len, value);
+        self.max_publish_len = self.max_publish_len.max(new_len);
     }
 
     /// Truncates the buffer to the specified length.
@@ -198,6 +211,7 @@ impl Buffer {
     /// Appends a slice of bytes to the buffer.
     pub fn extend_from_slice(&mut self, other: &[u8]) {
         self.inner.extend_from_slice(other);
+        self.max_publish_len = self.max_publish_len.max(self.inner.len());
     }
 
     /// Sets the logical length of the buffer without initializing new bytes.
@@ -208,6 +222,7 @@ impl Buffer {
     /// range from the old length to `len` has been initialized before it is read.
     pub unsafe fn set_len(&mut self, len: usize) {
         self.inner.set_len(len);
+        self.max_publish_len = self.max_publish_len.max(len);
     }
 
     /// Consumes the buffer and recycles its storage back into the pool if
@@ -241,14 +256,17 @@ impl Clone for Buffer {
         // ManuallyDrop doesn't impl Clone, but Vec does, so deref first.
         Self {
             inner: ManuallyDrop::new((*self.inner).clone()),
+            max_publish_len: self.max_publish_len,
         }
     }
 }
 
 impl From<Vec<u8>> for Buffer {
     fn from(inner: Vec<u8>) -> Self {
+        let len = inner.len();
         Self {
             inner: ManuallyDrop::new(inner),
+            max_publish_len: len,
         }
     }
 }
@@ -363,5 +381,96 @@ mod tests {
         buffer.prepare_for_safe_read();
         assert!(FailingReader.read(buffer.as_mut()).is_err());
         assert_eq!(buffer.as_ref(), &[0; 4]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Adversarial pool probes (chaos/attack-probes). Pure CPU: no sockets,
+    // fds, threads, sleeps, or wall clocks (Tier 1 negative list). Each probe
+    // attacks one seam of the pool/publish discipline and records a verdict.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// VERDICT: FIXED (defense-in-depth bound enforced).
+    ///
+    /// Fix: `publish_read_len` bounds against both `max_publish_len` (the size
+    /// requested when the buffer was allocated) and allocation capacity.
+    /// A small `new_uninitialized` request popping an oversized pooled vec
+    /// can only publish up to the requested size.
+    #[test]
+    fn adversarial_publish_read_len_exposes_pooled_capacity_beyond_the_requested_size() {
+        // Seed the pool with a large recycled vec.
+        drop(Buffer::with_capacity(4096));
+        // A small request pops the oversized pooled vec.
+        let mut buffer = Buffer::new_uninitialized(8);
+        assert_eq!(buffer.capacity(), 4096);
+        // The kernel was asked to fill 8 bytes; publishing 4096 is rejected.
+        assert!(!buffer.publish_read_len(4096));
+        assert_eq!(buffer.len(), 0);
+        assert!(buffer.publish_read_len(8));
+        assert_eq!(buffer.len(), 8);
+        assert_eq!(buffer.as_ref().len(), 8);
+    }
+
+    /// VERDICT: FIXED.
+    ///
+    /// `publish_read_len` rejects publishing beyond the requested size even
+    /// when spare capacity exists.
+    #[test]
+    fn adversarial_publish_read_len_accepts_the_full_allocation_uninitialized() {
+        let mut buffer = Buffer::new_uninitialized(8);
+        assert!(!buffer.publish_read_len(9));
+        assert!(buffer.publish_read_len(8));
+        assert_eq!(buffer.len(), 8);
+        assert_eq!(buffer.as_ref().len(), 8);
+    }
+
+    /// VERDICT: HELD.
+    ///
+    /// The capacity bound itself holds: lengths beyond the allocation are
+    /// rejected (including `usize::MAX`) and the logical length stays
+    /// unchanged, so `set_len` can never be driven out of bounds.
+    #[test]
+    fn adversarial_publish_read_len_rejects_overflow_beyond_capacity() {
+        let mut buffer = Buffer::new_uninitialized(8);
+        assert!(!buffer.publish_read_len(usize::MAX));
+        assert!(!buffer.publish_read_len(buffer.capacity() + 1));
+        assert_eq!(buffer.len(), 0);
+    }
+
+    /// VERDICT: HELD (no safe-API aliasing) — evidence for the lease-layer
+    /// report: the pool rehands a recycled allocation immediately, with no
+    /// quarantine or poison. The only thing standing between a stale kernel
+    /// write and the new owner is the lease typestate's compile-time move
+    /// discipline (see tests/lease_adversarial.rs for the runtime-side
+    /// quarantine abuse).
+    #[test]
+    fn adversarial_recycled_allocation_is_rehanded_immediately() {
+        let mut a = Buffer::with_capacity(512);
+        let ptr = a.as_mut_ptr();
+        a.recycle();
+        let mut b = Buffer::with_capacity(512);
+        assert_eq!(
+            b.as_mut_ptr(),
+            ptr,
+            "pool rehands the recycled allocation with no quarantine or poison"
+        );
+    }
+
+    /// VERDICT: HELD (length discipline).
+    ///
+    /// Pooled oversized vecs keep the requested logical length for
+    /// `from_slice` and `new_zeroed`: the len is set by
+    /// extend/resize, never inherited from the pooled allocation, so the
+    /// pooled-capacity exposure is confined to `publish_read_len`.
+    #[test]
+    fn adversarial_pooled_oversized_vec_keeps_len_discipline() {
+        drop(Buffer::with_capacity(1024));
+        let from_slice = Buffer::from_slice(b"abcd");
+        assert_eq!(from_slice.len(), 4);
+        assert_eq!(from_slice.as_ref(), b"abcd");
+        assert_eq!(from_slice.capacity(), 1024);
+
+        let zeroed = Buffer::new_zeroed(16);
+        assert_eq!(zeroed.len(), 16);
+        assert!(zeroed.as_ref().iter().all(|byte| *byte == 0));
     }
 }

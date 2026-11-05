@@ -84,7 +84,8 @@ pub(crate) const DESCRIPTOR_CLASS_UNKNOWN: u8 = 0;
 pub(crate) const DESCRIPTOR_CLASS_SOCKET: u8 = 1;
 pub(crate) const DESCRIPTOR_CLASS_NOT_SOCKET: u8 = 2;
 
-pub(crate) struct RegisteredDescriptor {
+#[doc(hidden)]
+pub struct RegisteredDescriptor {
     fd: Arc<OwnedFd>,
     class: Arc<std::sync::atomic::AtomicU8>,
 }
@@ -116,7 +117,7 @@ impl RegisteredDescriptor {
     }
 
     /// Import one descriptor identity into shard-local ownership.
-    pub(crate) fn acquire(fd: RawFd) -> io::Result<Self> {
+    pub fn acquire(fd: RawFd) -> io::Result<Self> {
         // SAFETY: dup returns a fresh descriptor owned by this call on
         // success; OwnedFd takes ownership exactly once.
         let duplicate = unsafe { libc::dup(fd) };
@@ -130,7 +131,7 @@ impl RegisteredDescriptor {
 
     /// Create one operation-local lease without another descriptor syscall.
     #[inline]
-    pub(crate) fn lease(&self) -> DescriptorLease {
+    pub fn lease(&self) -> DescriptorLease {
         DescriptorLease {
             fd: Arc::clone(&self.fd),
             class: Arc::clone(&self.class),
@@ -164,13 +165,13 @@ impl RegisteredDescriptor {
 #[allow(dead_code)]
 impl DescriptorLease {
     /// Duplicate `fd`, acquiring ownership before an SQE is queued.
-    pub(crate) fn acquire(fd: RawFd) -> io::Result<Self> {
+    pub fn acquire(fd: RawFd) -> io::Result<Self> {
         RegisteredDescriptor::acquire(fd).map(|registered| registered.lease())
     }
 
     /// Create another operation-local lease without duplicating the descriptor.
     #[inline]
-    pub(crate) fn lease(&self) -> Self {
+    pub fn lease(&self) -> Self {
         Self {
             fd: Arc::clone(&self.fd),
             class: Arc::clone(&self.class),
@@ -586,6 +587,12 @@ pub trait IoProvider: 'static {
         false
     }
 
+    /// Whether this backend already holds a terminal completion result for `token`
+    /// (e.g. in a multishot result queue whose terminal CQE was drained).
+    fn has_terminal_completion(&self, _token: IoToken) -> bool {
+        false
+    }
+
     /// Notify the backend that the cpu-side completion slot for `token` was
     /// fully consumed and cleared, so the token's slot index may be reissued
     /// inside a future `IoToken`.
@@ -642,6 +649,10 @@ pub trait IoProvider: 'static {
     ) -> Option<Result<CompletionKind, IoError>> {
         None
     }
+
+    /// Discard and recycle any queued multishot-receive results or markers
+    /// for the given token, returning any held ring buffers to the pool.
+    fn discard_multishot_recv_queue(&self, _token: IoToken) {}
 
     /// Whether Accept operations stay armed after a completion.
     fn supports_multishot_accept(&self) -> bool {

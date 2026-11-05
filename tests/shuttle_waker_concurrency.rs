@@ -1,326 +1,387 @@
 //! Shuttle Concurrency Tests for Seam 1: Waker & Slot Generational Safety.
 //!
 //! This suite verifies under randomized Shuttle execution interleavings:
-//! 1. Concurrent cross-thread wakers coalesce without corrupting ready queues.
-//! 2. Stale cross-thread wakes cannot trigger ABA aliasing or corrupt replacement tasks.
-//! 3. Multiple threads concurrently acquiring and releasing slots from a shared
-//!    generational structure never double-free.
-//! 4. Generation exhaustion permanently retires slots instead of wrapping (ABA prevention).
+//! 1. Concurrent cross-thread wakers coalesce into `ReadyQueue` without corruption or unbounded growth,
+//!    with true dynamic interleaving of wakes, queue drains, and re-polls.
+//! 2. Race between cross-thread waker firing and task completion (`poll_with_cached_waker` -> Ready).
+//! 3. Race between cross-thread waker firing and task cancellation / early drop (`drop(task)` from Pending).
+//! 4. Concurrent slot reuse & ABA prevention: stale waker actively fires concurrently WHILE
+//!    owner removes old task, re-allocates slot for next generation, and arms new waker.
+//! 5. Thread-per-core lock-free inbox admission without join barriers: producers push concurrently
+//!    while the shard owner pops, admits/rejects, and frees slots in `TaskArena`.
+//! 6. Generation exhaustion boundary admissions concurrently interleaved with owner-side drains,
+//!    verifying permanent slot retirement at `u16::MAX` without wrapping.
 
 use crossbeam_queue::ArrayQueue;
 use rust_miniss::waker::{MinissWaker, ReadyQueue, TaskArena, TaskId, TaskKey};
-use shuttle::sync::Mutex;
+use rust_miniss::Task;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
-/// A thread-safe generational slot structure that models concurrent slot acquisition
-/// and release, enforcing ABA generation monotonicity and double-free rejection.
-struct Slot<T> {
-    generation: u16,
-    value: Option<T>,
+/// A test future that yields `Poll::Pending` a configured number of times
+/// before completing with `Poll::Ready(())`.
+struct YieldNFuture {
+    remaining_yields: usize,
 }
 
-pub struct ConcurrentTaskSlotManager<T> {
-    runtime_generation: u16,
-    shard: u16,
-    capacity: usize,
-    state: Mutex<SlotManagerState<T>>, // arch-audit: allow shuttle test synchronization
-}
-
-struct SlotManagerState<T> {
-    slots: Vec<Slot<T>>,
-    free: Vec<u16>,
-    retired_count: usize,
-    successful_releases: usize,
-    double_free_attempts_blocked: usize,
-    stale_releases_blocked: usize,
-}
-
-impl<T> ConcurrentTaskSlotManager<T> {
-    pub fn new(runtime_generation: u16, shard: u16, capacity: usize) -> Self {
-        Self::with_initial_generation(runtime_generation, shard, capacity, 0)
-    }
-
-    pub fn with_initial_generation(
-        runtime_generation: u16,
-        shard: u16,
-        capacity: usize,
-        initial_generation: u16,
-    ) -> Self {
-        let mut slots = Vec::with_capacity(capacity);
-        let mut free = Vec::with_capacity(capacity);
-        for slot in 0..capacity {
-            slots.push(Slot {
-                generation: initial_generation,
-                value: None,
-            });
-            free.push(slot as u16);
-        }
+impl YieldNFuture {
+    fn new(yields: usize) -> Self {
         Self {
-            runtime_generation,
-            shard,
-            capacity,
-            state: Mutex::new(SlotManagerState {
-                // arch-audit: allow shuttle test synchronization
-                slots,
-                free,
-                retired_count: 0,
-                successful_releases: 0,
-                double_free_attempts_blocked: 0,
-                stale_releases_blocked: 0,
-            }),
+            remaining_yields: yields,
         }
-    }
-
-    /// Acquire a vacant slot. Advances generation monotonically.
-    /// If generation reaches `u16::MAX`, the slot is permanently retired without wrapping.
-    pub fn acquire(&self, value: T) -> Option<TaskKey> {
-        let mut state = self.state.lock().unwrap();
-        while let Some(slot_idx) = state.free.pop() {
-            let slot = &mut state.slots[slot_idx as usize];
-            // Generation must not wrap: if checked_add(1) is None, retire permanently.
-            let Some(next_gen) = slot.generation.checked_add(1) else {
-                state.retired_count += 1;
-                continue;
-            };
-            slot.generation = next_gen;
-            slot.value = Some(value);
-            return Some(TaskKey::new(
-                self.runtime_generation,
-                self.shard,
-                slot_idx,
-                next_gen,
-            ));
-        }
-        None
-    }
-
-    /// Release an occupied slot.
-    /// Returns Some(value) on first release.
-    /// Returns None if already freed (double-free attempt) or if the generation is stale (ABA attempt).
-    pub fn release(&self, key: TaskKey) -> Option<T> {
-        let mut state = self.state.lock().unwrap();
-        if key.runtime_generation != self.runtime_generation
-            || key.shard != self.shard
-            || key.slot as usize >= self.capacity
-            || key.generation == 0
-        {
-            state.stale_releases_blocked += 1;
-            return None;
-        }
-
-        let slot = &mut state.slots[key.slot as usize];
-        if slot.generation != key.generation {
-            // Stale key / ABA replay attempt: rejected!
-            state.stale_releases_blocked += 1;
-            return None;
-        }
-
-        if slot.value.is_none() {
-            // Already released: double-free attempt rejected!
-            state.double_free_attempts_blocked += 1;
-            return None;
-        }
-
-        let val = slot.value.take();
-        state.successful_releases += 1;
-        state.free.push(key.slot);
-        val
-    }
-
-    pub fn stats(&self) -> (usize, usize, usize, usize) {
-        let state = self.state.lock().unwrap();
-        (
-            state.successful_releases,
-            state.double_free_attempts_blocked,
-            state.stale_releases_blocked,
-            state.retired_count,
-        )
-    }
-
-    pub fn is_free_consistent(&self) -> bool {
-        let state = self.state.lock().unwrap();
-        if state.free.len() + state.retired_count > self.capacity {
-            return false;
-        }
-        let mut seen = vec![false; self.capacity];
-        for &slot_idx in &state.free {
-            let idx = slot_idx as usize;
-            if idx >= self.capacity || seen[idx] || state.slots[idx].value.is_some() {
-                return false;
-            }
-            seen[idx] = true;
-        }
-        true
     }
 }
 
-/// Test 1: Multiple threads concurrently acquiring and releasing slots from a shared
-/// structure. Specifically verifies that under randomized Shuttle schedules:
-/// - Concurrent racing releases of the same key result in exactly one success (no double-free).
-/// - Blocked double-free attempts do not duplicate free list entries.
+impl Future for YieldNFuture {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.remaining_yields > 0 {
+            self.remaining_yields -= 1;
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+}
+
+/// A future that remains permanently `Poll::Pending` to model early cancelled tasks.
+struct ForeverPendingFuture;
+
+impl Future for ForeverPendingFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+/// Test 1: Multiple concurrent threads calling `wake` and `wake_by_ref` while the owner thread
+/// drains and re-polls concurrently without barriers, verifying coalescing, clean queue bounds,
+/// and deactivation upon completion.
 #[test]
-fn test_shuttle_concurrent_slot_acquisition_no_double_free() {
+#[allow(clippy::waker_clone_wake)]
+fn test_shuttle_waker_coalescing_and_interleaved_polling() {
     shuttle::check_random(
         || {
-            const CAPACITY: usize = 3;
-            let manager = Arc::new(ConcurrentTaskSlotManager::<usize>::new(1, 0, CAPACITY)); // arch-audit: allow shuttle test synchronization
+            let ready_queue: ReadyQueue = Arc::new(ArrayQueue::new(4));
+            let task_id = TaskId::from_key(TaskKey::new(5, 2, 0, 1));
+            // Future yields Pending 2 times, then returns Ready on the 3rd poll.
+            let mut task = Task::new(task_id, YieldNFuture::new(2));
+            let waker = task.cached_waker(ready_queue.clone()).clone();
 
-            let mut handles = Vec::new();
-            for thread_id in 0..3 {
-                let mgr = manager.clone();
-                handles.push(shuttle::thread::spawn(move || {
-                    for i in 0..4 {
-                        let val = thread_id * 10 + i;
-                        if let Some(key) = mgr.acquire(val) {
-                            // Two racing threads try to release the exact same key concurrently.
-                            let mgr1 = mgr.clone();
-                            let mgr2 = mgr.clone();
-                            let h1 = shuttle::thread::spawn(move || mgr1.release(key));
-                            let h2 = shuttle::thread::spawn(move || mgr2.release(key));
+            let done = Arc::new(AtomicBool::new(false));
+            let mut wake_threads = Vec::new();
 
-                            let res1 = h1.join().unwrap();
-                            let res2 = h2.join().unwrap();
-
-                            // Exactly one release must succeed; the other must be detected as double-free.
-                            let successes =
-                                usize::from(res1.is_some()) + usize::from(res2.is_some());
-                            assert_eq!(
-                                successes, 1,
-                                "exactly one release must succeed for a given key"
-                            );
-                        }
+            for _ in 0..3 {
+                let w = waker.clone();
+                let d = done.clone();
+                wake_threads.push(shuttle::thread::spawn(move || {
+                    while !d.load(Ordering::Acquire) {
+                        w.wake_by_ref();
+                        w.clone().wake();
+                        shuttle::thread::yield_now();
                     }
+                    w.wake();
                 }));
             }
 
-            for h in handles {
+            // Shard owner drains the ready queue and re-polls concurrently with racing wake threads
+            let mut polls = 0;
+            while polls < 3 {
+                if let Some(popped) = ready_queue.pop() {
+                    assert_eq!(popped, task_id);
+                    // While scheduled, coalescing guarantees no duplicate entry is queued
+                    assert_eq!(
+                        ready_queue.pop(),
+                        None,
+                        "coalescing must prevent duplicate enqueues for scheduled task"
+                    );
+                    // Re-polling clears WAKE_SCHEDULED via begin_poll(), allowing new wakes to schedule
+                    let poll_res = task.poll_with_cached_waker();
+                    polls += 1;
+                    if polls < 3 {
+                        assert_eq!(poll_res, Poll::Pending);
+                    } else {
+                        assert_eq!(poll_res, Poll::Ready(()));
+                    }
+                } else {
+                    shuttle::thread::yield_now();
+                }
+            }
+
+            // Task is completed: signal wake threads to stop
+            done.store(true, Ordering::Release);
+            for h in wake_threads {
                 h.join().unwrap();
             }
 
-            assert!(
-                manager.is_free_consistent(),
-                "free structure must remain strictly consistent"
-            );
-            let (successes, double_frees, stale_releases, _) = manager.stats();
-            assert!(
-                double_frees + stale_releases > 0,
-                "concurrent racing releases should trigger double-free or stale ABA detection"
-            );
+            // Drain any residual wake delivered before deactivation
+            let _ = ready_queue.pop();
+            assert_eq!(ready_queue.pop(), None);
+
+            // Any wake attempted after completion/deactivation must be rejected (not queued)
+            waker.wake_by_ref();
+            waker.wake();
             assert_eq!(
-                successes + double_frees + stale_releases,
-                successes * 2,
-                "every successful acquisition had exactly 2 release attempts, each either succeeded, was blocked as double-free, or was blocked as stale ABA"
+                ready_queue.pop(),
+                None,
+                "wake on completed task must be a permanent no-op"
             );
-        },
-        60,
-    );
-}
-
-/// Test 2: Verifies that when a slot reaches `u16::MAX`, it is permanently retired
-/// rather than wrapping to an older generation (ABA prevention), and stale keys cannot
-/// alias new occupants.
-#[test]
-fn test_shuttle_slot_generation_exhaustion_no_wrapping() {
-    shuttle::check_pct(
-        || {
-            const CAPACITY: usize = 2;
-            // Initialize near exhaustion boundary: generation starts at u16::MAX - 1.
-            let manager = Arc::new(ConcurrentTaskSlotManager::<u8>::with_initial_generation(
-                // arch-audit: allow shuttle test synchronization
-                2,
-                1,
-                CAPACITY,
-                u16::MAX - 1,
-            ));
-
-            let mut handles = Vec::new();
-            for thread_id in 0..2 {
-                let mgr = manager.clone();
-                handles.push(shuttle::thread::spawn(move || {
-                    let mut acquired_keys = Vec::new();
-                    // Each thread repeatedly tries to acquire and release.
-                    for _ in 0..5 {
-                        if let Some(key) = mgr.acquire(thread_id as u8) {
-                            acquired_keys.push(key);
-                            let _ = mgr.release(key);
-                        }
-                    }
-                    // Attempting to release previously released stale keys must fail.
-                    for stale in acquired_keys {
-                        assert!(
-                            mgr.release(stale).is_none(),
-                            "stale key release must be rejected"
-                        );
-                    }
-                }));
-            }
-
-            for h in handles {
-                h.join().unwrap();
-            }
-
-            // Both slots started at u16::MAX - 1, so each can advance to u16::MAX once,
-            // and then MUST be retired permanently without wrapping to 0 or 1.
-            assert!(
-                manager.acquire(99).is_none(),
-                "exhausted manager must reject new allocations rather than wrapping"
-            );
-            let (_, _, _, retired) = manager.stats();
-            assert_eq!(retired, CAPACITY, "all slots must be retired on exhaustion");
-            assert!(manager.is_free_consistent());
         },
         50,
-        3,
     );
 }
 
-/// Test 3: Simulates cross-thread wakers racing with owner task polling and slot reuse.
-/// Tests ABA prevention:
-/// - Thread 0 (owner) allocates slot 0 (generation 1) and creates waker 1.
-/// - Thread 1 holds waker 1.
-/// - Thread 0 polls, completes task 1, returns slot 0 to free list.
-/// - Thread 0 re-allocates slot 0 (now generation 2) and creates waker 2.
-/// - Thread 1 (with stale waker 1) and Thread 2 (with fresh waker 2) concurrently wake.
-/// - Thread 0 verifies that stale wake (generation 1) is rejected and does NOT touch or
-///   double-free generation 2.
+/// Test 2: Simulates cross-thread wake racing with owner-side task completion (Poll::Ready).
+/// Verifies:
+/// - When task completes via poll, deactivation revokes wakers.
+/// - Racing wakes arriving before deactivation are queued; owner detects whether key matches live slot.
+/// - Replacement task in TaskArena with advanced generation is never corrupted by racing wake.
 #[test]
-fn test_shuttle_cross_thread_wakers_aba_prevention() {
+fn test_shuttle_wake_vs_task_completion_race() {
+    shuttle::check_random(
+        || {
+            let ready_queue: ReadyQueue = Arc::new(ArrayQueue::new(4));
+            let mut arena = TaskArena::<String>::with_capacity(1, 0, 2);
+
+            let key1 = arena.reserve().expect("slot reserved for task 1");
+            let initial_slot = key1.slot;
+            assert_eq!(key1.generation, 1);
+            assert!(arena.insert(key1, "task_1".to_string()));
+
+            let task_id1 = TaskId::from_key(key1);
+            // Yields Pending once, then Ready on second poll
+            let mut task1 = Task::new(task_id1, YieldNFuture::new(1));
+            let waker1 = task1.cached_waker(ready_queue.clone()).clone();
+
+            // Arm the waker via first poll (returns Pending)
+            assert_eq!(task1.poll_with_cached_waker(), Poll::Pending);
+
+            // Spawn remote thread racing to wake task 1
+            let w1 = waker1.clone();
+            let wake_handle = shuttle::thread::spawn(move || {
+                w1.wake();
+            });
+
+            // Concurrently on owner thread: complete task 1, remove it, and reuse slot for task 2
+            assert_eq!(task1.poll_with_cached_waker(), Poll::Ready(()));
+            assert_eq!(arena.remove(key1), Some("task_1".to_string()));
+
+            // Reuse the same slot with generation 2
+            let key2 = arena.reserve().expect("slot reused for task 2");
+            assert_eq!(key2.slot, initial_slot);
+            assert_eq!(key2.generation, key1.generation + 1);
+            assert!(arena.insert(key2, "task_2".to_string()));
+
+            wake_handle.join().unwrap();
+
+            // Owner drains ready queue:
+            // If the wake raced before completion deactivation, task_id1 was queued.
+            // But task_id1.key() (gen 1) must be rejected by arena (which now has gen 2)!
+            let mut wakes_seen = 0;
+            while let Some(popped_id) = ready_queue.pop() {
+                wakes_seen += 1;
+                let popped_key = popped_id.key();
+                if popped_key == key1 {
+                    assert_eq!(
+                        arena.get(popped_key),
+                        None,
+                        "stale key must not match active slot"
+                    );
+                    assert_eq!(
+                        arena.remove(popped_key),
+                        None,
+                        "stale removal must be rejected"
+                    );
+                } else {
+                    panic!("unexpected task id in ready queue: {:?}", popped_id);
+                }
+            }
+
+            assert!(
+                wakes_seen <= 1,
+                "at most 1 wake notification should have been queued"
+            );
+
+            // Task 2 must remain completely intact and uncorrupted in arena
+            assert_eq!(arena.get(key2), Some(&"task_2".to_string()));
+            assert_eq!(arena.remove(key2), Some("task_2".to_string()));
+            assert!(arena.is_empty());
+
+            // Post-completion wake is permanently deactivated
+            waker1.wake();
+            assert_eq!(
+                ready_queue.pop(),
+                None,
+                "waker after completion is permanently deactivated"
+            );
+        },
+        50,
+    );
+}
+
+/// Test 3: Simulates cross-thread wake racing with owner-side task cancellation / early drop.
+/// Tests the distinct `Task::drop` code path where `wake_state.is_some()` (task never reached Ready).
+/// Verifies:
+/// - `Task::drop` deactivates the waker directly from Pending state.
+/// - Racing wakes arriving concurrently with drop do not corrupt queues or resurrect the slot.
+/// - Slot reuse in TaskArena is never corrupted by late wake from cancelled task.
+#[test]
+fn test_shuttle_wake_vs_task_drop_early_cancellation_race() {
+    shuttle::check_random(
+        || {
+            let ready_queue: ReadyQueue = Arc::new(ArrayQueue::new(4));
+            let mut arena = TaskArena::<String>::with_capacity(1, 0, 2);
+
+            let key1 = arena.reserve().expect("slot reserved for task 1");
+            let initial_slot = key1.slot;
+            assert_eq!(key1.generation, 1);
+            assert!(arena.insert(key1, "task_1".to_string()));
+
+            let task_id1 = TaskId::from_key(key1);
+            // Future stays Pending forever: this task will be cancelled via drop, NOT completion!
+            let mut task1 = Task::new(task_id1, ForeverPendingFuture);
+            let waker1 = task1.cached_waker(ready_queue.clone()).clone();
+
+            // Initial poll arms the waker (returns Pending). `wake_state` is now Some!
+            assert_eq!(task1.poll_with_cached_waker(), Poll::Pending);
+
+            // Spawn remote thread racing to wake task 1
+            let w1 = waker1.clone();
+            let wake_handle = shuttle::thread::spawn(move || {
+                w1.wake();
+            });
+
+            // Concurrently on owner thread: CANCEL the task by dropping it while pending!
+            // This exercises `Task::drop` -> `state.deactivate()`.
+            drop(task1);
+            assert_eq!(arena.remove(key1), Some("task_1".to_string()));
+
+            // Reuse slot 0 with generation 2
+            let key2 = arena.reserve().expect("slot reused for task 2");
+            assert_eq!(key2.slot, initial_slot);
+            assert_eq!(key2.generation, key1.generation + 1);
+            assert!(arena.insert(key2, "task_2".to_string()));
+
+            wake_handle.join().unwrap();
+
+            // Drain ready queue:
+            // If the wake raced before `drop(task1)` deactivation, task_id1 was queued.
+            // But arena has key2 (gen 2), so key1 must be rejected!
+            let mut wakes_seen = 0;
+            while let Some(popped_id) = ready_queue.pop() {
+                wakes_seen += 1;
+                let popped_key = popped_id.key();
+                if popped_key == key1 {
+                    assert_eq!(
+                        arena.get(popped_key),
+                        None,
+                        "cancelled key must not match active slot"
+                    );
+                    assert_eq!(
+                        arena.remove(popped_key),
+                        None,
+                        "cancelled removal must be rejected (no double free)"
+                    );
+                } else {
+                    panic!("unexpected task id in ready queue: {:?}", popped_id);
+                }
+            }
+
+            assert!(
+                wakes_seen <= 1,
+                "at most 1 wake notification should have been queued"
+            );
+
+            // Replacement task 2 must remain completely intact in arena
+            assert_eq!(arena.get(key2), Some(&"task_2".to_string()));
+            assert_eq!(arena.remove(key2), Some("task_2".to_string()));
+            assert!(arena.is_empty());
+
+            // A second wake call after drop must be rejected
+            waker1.wake();
+            assert_eq!(
+                ready_queue.pop(),
+                None,
+                "waker after drop is permanently deactivated"
+            );
+        },
+        50,
+    );
+}
+
+/// Test 4: True concurrent slot reuse & ABA prevention.
+///
+/// Runs `h_stale` actively calling `w1.wake_by_ref()` concurrently WHILE the owner thread
+/// removes `key1`, re-allocates slot for `key2`, inserts `task_2`, and creates `waker2`.
+///
+/// Verifies:
+/// - Stale waker firing during slot reuse does not corrupt `TaskArena` or alias generation 2.
+/// - Double-free of generation 1 is blocked.
+/// - Active generation 2 occupant is correctly retrieved and removed.
+#[test]
+fn test_shuttle_cross_thread_wakers_concurrent_aba_prevention() {
     shuttle::check_random(
         || {
             let ready_queue: ReadyQueue = Arc::new(ArrayQueue::new(8));
-            let mut arena = TaskArena::<String>::with_capacity(10, 0, 1);
+            let mut arena = TaskArena::<String>::with_capacity(1, 0, 1);
 
             // Shard owner creates first task in slot 0 (gen 1)
             let key1 = arena.reserve().expect("slot 0 available for task 1");
-            assert_eq!(key1.slot, 0);
+            let initial_slot = key1.slot;
             assert_eq!(key1.generation, 1);
             assert!(arena.insert(key1, "task_1".to_string()));
 
             let task_id_1 = TaskId::from_key(key1);
             let waker1 = MinissWaker::create_waker(task_id_1, ready_queue.clone());
 
-            // Complete task 1 and reuse slot 0 for task 2 (gen 2)
+            let done = Arc::new(AtomicBool::new(false));
+
+            // Spawn stale waker thread FIRST: actively wakes in a loop concurrently with slot reuse
+            let w1 = waker1.clone();
+            let done_stale = done.clone();
+            let h_stale = shuttle::thread::spawn(move || {
+                while !done_stale.load(Ordering::Acquire) {
+                    w1.wake_by_ref();
+                    shuttle::thread::yield_now();
+                }
+                w1.wake();
+            });
+
+            // Concurrently on owner thread: remove key1, re-allocate slot for key2, and create waker2
             assert_eq!(arena.remove(key1), Some("task_1".to_string()));
             assert!(arena.is_empty());
 
             let key2 = arena.reserve().expect("slot 0 reused for task 2");
-            assert_eq!(key2.slot, 0);
-            assert_eq!(key2.generation, 2, "generation must advance monotonically");
+            assert_eq!(key2.slot, initial_slot);
+            assert_eq!(
+                key2.generation,
+                key1.generation + 1,
+                "generation must advance monotonically"
+            );
             assert!(arena.insert(key2, "task_2".to_string()));
 
             let task_id_2 = TaskId::from_key(key2);
             let waker2 = MinissWaker::create_waker(task_id_2, ready_queue.clone());
 
-            // Thread A holds stale waker 1 (gen 1) and Thread B holds current waker 2 (gen 2)
-            let w1 = waker1.clone();
-            let h_stale = shuttle::thread::spawn(move || {
-                w1.wake();
-            });
-
+            // Spawn fresh waker thread concurrently
             let w2 = waker2.clone();
+            let done_fresh = done.clone();
             let h_fresh = shuttle::thread::spawn(move || {
+                while !done_fresh.load(Ordering::Acquire) {
+                    w2.wake_by_ref();
+                    shuttle::thread::yield_now();
+                }
                 w2.wake();
             });
+
+            // Yield to allow concurrent interleaved wake executions
+            shuttle::thread::yield_now();
+            done.store(true, Ordering::Release);
 
             h_stale.join().unwrap();
             h_fresh.join().unwrap();
@@ -347,8 +408,10 @@ fn test_shuttle_cross_thread_wakers_aba_prevention() {
                         Some(&"task_2".to_string()),
                         "current key must match live occupant"
                     );
-                    assert_eq!(arena.remove(popped_key), Some("task_2".to_string()));
-                    processed_task2 = true;
+                    if let Some(removed) = arena.remove(popped_key) {
+                        assert_eq!(removed, "task_2".to_string());
+                        processed_task2 = true;
+                    }
                 }
             }
 
@@ -364,46 +427,283 @@ fn test_shuttle_cross_thread_wakers_aba_prevention() {
     );
 }
 
-/// Test 4: Multiple concurrent threads repeatedly calling `wake` and `wake_by_ref`
-/// on shared wakers while the owner thread drains, verifying coalescing,
-/// clean queue bounds, and no lost wake notifications.
+/// Test 5: Simulates the real Thread-per-core task admission seam (MUST #1, MUST #3)
+/// without join barriers before popping.
+///
+/// External producer threads concurrently push admission requests (including racing duplicates)
+/// into an `ArrayQueue` inbox WHILE the shard owner thread concurrently drains the inbox
+/// and calls `TaskArena::insert_external`.
+///
+/// Verifies under randomized Shuttle interleavings:
+/// - Dynamic producer-consumer interleaving without blocking barriers.
+/// - Racing concurrent admission requests for the same slot/generation: exactly one wins.
+/// - Stale generation replay is rejected by `insert_external`.
+/// - Admitted tasks can be removed without double-free.
+/// - Monotonically newer generation admission succeeds without any cross-thread Mutex.
 #[test]
-fn test_shuttle_waker_coalescing_and_concurrent_firing() {
+fn test_shuttle_thread_per_core_inbox_admission_no_barrier() {
     shuttle::check_random(
         || {
-            let ready_queue: ReadyQueue = Arc::new(ArrayQueue::new(4));
-            let task_id = TaskId::from_key(TaskKey::new(5, 2, 0, 1));
-            let waker = MinissWaker::create_waker(task_id, ready_queue.clone());
+            #[derive(Clone, Copy, Debug)]
+            struct AdmissionRequest {
+                key: TaskKey,
+                payload: usize,
+            }
 
-            let mut wake_threads = Vec::new();
-            for _ in 0..3 {
-                let w = waker.clone();
-                wake_threads.push(shuttle::thread::spawn(move || {
-                    w.wake_by_ref();
-                    w.wake();
+            const CAPACITY: usize = 3;
+            let inbox: Arc<ArrayQueue<AdmissionRequest>> = Arc::new(ArrayQueue::new(16));
+            let mut arena = TaskArena::<usize>::with_capacity(1, 0, CAPACITY);
+
+            let producers_alive = Arc::new(AtomicUsize::new(3));
+            let mut handles = Vec::new();
+
+            // Spawn 3 external threads concurrently submitting admission requests to inbox.
+            // Threads submit valid initial keys (generation 1) and duplicate racing keys.
+            for thread_id in 0..3 {
+                let q = inbox.clone();
+                let alive = producers_alive.clone();
+                handles.push(shuttle::thread::spawn(move || {
+                    for slot in 0..CAPACITY {
+                        let key = TaskKey::new(1, 0, slot as u16, 1);
+                        let req = AdmissionRequest {
+                            key,
+                            payload: thread_id * 10 + slot,
+                        };
+                        let _ = q.push(req);
+                        shuttle::thread::yield_now();
+                    }
+                    alive.fetch_sub(1, Ordering::Release);
                 }));
             }
 
-            for h in wake_threads {
+            // Shard owner processes admission requests concurrently with producers pushing
+            let mut admitted = 0;
+            let mut rejected = 0;
+            while producers_alive.load(Ordering::Acquire) > 0 || !inbox.is_empty() {
+                if let Some(req) = inbox.pop() {
+                    if arena.insert_external(req.key, req.payload) {
+                        admitted += 1;
+                    } else {
+                        rejected += 1;
+                    }
+                } else {
+                    shuttle::thread::yield_now();
+                }
+            }
+
+            for h in handles {
                 h.join().unwrap();
             }
 
-            // At least one wake must be in the queue, and capacity must not overflow.
-            let mut dequeued = 0;
-            while let Some(popped) = ready_queue.pop() {
-                assert_eq!(popped, task_id);
-                dequeued += 1;
+            // Exactly CAPACITY slots admitted (one per slot); duplicates rejected
+            assert_eq!(
+                admitted, CAPACITY,
+                "exactly one admission per slot should succeed"
+            );
+            assert!(rejected > 0, "duplicate admissions must be rejected");
+            assert_eq!(arena.len(), CAPACITY);
+
+            // Shard owner completes all tasks and removes them
+            for slot in 0..CAPACITY {
+                let key = TaskKey::new(1, 0, slot as u16, 1);
+                assert!(arena.get(key).is_some());
+                assert!(arena.remove(key).is_some(), "first remove must succeed");
+                // Double-free verification
+                assert_eq!(arena.remove(key), None, "double free must be rejected");
+            }
+            assert!(arena.is_empty());
+
+            // Stale replay verification: trying to re-insert the old generation must fail
+            for slot in 0..CAPACITY {
+                let stale_key = TaskKey::new(1, 0, slot as u16, 1);
+                assert!(
+                    !arena.insert_external(stale_key, 999),
+                    "stale generation replay must be rejected"
+                );
             }
 
-            assert!(
-                dequeued >= 1,
-                "at least one wake notification must be present in queue"
-            );
-            assert!(
-                dequeued <= 4,
-                "bounded ready queue must not exceed capacity"
-            );
+            // Monotonic advancement (Phase 2): submit generation 2 concurrently without barrier
+            let producers_alive_gen2 = Arc::new(AtomicUsize::new(CAPACITY));
+            let mut handles_gen2 = Vec::new();
+            for slot in 0..CAPACITY {
+                let q = inbox.clone();
+                let alive = producers_alive_gen2.clone();
+                handles_gen2.push(shuttle::thread::spawn(move || {
+                    let next_key = TaskKey::new(1, 0, slot as u16, 2);
+                    let _ = q.push(AdmissionRequest {
+                        key: next_key,
+                        payload: 200 + slot,
+                    });
+                    // Also submit a racing stale generation 1 request
+                    let stale_key = TaskKey::new(1, 0, slot as u16, 1);
+                    let _ = q.push(AdmissionRequest {
+                        key: stale_key,
+                        payload: 999,
+                    });
+                    alive.fetch_sub(1, Ordering::Release);
+                }));
+            }
+
+            let mut gen2_admitted = 0;
+            let mut gen2_rejected = 0;
+            while producers_alive_gen2.load(Ordering::Acquire) > 0 || !inbox.is_empty() {
+                if let Some(req) = inbox.pop() {
+                    if arena.insert_external(req.key, req.payload) {
+                        gen2_admitted += 1;
+                    } else {
+                        gen2_rejected += 1;
+                    }
+                } else {
+                    shuttle::thread::yield_now();
+                }
+            }
+
+            for h in handles_gen2 {
+                h.join().unwrap();
+            }
+
+            assert_eq!(gen2_admitted, CAPACITY);
+            assert!(gen2_rejected >= CAPACITY); // stale gen 1 requests rejected
+            assert_eq!(arena.len(), CAPACITY);
+
+            for slot in 0..CAPACITY {
+                let next_key = TaskKey::new(1, 0, slot as u16, 2);
+                assert_eq!(arena.remove(next_key), Some(200 + slot));
+                assert_eq!(arena.remove(next_key), None);
+            }
+            assert!(arena.is_empty());
         },
         50,
+    );
+}
+
+/// Test 6: Verifies slot generation exhaustion in the Thread-per-core admission seam
+/// with concurrent producer submissions and owner drains (no join barriers between stages).
+///
+/// External threads submit boundary keys (`u16::MAX - 1`, `u16::MAX`, stale keys, wrapped `1`)
+/// concurrently while the owner thread drains, admits, and removes occupants in `TaskArena`.
+///
+/// Verifies:
+/// - When a slot reaches `u16::MAX`, `TaskArena` permanently retires it.
+/// - Subsequent wrapped keys (`generation = 1` or older) are rejected by `insert_external`.
+/// - `reserve()` permanently skips the exhausted slot.
+/// - Zero Mutex used throughout.
+#[test]
+fn test_shuttle_thread_per_core_inbox_generation_exhaustion_concurrent() {
+    shuttle::check_pct(
+        || {
+            #[derive(Clone, Copy, Debug)]
+            struct AdmissionRequest {
+                key: TaskKey,
+                payload: u8,
+            }
+
+            const CAPACITY: usize = 2;
+            let inbox: Arc<ArrayQueue<AdmissionRequest>> = Arc::new(ArrayQueue::new(16));
+            let mut arena = TaskArena::<u8>::with_capacity(2, 1, CAPACITY);
+
+            let producers_alive = Arc::new(AtomicUsize::new(CAPACITY));
+            let mut handles = Vec::new();
+
+            // External threads submit a progression of boundary keys for their slot:
+            // 1. Generation u16::MAX - 1 (valid)
+            // 2. Generation u16::MAX (valid, boundary)
+            // 3. Stale key u16::MAX - 1 (must be rejected)
+            // 4. Wrapped key 1 (must be rejected)
+            // 5. Stale duplicate u16::MAX (must be rejected)
+            for thread_id in 0..CAPACITY {
+                let q = inbox.clone();
+                let alive = producers_alive.clone();
+                handles.push(shuttle::thread::spawn(move || {
+                    let slot = thread_id as u16;
+
+                    // Push u16::MAX - 1
+                    let _ = q.push(AdmissionRequest {
+                        key: TaskKey::new(2, 1, slot, u16::MAX - 1),
+                        payload: thread_id as u8,
+                    });
+                    shuttle::thread::yield_now();
+
+                    // Push u16::MAX
+                    let _ = q.push(AdmissionRequest {
+                        key: TaskKey::new(2, 1, slot, u16::MAX),
+                        payload: (thread_id + 10) as u8,
+                    });
+                    shuttle::thread::yield_now();
+
+                    // Push stale u16::MAX - 1 attempt
+                    let _ = q.push(AdmissionRequest {
+                        key: TaskKey::new(2, 1, slot, u16::MAX - 1),
+                        payload: 98,
+                    });
+                    shuttle::thread::yield_now();
+
+                    // Push wrapped generation 1 attempt
+                    let _ = q.push(AdmissionRequest {
+                        key: TaskKey::new(2, 1, slot, 1),
+                        payload: 99,
+                    });
+                    shuttle::thread::yield_now();
+
+                    // Push stale u16::MAX duplicate attempt
+                    let _ = q.push(AdmissionRequest {
+                        key: TaskKey::new(2, 1, slot, u16::MAX),
+                        payload: 100,
+                    });
+
+                    alive.fetch_sub(1, Ordering::Release);
+                }));
+            }
+
+            // Owner thread drains inbox CONCURRENTLY with producer submissions without barriers
+            let mut max_minus_1_admitted = 0;
+            let mut max_admitted = 0;
+            let mut rejected_stale_or_wrapped = 0;
+
+            while producers_alive.load(Ordering::Acquire) > 0 || !inbox.is_empty() {
+                if let Some(req) = inbox.pop() {
+                    if arena.insert_external(req.key, req.payload) {
+                        if req.key.generation == u16::MAX - 1 {
+                            max_minus_1_admitted += 1;
+                            // Complete and remove occupant so next generation can be admitted
+                            assert_eq!(arena.remove(req.key), Some(req.payload));
+                        } else if req.key.generation == u16::MAX {
+                            max_admitted += 1;
+                            // Complete and remove: slot reaches permanent exhaustion
+                            assert_eq!(arena.remove(req.key), Some(req.payload));
+                        }
+                    } else {
+                        // Stale u16::MAX - 1, duplicate u16::MAX, or wrapped generation 1 rejected
+                        rejected_stale_or_wrapped += 1;
+                    }
+                } else {
+                    shuttle::thread::yield_now();
+                }
+            }
+
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            // Both slots successfully advanced through u16::MAX - 1 and u16::MAX
+            assert_eq!(
+                max_minus_1_admitted, CAPACITY,
+                "all slots must admit u16::MAX - 1"
+            );
+            assert_eq!(max_admitted, CAPACITY, "all slots must admit u16::MAX");
+            assert!(
+                rejected_stale_or_wrapped > 0,
+                "stale and wrapped requests must be rejected"
+            );
+
+            // Reserve must find no available slots because all exhausted slots are permanently retired
+            assert!(
+                arena.reserve().is_none(),
+                "exhausted arena must reject reserve rather than wrapping"
+            );
+            assert!(arena.is_empty());
+        },
+        50,
+        3,
     );
 }

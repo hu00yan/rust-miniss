@@ -488,7 +488,8 @@ impl WakeControl {
     }
 }
 
-pub(crate) struct WakerState {
+#[doc(hidden)]
+pub struct WakerState {
     task_id: TaskId,
     queue: ReadyQueue,
     owner_thread: std::thread::Thread,
@@ -516,6 +517,8 @@ impl WakerState {
             return;
         }
         if self.queue.push(self.task_id).is_err() {
+            // Clear scheduled flag FIRST so any racing owner thread retry can acquire the schedule bit.
+            self.control.clear_scheduled();
             // Keep a sticky marker. There may be no later wake call after a
             // one-shot future observes a full queue; the owner-side retry
             // closes that lost-wake window without growing the queue.
@@ -523,7 +526,6 @@ impl WakerState {
             if let Some(hint) = &self.overflow_hint {
                 hint.store(true, Ordering::Release);
             }
-            self.control.clear_scheduled();
             // Wake the owner even when the queue is full: the owner-side
             // retry path is what makes the sticky marker observable before
             // the worker parks.
@@ -554,7 +556,8 @@ impl WakerState {
     pub(crate) fn begin_poll(&self) {
         self.control.begin_poll();
     }
-    pub(crate) fn deactivate(&self) {
+    #[doc(hidden)]
+    pub fn deactivate(&self) {
         self.control.deactivate();
     }
 }
@@ -566,7 +569,8 @@ impl futures::task::ArcWake for ArcWakeImpl {
     }
 }
 
-pub(crate) fn create_waker(task_id: TaskId, queue: ReadyQueue) -> (Waker, Arc<WakerState>) {
+#[doc(hidden)]
+pub fn create_waker(task_id: TaskId, queue: ReadyQueue) -> (Waker, Arc<WakerState>) {
     create_waker_with_overflow_hint(task_id, queue, None)
 }
 
@@ -892,20 +896,6 @@ mod tests {
 
         // Drop the clone (both should drop cleanly)
         drop(cloned);
-    }
-
-    #[test]
-    fn escaped_waker_wakes_from_other_thread_and_late_wake_is_harmless() {
-        let queue = Arc::new(ArrayQueue::new(16));
-        let (waker, state) = create_waker(TaskId(88), queue.clone());
-        let thread_waker = waker.clone();
-        std::thread::spawn(move || thread_waker.wake())
-            .join()
-            .unwrap();
-        assert_eq!(queue.pop(), Some(TaskId(88)));
-        state.deactivate();
-        waker.wake_by_ref();
-        assert_eq!(queue.pop(), None);
     }
 
     #[test]

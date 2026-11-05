@@ -238,6 +238,9 @@ pub struct MioBackend {
     /// (`IoProvider::recycle_io_slot`), so a reissued identity can never alias
     /// a live operation. Owner-thread only. (ledger #45 on Mio)
     free_io_slots: UnsafeCell<Vec<u64>>,
+    /// Expected active generation per cpu-side slot index to guard against duplicate
+    /// releases in `recycle_io_slot`.
+    io_slot_generations: UnsafeCell<Vec<u32>>,
     /// Next never-before-issued cpu-side slot index, consumed only when the
     /// recycle pool is empty. Tracks peak in-flight operations, not cumulative
     /// operations (ledger #45).
@@ -319,6 +322,7 @@ impl MioBackend {
             mio_tokens: UnsafeCell::new(Vec::with_capacity(1024)),
             active_mio_slots: UnsafeCell::new(HashMap::new()),
             free_io_slots: UnsafeCell::new(Vec::new()),
+            io_slot_generations: UnsafeCell::new(Vec::new()),
             next_slot_index: std::cell::Cell::new(1),
             thread_pool,
             flush_groups: UnsafeCell::new(Vec::new()),
@@ -535,9 +539,16 @@ impl MioBackend {
     }
 
     fn allocate_io_token(&self) -> Result<IoToken, IoError> {
-        // SAFETY: `free_io_slots` is shard-local; submit runs on the owner thread.
+        // SAFETY: `free_io_slots` and `io_slot_generations` are shard-local; submit runs on the owner thread.
+        let generations = unsafe { &mut *self.io_slot_generations.get() };
         let free = unsafe { &mut *self.free_io_slots.get() };
         if let Some(id) = free.pop() {
+            let slot = (id & 0xffff_ffff) as usize;
+            let gen = (id >> 32) as u32;
+            if slot >= generations.len() {
+                generations.resize(slot + 1, 0);
+            }
+            generations[slot] = gen;
             return Ok(IoToken::from_id(id));
         }
         let idx = self.next_slot_index.get();
@@ -545,6 +556,11 @@ impl MioBackend {
             .checked_add(1)
             .ok_or_else(|| IoError::Other("mio io slot index space exhausted".into()))?;
         self.next_slot_index.set(next);
+        let slot = idx as usize;
+        if slot >= generations.len() {
+            generations.resize(slot + 1, 0);
+        }
+        generations[slot] = 1;
         Ok(IoToken::from_id(Self::pack_slot(idx, 1)))
     }
 
@@ -1780,8 +1796,16 @@ impl IoProvider for MioBackend {
     }
 
     fn recycle_io_slot(&self, token: IoToken) {
-        // SAFETY: `free_io_slots` is shard-local; this trait method is only
+        let slot = (token.id() & 0xffff_ffff) as usize;
+        let gen = (token.id() >> 32) as u32;
+        // SAFETY: `io_slot_generations` and `free_io_slots` are shard-local; this trait method is only
         // reached from cpu-state release paths on the owning thread.
+        let generations = unsafe { &mut *self.io_slot_generations.get() };
+        if slot >= generations.len() || generations[slot] != gen {
+            // Duplicate release or stale generation: ignore!
+            return;
+        }
+        generations[slot] = 0;
         unsafe { &mut *self.free_io_slots.get() }.push(Self::recycled_token_id(token));
     }
 
@@ -2964,11 +2988,13 @@ mod mio_regression_tests {
 
     #[test]
     fn udp_send_registration_failure_returns_error_and_recycles_state() {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP socket");
+        let mut fds = [0; 2];
+        // SAFETY: fds is a valid pair of slots for pipe(2).
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let backend = MioBackend::new().expect("mio backend");
         backend.fail_udp_send_registration.set(true);
         let result = backend.submit(Op::UdpSend {
-            fd: socket.as_raw_fd(),
+            fd: fds[0],
             data: Buffer::from_slice(b"payload"),
             addr: "127.0.0.1:9".parse().expect("parse destination"),
         });
@@ -2981,9 +3007,6 @@ mod mio_regression_tests {
         assert_eq!(failed.pending_len, 1);
         assert_eq!(failed.free_slots.as_slice(), &[0]);
 
-        let mut fds = [0; 2];
-        // SAFETY: fds is a valid pair of slots for pipe(2).
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let reused = backend
             .submit(Op::Read {
                 fd: fds[0],
@@ -3004,11 +3027,10 @@ mod mio_regression_tests {
 
     #[test]
     fn udp_receive_registration_failure_discards_staged_buffer() {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind UDP socket");
         let backend = MioBackend::new().expect("mio backend");
         backend.fail_udp_recv_registration.set(true);
         let result = backend.submit(Op::UdpRecv {
-            fd: socket.as_raw_fd(),
+            fd: 0,
             buffer: Buffer::with_capacity(32),
         });
         assert!(matches!(result, Err(crate::io::IoError::Io(_))));

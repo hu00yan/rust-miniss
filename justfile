@@ -337,6 +337,7 @@ test-differential:
 fast:
     cargo fmt --all -- --check
     ./scripts/check_no_ignored_tests.sh
+    ./scripts/check_tier1_negative_list.sh
     ./scripts/audit_architecture.sh
     cargo test --lib --test runtime_safety_models
 

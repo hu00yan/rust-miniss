@@ -146,7 +146,7 @@ impl WorkerSleepGate {
             .fetch_and(!Self::SLEEPING, gate_atomic::Ordering::AcqRel);
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn is_sleeping(&self) -> bool {
         self.state.load(gate_atomic::Ordering::Acquire) & Self::SLEEPING != 0
     }
@@ -251,7 +251,7 @@ impl CoreWakeup {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(target_os = "linux")]
     fn is_sleeping(&self) -> bool {
         self.gate.is_sleeping()
     }
@@ -283,8 +283,8 @@ impl CoreWakeup {
 /// reserved retirement therefore cannot be lost to ordinary inbox pressure.
 /// The ordinary sender is present only in tests that fill the inbox deliberately.
 #[derive(Clone)]
-pub(crate) struct CoreHandle {
-    #[cfg(test)]
+#[doc(hidden)]
+pub struct CoreHandle {
     sender: Sender<CoreMessage>,
     retirement: Arc<IoRetirementMailbox>,
     wakeup: Arc<CoreWakeup>,
@@ -333,8 +333,9 @@ impl IoRetirementMailbox {
 
 impl CoreHandle {
     /// Queue an ordinary bounded message for the shard and wake it.
-    #[cfg(test)]
-    pub(crate) fn post(&self, message: CoreMessage) -> bool {
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn post(&self, message: CoreMessage) -> bool {
         if self.sender.try_send(message).is_err() {
             return false;
         }
@@ -343,8 +344,9 @@ impl CoreHandle {
         true
     }
 
-    #[cfg(test)]
-    pub(crate) fn io_retirement_counts(&self) -> (usize, usize) {
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn io_retirement_counts(&self) -> (usize, usize) {
         (
             self.retirement.queue.len(),
             self.retirement.reservations.load(Ordering::Acquire),
@@ -389,7 +391,8 @@ thread_local! {
 }
 
 /// The inbox handle of the shard this thread is running as, if any.
-pub(crate) fn current_core_handle() -> Option<CoreHandle> {
+#[doc(hidden)]
+pub fn current_core_handle() -> Option<CoreHandle> {
     CORE_HANDLE.with(|handle| handle.borrow().clone())
 }
 
@@ -643,7 +646,8 @@ const METRICS_SLOT_READ_RETRIES: u32 = 8;
 ///   up to one publication interval. That bounded staleness is normal gauge
 ///   behavior for push publication, not a coherence defect: a scrape always
 ///   sees exactly the value the owning worker last published.
-struct CoreMetricsSlot {
+#[doc(hidden)]
+pub struct CoreMetricsSlot {
     seq: AtomicU64,
     local_task_count: AtomicUsize,
     ready_queue_len: AtomicUsize,
@@ -741,7 +745,8 @@ impl CoreMetricsSlot {
     /// the odd/even seq dance below has exactly one concurrent writer by
     /// construction. `snapshot` is a plain copy of counters this thread already
     /// maintains; publication adds no atomics to the request path itself.
-    fn publish(&self, snapshot: &CoreMetricsSnapshot) {
+    #[doc(hidden)]
+    pub fn publish(&self, snapshot: &CoreMetricsSnapshot) {
         let seq = self.seq.load(Ordering::Relaxed);
         // SeqCst: on weakly-ordered architectures (such as ARM64), SeqCst
         // establishes a bidirectional barrier ensuring subsequent relaxed
@@ -833,7 +838,8 @@ impl CoreMetricsSlot {
     /// [`METRICS_SLOT_READ_RETRIES`] failed attempts it returns the last
     /// attempt's values, which are each individually true but may straddle two
     /// publication turns (monitoring semantics; see the type's notes).
-    fn load(&self, core_id: usize) -> CoreMetricsSnapshot {
+    #[doc(hidden)]
+    pub fn load(&self, core_id: usize) -> CoreMetricsSnapshot {
         let mut attempt = 0;
         loop {
             let seq1 = self.seq.load(Ordering::Acquire);
@@ -2609,7 +2615,6 @@ impl MultiCoreRuntime {
                     // bounded waits in `join`/`Drop` observe it.
                     let _exit = CoreExitGuard(core_exited_flag.clone());
                     install_core_handle(CoreHandle {
-                        #[cfg(test)]
                         sender: sender.clone(),
                         retirement: retirement.clone(),
                         wakeup: wakeup.clone(),
@@ -2860,6 +2865,17 @@ impl MultiCoreRuntime {
         let mut disconnected = 0usize;
         for offset in 0..self.num_cores {
             let core_id = (start_core + offset) % self.num_cores;
+            // If we are currently running on this worker core, dispatch locally to avoid cross-thread channel & wait
+            if current_core_id() == Some(core_id) {
+                let task_id = self.next_task_id_for_core(core_id)?;
+                if push_local_spawn(task_id, future) {
+                    return Ok(task_id);
+                } else {
+                    return Err(RuntimeError::TaskFailed(format!(
+                        "Core {core_id} local task admission queue capacity exhausted"
+                    )));
+                }
+            }
             let task_id = self.next_task_id_for_core(core_id)?;
             let message = CoreMessage::Task {
                 id: task_id,
@@ -2917,6 +2933,11 @@ impl MultiCoreRuntime {
             return Err(RuntimeError::TaskFailed(format!(
                 "Invalid core ID: {core_id}"
             )));
+        }
+
+        // If called from the target core itself, bypass the cross-core channel and blocking wait
+        if current_core_id() == Some(core_id) {
+            return self.spawn_local(future);
         }
 
         let task_id = self.next_task_id_for_core(core_id)?;
@@ -3146,6 +3167,17 @@ impl MultiCoreRuntime {
 
         for offset in 0..self.num_cores {
             let core_id = (start_core + offset) % self.num_cores;
+            // If we are currently running on this worker core, dispatch locally to avoid cross-thread channel & wait
+            if current_core_id() == Some(core_id) {
+                let task_id = self.next_task_id_for_core(core_id)?;
+                if push_local_spawn(task_id, future) {
+                    return Ok(task_id);
+                } else {
+                    return Err(RuntimeError::TaskFailed(format!(
+                        "Core {core_id} local task admission queue capacity exhausted"
+                    )));
+                }
+            }
             let task_id = self.next_task_id_for_core(core_id)?;
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
             let message = CoreMessage::Task {
@@ -3749,8 +3781,8 @@ impl MultiCoreRuntime {
     /// /proc-free half of its evidence: a runtime must own exactly its worker
     /// threads and nothing else (no aggregator, no helper). On Linux the test
     /// additionally cross-checks the OS thread table by name.
-    #[cfg(test)]
-    fn owned_thread_names(&self) -> Vec<String> {
+    #[doc(hidden)]
+    pub fn owned_thread_names(&self) -> Vec<String> {
         self.core_threads
             .iter()
             .map(|thread| {
@@ -3760,6 +3792,34 @@ impl MultiCoreRuntime {
                     .unwrap_or_else(|| "<unnamed>".to_owned())
             })
             .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn core_metrics_slot_count(&self) -> usize {
+        self.core_metrics_slots.len()
+    }
+
+    #[doc(hidden)]
+    pub fn core_is_sleeping(&self, core_id: usize) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.core_wakeups
+                .get(core_id)
+                .map(|w| w.is_sleeping())
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = core_id;
+            false
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn core_metrics_slot_seq(&self, core_id: usize) -> Option<u64> {
+        self.core_metrics_slots
+            .get(core_id)
+            .map(|s| s.seq.load(Ordering::Acquire))
     }
 }
 
@@ -3868,106 +3928,7 @@ mod tests {
     static_assertions::assert_not_impl_any!(CpuCore: Send, Sync);
     static_assertions::assert_not_impl_any!(Task: Send, Sync);
     static_assertions::assert_impl_all!(MultiCoreRuntime: Send, Sync);
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    /// Unit-test shutdown-quiescence oracle (assert_quiescent helper).
-    ///
-    /// Mirror of `tests/common/quiescent.rs` — integration tests cannot see
-    /// lib test-gated (cfg test) items, so the small helper is duplicated
-    /// there. Keep both copies under 60 code lines and cross-referenced.
-    /// (The word "cfg(test)" is spelled without its attribute punctuation so
-    /// the arch-audit cfg-test span tracker is not reset by this comment.)
-    ///
-    /// fd tolerance: +2 for the fd reader itself and one-time lazy machinery
-    /// (tracing/metrics control plane) first touched inside the measured
-    /// window; far below any real leak signal, since guarded tests hold
-    /// several sockets/leases, so a per-operation leak exceeds the bar.
-    struct QuiescenceGuard {
-        runtime: Option<Arc<MultiCoreRuntime>>,
-        baseline_fds: usize,
-    }
-
-    const FD_TOLERANCE: usize = 2;
-    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-    const SETTLE_WINDOW: Duration = Duration::from_secs(2);
-
-    impl QuiescenceGuard {
-        fn start(workers: Option<usize>) -> Self {
-            Self {
-                runtime: Some(MultiCoreRuntime::new(workers).expect("quiescence runtime")),
-                baseline_fds: open_fd_count(),
-            }
-        }
-
-        fn runtime(&self) -> &Arc<MultiCoreRuntime> {
-            self.runtime.as_ref().expect("quiescence guard is active")
-        }
-
-        fn finish_quiescent(mut self, context: &'static str) {
-            let runtime = self.runtime.take().expect("quiescence guard is active");
-            runtime
-                .shutdown_with_timeout(SHUTDOWN_TIMEOUT)
-                .expect("shutdown request");
-            runtime.join().expect("quiescence workers joined");
-            let snapshot = runtime
-                .termination_snapshot()
-                .expect("termination snapshot");
-            assert!(
-                snapshot.all_zero(),
-                "{context}: non-zero termination snapshot: {snapshot:?}"
-            );
-            drop(runtime);
-            // Settle window: sibling tests may transiently hold fds; this
-            // runtime is fully dropped, so persistent growth is a leak and
-            // transient growth falls back under the bar.
-            let deadline = Instant::now() + SETTLE_WINDOW;
-            let mut after = open_fd_count();
-            while after > self.baseline_fds + FD_TOLERANCE && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(25));
-                after = open_fd_count();
-            }
-            assert!(
-                after <= self.baseline_fds + FD_TOLERANCE,
-                "{context}: open fd count grew {} -> {}",
-                self.baseline_fds,
-                after
-            );
-        }
-    }
-
-    impl Drop for QuiescenceGuard {
-        fn drop(&mut self) {
-            // Panic path: bound cleanup so an assertion failure cannot hang.
-            if let Some(runtime) = self.runtime.take() {
-                let _ = runtime.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
-                let _ = runtime.join();
-            }
-        }
-    }
-
-    fn open_fd_count() -> usize {
-        #[cfg(target_os = "linux")]
-        let dir = "/proc/self/fd";
-        #[cfg(not(target_os = "linux"))]
-        let dir = "/dev/fd";
-        // Unreadable fd dir degrades the guard to snapshot-only evidence.
-        std::fs::read_dir(dir)
-            .map(|entries| entries.count())
-            .unwrap_or(0)
-    }
-
-    #[test]
-    fn loaded_shutdown_helper_asserts_snapshot_and_fd_quiescence() {
-        let guard = QuiescenceGuard::start(Some(2));
-        guard
-            .runtime()
-            .spawn(async {
-                crate::timer::sleep(Duration::from_millis(5)).await;
-            })
-            .expect("helper probe task admitted");
-        guard.finish_quiescent("lib quiescence helper");
-    }
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn io_retirement_reservations_provide_bounded_backpressure() {
@@ -4062,112 +4023,6 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_creation() {
-        let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-        let stats = runtime.stats();
-        assert_eq!(stats.num_cores, 2);
-        assert!(!stats.is_shutdown);
-    }
-
-    /// Finding #40: a shard that has parked — and so armed its own wakeup poll —
-    /// must still reach quiescence on shutdown.
-    ///
-    /// The parking poll is an ordinary pending operation to the drain-exit
-    /// predicate, so an armed one used to be enough to keep a worker in its
-    /// event loop indefinitely while `join` waited on it.  `join` is bounded, so
-    /// a regression fails here with a diagnosis instead of hanging the suite.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn parked_shards_shut_down_and_join() {
-        for _ in 0..16 {
-            let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-            // Park every worker first: arming happens on the way into the park,
-            // so a sleeping worker is one whose poll is in flight, which is the
-            // state the drain has to retire from.
-            for core in 0..2 {
-                let sleeping = &runtime.core_wakeups[core];
-                let deadline = Instant::now() + Duration::from_secs(1);
-                while !sleeping.is_sleeping() {
-                    assert!(
-                        Instant::now() < deadline,
-                        "core {core} did not enter the parked state"
-                    );
-                    thread::yield_now();
-                }
-            }
-            runtime.shutdown().unwrap();
-            runtime.join().unwrap();
-        }
-    }
-
-    #[test]
-    fn test_task_execution() {
-        let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_clone = counter.clone();
-
-        let _task_id = runtime
-            .spawn(async move {
-                counter_clone.fetch_add(1, Ordering::Release);
-            })
-            .unwrap();
-
-        // Give task time to execute
-        thread::sleep(Duration::from_millis(100));
-
-        runtime
-            .shutdown_with_timeout(Duration::from_secs(1))
-            .unwrap();
-        match Arc::try_unwrap(runtime) {
-            Ok(rt) => rt.join().unwrap(),
-            Err(_) => panic!("Failed to get unique ownership of runtime"),
-        }
-
-        assert_eq!(counter.load(Ordering::Acquire), 1);
-    }
-
-    #[test]
-    fn spawn_local_above_poll_budget_uses_ready_queue_without_starvation() {
-        const LOCAL_TASKS: usize = 256;
-        let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
-        let worker_runtime = Arc::clone(&runtime);
-        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
-
-        runtime
-            .spawn_on(0, async move {
-                for task_number in 0..LOCAL_TASKS {
-                    let local_only = std::rc::Rc::new(std::cell::Cell::new(false));
-                    let completed_tx = completed_tx.clone();
-                    worker_runtime
-                        .spawn_local(async move {
-                            local_only.set(true);
-                            completed_tx
-                                .send(task_number)
-                                .expect("completion receiver remains live");
-                        })
-                        .expect("local task admitted");
-                }
-            })
-            .unwrap();
-
-        let mut observed = vec![false; LOCAL_TASKS];
-        for _ in 0..LOCAL_TASKS {
-            let task_number = completed_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("every local task must make progress");
-            observed[task_number] = true;
-        }
-        assert!(observed.into_iter().all(|completed| completed));
-
-        runtime.shutdown().unwrap();
-        match Arc::try_unwrap(runtime) {
-            Ok(rt) => rt.join().unwrap(),
-            Err(_) => panic!("Failed to get unique ownership of runtime"),
-        }
-    }
-
-    #[test]
     fn deferred_local_spawn_can_be_cancelled_before_arena_installation() {
         let task_id = TaskId::from_key(crate::waker::TaskKey::new(9, 0, 17, 1));
         let local_only = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -4182,121 +4037,6 @@ mod tests {
     }
 
     #[test]
-    fn test_shutdown() {
-        let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
-        runtime.shutdown().unwrap();
-        match Arc::try_unwrap(runtime) {
-            Ok(rt) => rt.join().unwrap(),
-            Err(_) => panic!("Failed to get unique ownership of runtime"),
-        }
-    }
-
-    #[test]
-    fn shutdown_with_timeout_waits_for_worker_exit_ack() {
-        let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
-        runtime
-            .shutdown_with_timeout(Duration::from_secs(1))
-            .unwrap();
-        match Arc::try_unwrap(runtime) {
-            Ok(rt) => rt.join().unwrap(),
-            Err(_) => panic!("Failed to get unique ownership of runtime"),
-        }
-    }
-
-    #[test]
-    fn concurrent_shutdown_calls_are_idempotent() {
-        let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-        let callers = (0..4)
-            .map(|_| {
-                let runtime = Arc::clone(&runtime);
-                std::thread::spawn(move || {
-                    runtime
-                        .shutdown_with_timeout(Duration::from_secs(1))
-                        .unwrap();
-                })
-            })
-            .collect::<Vec<_>>();
-
-        for caller in callers {
-            caller.join().expect("shutdown caller panicked");
-        }
-        runtime.join().unwrap();
-    }
-
-    #[test]
-    fn shutdown_publishes_explicit_lifecycle_phases() {
-        let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
-        assert_eq!(runtime.stats().shutdown_phase, ShutdownPhase::Running);
-        runtime.shutdown().unwrap();
-        assert!(matches!(
-            runtime.stats().shutdown_phase,
-            ShutdownPhase::Cancelling | ShutdownPhase::DrainingIo
-        ));
-        runtime.join().unwrap();
-        assert_eq!(runtime.stats().shutdown_phase, ShutdownPhase::Joined);
-    }
-
-    #[test]
-    fn admission_rejects_spawn_after_shutdown_cutoff() {
-        let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
-        runtime.shutdown().unwrap();
-        assert!(runtime.spawn(async {}).is_err());
-        match Arc::try_unwrap(runtime) {
-            Ok(rt) => rt.join().unwrap(),
-            Err(_) => panic!("Failed to get unique ownership of runtime"),
-        }
-    }
-
-    #[test]
-    fn cancel_routes_to_owner_and_rejects_missing_shard() {
-        let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-        let foreign = TaskId::from_key(crate::waker::TaskKey::new(1, 7, 0, 1));
-        assert!(runtime.cancel_task(foreign).is_err());
-        runtime.shutdown().unwrap();
-        match Arc::try_unwrap(runtime) {
-            Ok(rt) => rt.join().unwrap(),
-            Err(_) => panic!("Failed to get unique ownership of runtime"),
-        }
-    }
-
-    #[test]
-    fn cancel_reports_owner_acknowledgement() {
-        let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
-        let task = runtime
-            .spawn(async { std::future::pending::<()>().await })
-            .unwrap();
-        let outcome = runtime.cancel_task_outcome(task).unwrap();
-        assert_eq!(outcome, CancelOutcome::Accepted);
-        runtime.shutdown().unwrap();
-        match Arc::try_unwrap(runtime) {
-            Ok(rt) => rt.join().unwrap(),
-            Err(_) => panic!("Failed to get unique ownership of runtime"),
-        }
-    }
-
-    #[test]
-    fn termination_snapshot_is_zero_after_join() {
-        let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
-        runtime
-            .spawn(async {
-                crate::timer::sleep(Duration::from_secs(60)).await;
-            })
-            .unwrap();
-        thread::sleep(Duration::from_millis(20));
-        runtime
-            .shutdown_with_timeout(Duration::from_millis(50))
-            .unwrap();
-        match Arc::try_unwrap(runtime) {
-            Ok(runtime) => {
-                runtime.join().unwrap();
-                let snapshot = runtime.termination_snapshot().unwrap();
-                assert!(snapshot.all_zero(), "non-zero termination: {snapshot:?}");
-            }
-            Err(_) => panic!("Failed to get unique ownership of runtime"),
-        }
-    }
-
-    #[test]
     #[cfg(target_os = "linux")]
     fn startup_cpu_plan_uses_allowed_physical_cpu_ids() {
         let plan = MultiCoreRuntime::startup_cpu_plan(Some(1)).unwrap();
@@ -4306,118 +4046,7 @@ mod tests {
         assert_eq!(plan, second);
     }
 
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn cross_core_spawn_wakes_a_parked_worker() {
-        let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-        let sleeping = &runtime.core_wakeups[1];
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !sleeping.is_sleeping() {
-            assert!(
-                Instant::now() < deadline,
-                "target worker did not enter the parked state"
-            );
-            thread::yield_now();
-        }
-
-        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
-        runtime
-            .spawn_on(1, async move {
-                completed_tx
-                    .send(thread::current().name().map(str::to_owned))
-                    .expect("completion receiver remains live");
-            })
-            .unwrap();
-
-        let worker_name = completed_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("parked worker was not woken by cross-core admission");
-        assert_eq!(worker_name.as_deref(), Some("miniss-core-1"));
-
-        runtime
-            .shutdown_with_timeout(Duration::from_secs(1))
-            .unwrap();
-        runtime.join().unwrap();
-    }
-
-    /// No metrics control plane may take a strong reference to the runtime, or
-    /// `Arc::try_unwrap` would never succeed for an embedder and the runtime
-    /// would never be released.
-    #[test]
-    fn metrics_slots_do_not_extend_runtime_lifetime() {
-        let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-        // Exercise every scrape path, then require the runtime to be
-        // releasable: the publication slots live inside the runtime itself and
-        // nothing outside it holds a reference.
-        let _ = runtime.metrics_refresh(Duration::from_secs(2));
-        let _ = runtime.metrics_view();
-        let _ = runtime.metrics_snapshot(Duration::from_secs(1));
-
-        runtime.shutdown().unwrap();
-        let owned = Arc::try_unwrap(runtime)
-            .expect("the metrics control plane must not hold the runtime alive");
-        owned.join().unwrap();
-    }
-
     /// Steady-state thread inventory: a runtime owns exactly its worker
-    /// threads and nothing else.  Metrics publication is worker-side push at
-    /// the loop boundary, so there is no aggregator thread at steady state —
-    /// the deterministic, /proc-free half of the evidence is the runtime's own
-    /// thread registry (exact per runtime); on Linux the OS thread table is
-    /// cross-checked by name, `cfg`-gated rather than ignored so it stays in
-    /// the default suite on Linux (the linux-safety pattern).  Sibling tests
-    /// may own their own workers, so the OS check asserts no non-worker
-    /// `miniss-*` thread rather than an exact process total.
-    #[test]
-    fn steady_state_thread_inventory_is_exactly_the_workers() {
-        const SHARDS: usize = 2;
-        let runtime = MultiCoreRuntime::new(Some(SHARDS)).unwrap();
-        // Let every worker reach its event loop; any late-spawned helper would
-        // have to exist by now.
-        thread::sleep(Duration::from_millis(50));
-
-        let mut names = runtime.owned_thread_names();
-        names.sort();
-        let expected: Vec<String> = (0..SHARDS)
-            .map(|core_id| format!("miniss-core-{core_id}"))
-            .collect();
-        assert_eq!(
-            names, expected,
-            "the runtime must own exactly its worker threads"
-        );
-        assert_eq!(
-            runtime.core_metrics_slots.len(),
-            SHARDS,
-            "one single-writer metrics slot per shard"
-        );
-
-        #[cfg(target_os = "linux")]
-        {
-            let mut miniss_core_threads = 0usize;
-            for entry in std::fs::read_dir("/proc/self/task").expect("read /proc/self/task") {
-                let entry = entry.expect("read task entry");
-                let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-                let name = comm.trim();
-                if name.starts_with("miniss-") {
-                    assert!(
-                        name.starts_with("miniss-core-"),
-                        "unexpected non-worker miniss thread {name:?} at steady state"
-                    );
-                    miniss_core_threads += 1;
-                }
-            }
-            assert!(
-                miniss_core_threads >= SHARDS,
-                "expected at least {SHARDS} worker threads, found {miniss_core_threads}"
-            );
-        }
-
-        runtime
-            .shutdown_with_timeout(Duration::from_secs(2))
-            .unwrap();
-        runtime.join().unwrap();
-    }
-
     /// A published snapshot must read back fully coherent, and a reader that
     /// keeps losing the seqlock race (odd `seq`, writer never finishes its
     /// round) must fall back to individually-true values instead of hanging or
@@ -4506,167 +4135,6 @@ mod tests {
         assert_eq!(torn.quic_handshakes_accepted, 9);
         assert_eq!(torn.quic_handshakes_refused, 1);
         assert_eq!(torn.quic_connections_active, 1);
-    }
-
-    /// Stress the retry path: a writer publishing at full speed while a reader
-    /// loads in a tight loop.  During the churn every field must hold a value
-    /// some real generation wrote (no fabrication, no hang); once the writer
-    /// stops, the next read must be exactly the final generation.
-    #[test]
-    fn metrics_slot_publication_survives_a_concurrent_reader() {
-        const GENERATIONS: u64 = 20_000;
-        let slot = Arc::new(CoreMetricsSlot::default());
-        let writer_slot = Arc::clone(&slot);
-        let writer = thread::spawn(move || {
-            for generation in 1..=GENERATIONS {
-                let snapshot = CoreMetricsSnapshot {
-                    tasks_spawned: generation,
-                    tasks_completed: 2 * generation,
-                    ..CoreMetricsSnapshot::default()
-                };
-                writer_slot.publish(&snapshot);
-            }
-        });
-
-        let mut reads = 0u64;
-        while !writer.is_finished() {
-            let read = slot.load(0);
-            reads += 1;
-            // Per-field truth: each value came from one real generation.
-            assert!(
-                read.tasks_spawned <= GENERATIONS,
-                "fabricated tasks_spawned {}",
-                read.tasks_spawned
-            );
-            assert!(
-                read.tasks_completed <= 2 * GENERATIONS,
-                "fabricated tasks_completed {}",
-                read.tasks_completed
-            );
-        }
-        writer.join().unwrap();
-
-        // After the writer is gone the slot is stable: one coherent read must
-        // recover the final generation exactly, whatever retries happened
-        // during the churn.
-        let final_read = slot.load(0);
-        assert_eq!(final_read.tasks_spawned, GENERATIONS);
-        assert_eq!(final_read.tasks_completed, 2 * GENERATIONS);
-        assert!(reads > 0, "the reader must have attempted reads");
-    }
-
-    /// The loop-boundary publication is rate-limited: with the default 10 s
-    /// minimum interval, a worker that runs many loop turns publishes exactly
-    /// once (its first turn, because `last_metrics_publish` starts unset), and
-    /// the final publication on shutdown still fires exactly once — the
-    /// interval never suppresses the exit path.
-    #[test]
-    fn loop_boundary_publication_is_rate_limited_final_publication_is_not() {
-        // SAFETY: lib tests may run in parallel, but no other lib test asserts
-        // publication cadence (they only assert task/shutdown behaviour), so a
-        // transiently set variable cannot break them; removed again so the
-        // default applies to the rest of the suite.
-        unsafe {
-            std::env::set_var("MINISS_METRICS_PUBLISH_MIN_MS", "10000");
-        }
-        let runtime = MultiCoreRuntime::new(Some(1)).expect("rate-limit runtime");
-        let slot = &runtime.core_metrics_slots[0];
-
-        // The worker's first turn-boundary publication is unconditional.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while slot.seq.load(Ordering::Acquire) < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "the worker never published its first turn"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-        let after_first = slot.seq.load(Ordering::Acquire);
-        assert_eq!(after_first % 2, 0, "the slot must rest on an even version");
-
-        // Two observations 100 ms apart span hundreds of loop turns (the park
-        // timeout wakes the idle worker far more often than that), yet every
-        // boundary publish inside the 10 s minimum interval is suppressed: the
-        // seqlock version must not move.
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(
-            slot.seq.load(Ordering::Acquire),
-            after_first,
-            "a second publication ran inside the 10 s minimum interval"
-        );
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(
-            slot.seq.load(Ordering::Acquire),
-            after_first,
-            "a third publication ran inside the 10 s minimum interval"
-        );
-
-        runtime
-            .shutdown_with_timeout(Duration::from_secs(2))
-            .unwrap();
-        runtime.join().unwrap();
-
-        // The final publication always fires, regardless of the interval:
-        // exactly one more version (still even), frozen after join.
-        let final_seq = slot.seq.load(Ordering::Acquire);
-        assert_eq!(
-            final_seq,
-            after_first + 2,
-            "the final publication must run exactly once despite the 10 s interval"
-        );
-        // SAFETY: as above.
-        unsafe {
-            std::env::remove_var("MINISS_METRICS_PUBLISH_MIN_MS");
-        }
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn cross_core_spawn_stress_keeps_bounded_admission_and_affinity() {
-        const TASKS: usize = 256;
-        let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-        let sleeping = &runtime.core_wakeups[1];
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !sleeping.is_sleeping() {
-            assert!(
-                Instant::now() < deadline,
-                "target worker did not enter the parked state"
-            );
-            thread::yield_now();
-        }
-
-        let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(TASKS);
-        for task_id in 0..TASKS {
-            let completed_tx = completed_tx.clone();
-            runtime
-                .spawn_on(1, async move {
-                    completed_tx
-                        .send((task_id, thread::current().name().map(str::to_owned)))
-                        .expect("completion receiver remains live");
-                })
-                .expect("bounded cross-core admission");
-        }
-        drop(completed_tx);
-
-        let mut seen = vec![false; TASKS];
-        for _ in 0..TASKS {
-            let (task_id, worker_name) = completed_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("cross-core stress task did not complete");
-            assert!(!seen[task_id], "task completed twice: {task_id}");
-            seen[task_id] = true;
-            assert_eq!(worker_name.as_deref(), Some("miniss-core-1"));
-        }
-        assert!(seen.into_iter().all(|completed| completed));
-
-        runtime
-            .shutdown_with_timeout(Duration::from_secs(1))
-            .unwrap();
-        runtime.join().unwrap();
-        assert!(runtime
-            .termination_snapshot()
-            .expect("termination snapshot")
-            .all_zero());
     }
 
     #[test]

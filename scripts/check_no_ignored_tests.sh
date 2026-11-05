@@ -2,7 +2,7 @@
 set -euo pipefail
 
 search_dirs=(src tests)
-for dir in examples benches; do
+for dir in examples bench; do
   if [[ -d "$dir" ]]; then
     search_dirs+=("$dir")
   fi

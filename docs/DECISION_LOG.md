@@ -202,3 +202,33 @@ ccaf11b → 3 条命令（docs-audit、check-backends、test-regular）；脚本
 预算；映射表被三个以上子系统共用后出现规则冲突，则升级为 per-目录映射文件；
 变异测试若在 nightly 常态化超时或产生不可判读的存活清单，先收窄 --file 范围
 再议扩面。以上任一触发时，先在本日志记一条推翻行再动 gate。
+
+## 2026-11-05 核心运行时并发/生命周期/调度死锁缺陷修复与租约状态机暂存隔离
+
+**选择了什么：**
+1. 将对抗性扫描与审查发现的 8 项核心运行时缺陷一次性修复并变基合入 `main`（commit `f6e82e3`）：
+   - `src/buffer.rs`：新增 `max_publish_len` 约束 `publish_read_len`，杜绝池化 Buffer 暴露未初始化脏内存；
+   - `src/cpu.rs`：`cancel_and_discard` 校验 token 归属与 generation，防篡改活跃 operation；就绪后端同步取消时立即可见回收 slot，防永久泄露；补全 io_uring terminal CQE 回收逻辑；
+   - `src/io/mio_poll.rs` / `src/io/uring.rs`：增加分片本地 `io_slot_generations`，拦截双重释放与过期 token 回放；修复 uring 中 `has_terminal_completion` 的 slab meta 与 slot index 混淆；
+   - `src/waker.rs`：在设置 `overflowed = true` 并发布 hint 前先清空 `scheduled`，消除 owner retry 异常中断的并发窗口；
+   - `src/io/future.rs`：在 `poll` 期间通过 `current_task_id().or(this.task_id)` 动态刷新任务 ID，避免唤醒交付给陈旧任务；
+   - `src/multicore.rs`：`spawn_on` 与 `spawn_on_any_core` 探测到目标核为当前核时，绕过跨核有界 channel 与 1.0s `recv_timeout` 阻塞，直接走本地 `push_local_spawn`/`spawn_local`，根除自派发生死锁；
+   - Tier 1 负清单门禁：增加 `scripts/check_tier1_negative_list.sh` 接入 `just fast`，将所有涉及 socket/thread/sleep 的测试从 `src/` 迁移至 `tests/`，严格维持 Tier 1 纯 CPU 性质模型的秒级与确定性；
+   - 测试与攻防套件：新增 `tests/buffer_pool_attacks.rs`、`tests/runtime_regressions.rs` 等。
+2. 租约状态机（`src/lease.rs`）目前仅处于 Phase 1 脚手架阶段，尚未端到端接入生产 I/O 驱动与内核 terminal CQE 隔离池；按业主指令，先在特性分支完整打磨并替换既有驱动路径、通过全量测试后再变基至主线；不作为未完成状态引入主线。
+
+**拒绝了什么：**
+- 拒绝在主线引入未端到端接入生产路径的 Phase 1 租约状态机半成品（避免主线包含无调用方或两套并存的割裂状态）；
+- 拒绝在主线混入尚存在诸多缺陷与不稳定性的 Tonic / gRPC / Tower 兼容层原型；
+- 拒绝采用 GitHub PR 审查流仪式（单人独立开发场景，全流程遵循“变基至主线 + 删除废弃分支”）；
+- 拒绝放宽 Tier 1 负清单（任何进入 `src/` lib 测试的 socket/sleep/thread 必须外迁至 `tests/`）。
+
+**证据：**
+- `just fast` **exit 0**：fmt、no-ignored-tests、Tier 1 负清单（0 违规）、arch-audit（0 违规）、186 个 lib 单元测试、6 个 runtime_safety_models 全部毫秒级通过；
+- 专项对抗与回归测试：`cargo test --test buffer_pool_attacks`（4/4 通过）、`cargo test --test multicore_tests`（44/44 通过，`spawn_on_self_from_worker_task_does_not_deadlock` 0.02s 通过）、`cargo test --test runtime_regressions`（12/12 通过）；
+- 架构审计 `scripts/audit_architecture.sh` 结果为 CLEAN（0 hard fail）。
+
+**推翻条件：**
+- 若租约状态机 Phase 2 完成且已将 `src/net.rs`、`src/io/uring.rs`、`src/io/mod.rs` 等遗留原语完全替换，并通过所有端到端集成测试，则按计划整体变基合入主线；
+- 若自派发直接本地分发破坏了跨核负载公平性或产生新的递归深度问题，需引入分片本地延迟分发队列。
+

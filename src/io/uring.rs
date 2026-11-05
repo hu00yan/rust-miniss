@@ -340,6 +340,9 @@ pub struct UringBackend {
     /// (`IoProvider::recycle_io_slot`), so a reissued identity can never alias
     /// a live operation. Owner-thread only.
     free_io_slots: UnsafeCell<Vec<u64>>,
+    /// Expected active generation per cpu-side slot index to guard against duplicate
+    /// releases in `recycle_io_slot`.
+    io_slot_generations: UnsafeCell<Vec<u32>>,
     /// Next never-before-issued cpu-side slot index, consumed only when the
     /// recycle pool is empty. Tracks peak in-flight operations, not cumulative
     /// operations (ledger #45).
@@ -594,9 +597,9 @@ impl UringBackend {
         result: i32,
         flags: u32,
         wake: &mut dyn FnMut(IoToken),
-    ) -> bool {
+    ) -> Option<bool> {
         if !matches!(pending_ops.get(idx), Some(PendingOp::RecvMultishot)) {
-            return false;
+            return None;
         }
         let discarded = slot_meta[idx].discard_queued_results;
         let has_more = cqueue::more(flags);
@@ -642,7 +645,8 @@ impl UringBackend {
         // CQE without IORING_CQE_F_MORE (peer close ret==0, ring exhausted
         // -ENOBUFS, error), and a canceled op may post a negative CQE even
         // with the MORE flag still set. Both must release the slot.
-        if decode_error.is_some() || !has_more || result <= 0 {
+        let is_terminal = decode_error.is_some() || !has_more || result <= 0;
+        if is_terminal {
             let pending = pending_ops.try_remove(idx);
             debug_assert!(matches!(pending, Some(PendingOp::RecvMultishot)));
             self.release_descriptor_lease(idx);
@@ -674,9 +678,13 @@ impl UringBackend {
                 // next pop or by the stream-drop cancel.
                 self.push_multishot_result(token, terminal);
                 wake(token);
+            } else {
+                // An abandoned / discarded arm must not retain orphan markers
+                // or ring buffers in the queue.
+                self.discard_multishot_queue(token);
             }
         }
-        true
+        Some(is_terminal)
     }
 
     pub fn new(entries: u32) -> io::Result<Self> {
@@ -848,6 +856,7 @@ impl UringBackend {
             descriptor_leases: UnsafeCell::new(Vec::with_capacity(capacity)),
             slot_meta: UnsafeCell::new(vec![SlotMeta::default(); capacity]),
             free_io_slots: UnsafeCell::new(Vec::new()),
+            io_slot_generations: UnsafeCell::new(Vec::new()),
             next_slot_index: Cell::new(0),
             completed_ops: UnsafeCell::new(Vec::with_capacity(capacity)),
             accept_results: UnsafeCell::new(accept_results),
@@ -916,6 +925,20 @@ impl UringBackend {
         }
     }
 
+    fn discard_all_multishot_results(&self) {
+        // SAFETY: shard-local `multishot_results`, held as the sole reference on the owning thread.
+        let results = unsafe { &mut *self.multishot_results.get() };
+        for queue in results.iter_mut().filter_map(Option::take) {
+            for result in queue {
+                if let Ok(CompletionKind::RecvMultishot { buffer_id, data }) = result {
+                    if !data.is_empty() {
+                        self.republish_multishot_buffer(buffer_id);
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     fn pack_slot(idx: usize, generation: u32) -> u64 {
         debug_assert!(idx <= u32::MAX as usize);
@@ -953,9 +976,16 @@ impl UringBackend {
     /// its previous operation reached terminal completion and its cpu-side
     /// slot was fully consumed.
     fn allocate_io_token(&self) -> Result<IoToken, IoError> {
-        // SAFETY: `free_io_slots` is shard-local; submit runs on the owner thread.
+        // SAFETY: `free_io_slots` and `io_slot_generations` are shard-local; submit runs on the owner thread.
+        let generations = unsafe { &mut *self.io_slot_generations.get() };
         let free = unsafe { &mut *self.free_io_slots.get() };
         if let Some(id) = free.pop() {
+            let slot = (id & 0xffff_ffff) as usize;
+            let gen = (id >> 32) as u32;
+            if slot >= generations.len() {
+                generations.resize(slot + 1, 0);
+            }
+            generations[slot] = gen;
             return Ok(IoToken::from_id(id));
         }
         let idx = self.next_slot_index.get();
@@ -963,6 +993,11 @@ impl UringBackend {
             .checked_add(1)
             .ok_or_else(|| IoError::Other("io slot index space exhausted".into()))?;
         self.next_slot_index.set(next);
+        let slot = idx as usize;
+        if slot >= generations.len() {
+            generations.resize(slot + 1, 0);
+        }
+        generations[slot] = 1;
         Ok(IoToken::from_id(Self::pack_slot(idx as usize, 1)))
     }
 
@@ -1076,7 +1111,7 @@ impl UringBackend {
                 // SAFETY: this is the fused drain's own contract (owner thread,
                 // live slot with verified generation, CQE not consumed
                 // elsewhere); `handle_multishot_cqe` documents the rest.
-                if unsafe {
+                if let Some(is_terminal) = unsafe {
                     self.handle_multishot_cqe(
                         pending_ops,
                         slot_meta,
@@ -1087,6 +1122,14 @@ impl UringBackend {
                         &mut wake,
                     )
                 } {
+                    if is_terminal {
+                        // If the operation was abandoned/cancelled while in-flight,
+                        // consume the discarded marker and recycle the slot.
+                        // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                        unsafe {
+                            let _ = io_state.take_discarded(token);
+                        }
+                    }
                     processed += 1;
                     if processed >= self.drain_batch_size.min(batch_limit) {
                         break;
@@ -1095,10 +1138,37 @@ impl UringBackend {
                 }
             }
 
-            // Multishot accept: stays armed, result goes into accept_results VecDeque.
+            // Multishot poll / accept / repeat operations:
             // A negative CQE is terminal even if a canceled multishot op
             // carries the MORE flag; route it through terminal cleanup.
             if has_more && result >= 0 {
+                if matches!(pending_ops.get(idx), Some(PendingOp::PollAdd)) {
+                    // Multishot poll results are ordinary repeated
+                    // completions. Keep the operation and descriptor lease
+                    // alive until a terminal CQE arrives.
+                    if !slot_meta[idx].discard_queued_results {
+                        let completion_result = Ok(CompletionKind::PollAdd {
+                            events: result as u32,
+                        });
+                        // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                        if let Some(task_id) = unsafe { io_state.take_pending_task(token) } {
+                            io_state.push_owner_completion(task_id, token, completion_result);
+                            let _ = io_state.take_waker(token);
+                        // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                        } else if let Some(waker) = unsafe {
+                            io_state.insert_completed_and_take_waker(token, completion_result)
+                        } {
+                            wakeups += 1;
+                            waker.wake();
+                        }
+                    }
+                    processed += 1;
+                    if processed >= self.drain_batch_size.min(batch_limit) {
+                        break;
+                    }
+                    continue;
+                }
+
                 if let Some(PendingOp::Accept {
                     addr_storage,
                     addr_len,
@@ -2132,12 +2202,32 @@ impl IoProvider for UringBackend {
             .map(VecDeque::len)
             .sum::<usize>();
         // Multishot receive results are accepted work the consumer still
-        // owes a read for; count them so graceful shutdown cannot exit early.
-        // SAFETY: same shard-local storage, read only by this owner thread.
-        let queued_multishot = unsafe { &*self.multishot_results.get() }
+        // owes a read for; count them only if the arm is still active and
+        // not discarded, so orphaned markers cannot block graceful shutdown.
+        // SAFETY: shard-local storage, read only on the owning runtime thread.
+        let slot_meta = unsafe { &*self.slot_meta.get() };
+        // SAFETY: shard-local storage, read only on the owning runtime thread.
+        let pending_ops = unsafe { &*self.pending_ops.get() };
+        // SAFETY: shard-local storage, read only on the owning runtime thread.
+        let multishot_results = unsafe { &*self.multishot_results.get() };
+        let queued_multishot = multishot_results
             .iter()
-            .filter_map(Option::as_ref)
-            .map(VecDeque::len)
+            .enumerate()
+            .filter_map(|(idx, queue)| {
+                let queue = queue.as_ref()?;
+                if idx < slot_meta.len() {
+                    let meta = slot_meta[idx];
+                    if meta.token_id == 0
+                        || meta.discard_queued_results
+                        || pending_ops.get(idx).is_none()
+                    {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+                Some(queue.len())
+            })
             .sum::<usize>();
         // SAFETY: same shard-local storage, read only by this owner thread.
         let completed = unsafe { &*self.completed_ops.get() }.len();
@@ -2189,8 +2279,16 @@ impl IoProvider for UringBackend {
     /// bounded by peak in-flight operations instead of cumulative operations
     /// (ledger #45).
     fn recycle_io_slot(&self, token: IoToken) {
-        // SAFETY: `free_io_slots` is shard-local; this trait method is only
+        let slot = (token.id() & 0xffff_ffff) as usize;
+        let gen = (token.id() >> 32) as u32;
+        // SAFETY: `io_slot_generations` and `free_io_slots` are shard-local; this trait method is only
         // reached from cpu-state release paths on the owning thread.
+        let generations = unsafe { &mut *self.io_slot_generations.get() };
+        if slot >= generations.len() || generations[slot] != gen {
+            // Duplicate release or stale generation: ignore!
+            return;
+        }
+        generations[slot] = 0;
         unsafe { &mut *self.free_io_slots.get() }.push(Self::recycled_token_id(token));
     }
 
@@ -2284,6 +2382,38 @@ impl IoProvider for UringBackend {
         true
     }
 
+    fn has_terminal_completion(&self, token: IoToken) -> bool {
+        let idx = token.slot_index();
+        // SAFETY: multishot_results, slot_meta, and pending_ops are shard-local, read on the owner thread.
+        let multishot_results = unsafe { &*self.multishot_results.get() };
+        if idx >= multishot_results.len() {
+            return false;
+        }
+        let Some(queue) = multishot_results[idx].as_ref() else {
+            return false;
+        };
+        if queue.is_empty() {
+            return false;
+        }
+        // Verify the queue contains a terminal entry (empty data for EOF, or any Err including MULTISHOT_ARM_TERMINATED)
+        let has_terminal_entry = queue.iter().any(|item| match item {
+            Ok(CompletionKind::RecvMultishot { data, .. }) => data.is_empty(),
+            Err(_) => true,
+            _ => false,
+        });
+        if !has_terminal_entry {
+            return false;
+        }
+        // SAFETY: shard-local storage, read only on the owning runtime thread.
+        let slot_meta = unsafe { &*self.slot_meta.get() };
+        // SAFETY: shard-local storage, read only on the owning runtime thread.
+        let pending_ops = unsafe { &*self.pending_ops.get() };
+        let is_active = slot_meta.iter().enumerate().any(|(slot_idx, meta)| {
+            meta.token_id == token.id() && pending_ops.get(slot_idx).is_some()
+        });
+        !is_active
+    }
+
     fn cancel_all(&self) {
         // SAFETY: shard-local `pending_ops`, read on the owning runtime thread only.
         let pending_ops = unsafe { &*self.pending_ops.get() };
@@ -2298,6 +2428,7 @@ impl IoProvider for UringBackend {
             let _ = self.cancel(token);
         }
         self.discard_all_accept_results();
+        self.discard_all_multishot_results();
         self.flush_logged();
     }
 
@@ -2436,7 +2567,7 @@ impl IoProvider for UringBackend {
                 // SAFETY: this drain runs on the owning thread with a live
                 // slot whose generation was verified above and a CQE no other
                 // path consumed; `handle_multishot_cqe` documents the rest.
-                if unsafe {
+                if let Some(is_terminal) = unsafe {
                     self.handle_multishot_cqe(
                         pending_ops,
                         slot_meta,
@@ -2447,6 +2578,12 @@ impl IoProvider for UringBackend {
                         &mut wake,
                     )
                 } {
+                    if is_terminal {
+                        // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                        crate::cpu::try_with_io_state(|io_state| unsafe {
+                            let _ = io_state.take_discarded(token);
+                        });
+                    }
                     processed += 1;
                     if processed >= self.drain_batch_size {
                         break;
@@ -2640,6 +2777,10 @@ impl IoProvider for UringBackend {
             }
         }
         Some(popped)
+    }
+
+    fn discard_multishot_recv_queue(&self, token: IoToken) {
+        self.discard_multishot_queue(token);
     }
 
     fn supports_multishot_accept(&self) -> bool {
@@ -3179,10 +3320,11 @@ mod tests {
             (&rent_reader, rent_payload.as_slice()),
         ] {
             let mut actual = vec![0; expected.len()];
-            // SAFETY: `actual` is writable for its full length and the reader
-            // remains open; each corresponding completed write filled this pipe.
-            let read =
-                unsafe { libc::read(reader.as_raw_fd(), actual.as_mut_ptr().cast(), actual.len()) };
+            let read = {
+                // SAFETY: `actual` is writable for its full length and the reader
+                // remains open; each corresponding completed write filled this pipe.
+                unsafe { libc::read(reader.as_raw_fd(), actual.as_mut_ptr().cast(), actual.len()) }
+            };
             assert_eq!(read, expected.len() as libc::ssize_t);
             assert_eq!(&actual, expected);
         }
@@ -3200,10 +3342,9 @@ mod tests {
 
             let mut fds = [-1; 2];
             // SAFETY: `fds` is a live two-element array for socketpair output.
-            assert_eq!(
-                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
-                0
-            );
+            let ret =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+            assert_eq!(ret, 0);
             // SAFETY: socketpair transferred ownership of the writer fd here.
             let writer = unsafe { OwnedFd::from_raw_fd(fds[0]) };
             // SAFETY: close the peer to make both writes return EPIPE.
@@ -3535,10 +3676,9 @@ mod multishot_recv_tests {
         let mut fds = [-1; 2];
         // SAFETY: `fds` is a live two-element array for socketpair output;
         // both descriptors are owned by the caller on success.
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
-            0
-        );
+        let ret =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(ret, 0);
         // SAFETY: socketpair transferred ownership of both descriptors here.
         unsafe { [OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])] }
     }
@@ -3756,6 +3896,62 @@ mod multishot_recv_tests {
     }
 
     #[test]
+    fn multishot_orphaned_results_do_not_poison_quiescence() {
+        let backend =
+            UringBackend::new_with_options(8, multishot_options(8, 4096)).expect("backend");
+        let [reader, writer] = socketpair();
+        let token = backend
+            .submit(Op::RecvMultishot {
+                fd: reader.as_raw_fd(),
+                buf_group: MULTISHOT_BUF_GROUP,
+            })
+            .expect("multishot arm admission");
+        peer_write(&writer, b"unpopped-data");
+        drop(writer); // Peer closes connection
+        backend.flush_logged();
+
+        // Drain completions from kernel: terminal CQE is consumed and op is retired.
+        for _ in 0..10 {
+            let _ = backend.park(Duration::from_millis(20));
+            let _ = backend.drain_completions();
+            if backend.has_terminal_completion(token) {
+                break;
+            }
+        }
+        assert!(backend.has_terminal_completion(token));
+
+        // Even though consumer never popped results from multishot_results,
+        // pending_operation_count must cleanly reach 0 because the kernel arm is retired.
+        assert_eq!(backend.pending_operation_count(), 0);
+
+        // Backend shutdown cancels all and purges all queues
+        backend.cancel_all();
+        assert_eq!(backend.pending_operation_count(), 0);
+
+        // Explicit discard also empties the queue and republishes ring buffers
+        backend.discard_multishot_recv_queue(token);
+        assert!(!backend.has_terminal_completion(token));
+    }
+
+    #[test]
+    fn multishot_cancel_all_purges_all_queues() {
+        let backend =
+            UringBackend::new_with_options(8, multishot_options(8, 4096)).expect("backend");
+        let [reader, _writer] = socketpair();
+        let _token = backend
+            .submit(Op::RecvMultishot {
+                fd: reader.as_raw_fd(),
+                buf_group: MULTISHOT_BUF_GROUP,
+            })
+            .expect("multishot arm admission");
+        backend.flush_logged();
+
+        // Arm is active. cancel_all() must cancel active arms and purge multishot queues
+        backend.cancel_all();
+        assert_eq!(backend.pending_operation_count(), 0);
+    }
+
+    #[test]
     fn multishot_ring_exhaustion_terminates_arm_and_republishes_on_pop() {
         // A four-buffer ring: write five chunks without consuming anything.
         let backend = UringBackend::new_with_options(8, multishot_options(4, 64)).expect("backend");
@@ -3887,11 +4083,11 @@ mod multishot_recv_tests {
         // `Op::ReadRent` lowers to recv(2) (the socket-facing rented API), so
         // the probe must use a socketpair, not a pipe.
         let mut fds = [-1; 2];
-        // SAFETY: `fds` is a live two-element array for socketpair output.
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
-            0
-        );
+        let ret = {
+            // SAFETY: `fds` is a live two-element array for socketpair output.
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }
+        };
+        assert_eq!(ret, 0);
         let token = backend
             .submit(Op::ReadRent {
                 fd: fds[0],

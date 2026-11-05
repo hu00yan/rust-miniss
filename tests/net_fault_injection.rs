@@ -344,3 +344,33 @@ fn test_500_randomized_cancellation_races() {
         });
     });
 }
+
+#[test]
+fn fault_tcp_stream_hyper_read_intercepts_reset_fault() {
+    use hyper::rt::ReadBuf;
+    use std::mem::MaybeUninit;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let client_injector = FaultInjector::from_sequence([SocketFault::Reset]);
+        let server_injector = FaultInjector::pass_through();
+        let (mut client, _server) = fault_tcp_pair(client_injector, server_injector).unwrap();
+
+        let mut storage = [MaybeUninit::uninit(); 128];
+        let mut buf = ReadBuf::uninit(&mut storage);
+        let cursor = buf.unfilled();
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Must intercept reset fault and return ECONNRESET
+        let poll_res = hyper::rt::Read::poll_read(Pin::new(&mut client), &mut cx, cursor);
+        match poll_res {
+            Poll::Ready(Err(err)) => {
+                assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+            }
+            other => panic!("expected ECONNRESET, got {:?}", other),
+        }
+    });
+}

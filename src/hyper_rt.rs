@@ -26,16 +26,22 @@ where
         // cores and then block this shard for up to 1s waiting for the
         // admission ack.
         if crate::cpu::current_core_id().is_some() {
-            self.runtime
-                .spawn_local(fut)
-                .expect("hyper local task admission queue exhausted");
+            if let Err(e) = self.runtime.spawn_local(fut) {
+                tracing::warn!(
+                    error = %e,
+                    "hyper local task admission queue exhausted; shedding load"
+                );
+            }
             return;
         }
         // Not on a worker shard (hyper driven from `block_on` on the main
         // thread): the cross-core path is the only option there.
-        self.runtime
-            .spawn(fut)
-            .expect("hyper background task spawn failed");
+        if let Err(e) = self.runtime.spawn(fut) {
+            tracing::warn!(
+                error = %e,
+                "hyper background task spawn failed; shedding load"
+            );
+        }
     }
 }
 

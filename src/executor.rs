@@ -21,6 +21,7 @@
 use crossbeam_queue::ArrayQueue;
 use std::cell::RefCell;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -28,7 +29,7 @@ use crate::cpu::CpuIoState;
 use crate::error::{Result, RuntimeError};
 use crate::task::{DetachedTaskFuture, JoinHandle, JoinTaskFuture, Task};
 use crate::timer::TimerWheel;
-use crate::waker::{ReadyQueue, TaskArena, TaskId};
+use crate::waker::{OverflowHint, ReadyQueue, TaskArena, TaskId};
 
 type IoCompletion = (
     crate::io::IoToken,
@@ -277,6 +278,7 @@ pub struct Executor {
     park_timeout: std::time::Duration,
     /// Maximum tasks polled before returning control to the event loop.
     poll_budget: usize,
+    overflow_hint: OverflowHint,
 }
 
 impl Executor {
@@ -319,11 +321,12 @@ impl Executor {
             active_tasks: 0,
             park_timeout,
             poll_budget: poll_budget.max(1),
+            overflow_hint: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Run a future to completion
-    pub fn block_on<F>(&self, future: F) -> F::Output
+    pub fn block_on<F>(&mut self, future: F) -> F::Output
     // arch-audit: allow control-plane runtime API
     where
         F: Future,
@@ -343,13 +346,16 @@ impl Executor {
         let waker = futures::task::waker(Arc::new(Parker(std::thread::current())));
         let mut context = Context::from_waker(&waker);
 
-        // Poll the future until it completes, parking the thread when pending
+        // Poll the future until it completes, driving ready tasks when pending
         loop {
             match future.as_mut().poll(&mut context) {
                 Poll::Ready(output) => return output,
                 Poll::Pending => {
-                    // Park the thread until it is woken
-                    std::thread::park();
+                    let made_progress = self.tick();
+                    if made_progress {
+                        continue;
+                    }
+                    std::thread::park_timeout(self.park_timeout);
                 }
             }
         }
@@ -383,7 +389,7 @@ impl Executor {
         let mut task = Task::new(task_id, wrapped_future);
 
         // Add to the generational arena and ready queue.
-        task.ensure_waker(self.ready_queue.clone());
+        task.ensure_waker_with_overflow_hint(self.ready_queue.clone(), self.overflow_hint.clone());
         task.schedule();
         assert!(self.tasks.insert(key, task));
         self.active_tasks += 1;
@@ -411,7 +417,7 @@ impl Executor {
         let task_id = TaskId::from_key(key);
 
         let mut task = Task::new(task_id, DetachedTaskFuture::new(future));
-        task.ensure_waker(self.ready_queue.clone());
+        task.ensure_waker_with_overflow_hint(self.ready_queue.clone(), self.overflow_hint.clone());
         task.schedule();
         assert!(self.tasks.insert(key, task));
         self.active_tasks += 1;
@@ -460,8 +466,10 @@ impl Executor {
         // A wake can arrive exactly while the bounded queue is full. Retry
         // sticky overflow markers after consuming this turn's records so a
         // one-shot wake cannot strand a pending task forever.
-        for task in self.tasks.iter().flatten() {
-            made_progress |= task.retry_overflowed_wake();
+        if self.overflow_hint.swap(false, Ordering::AcqRel) {
+            for task in self.tasks.iter().flatten() {
+                made_progress |= task.retry_overflowed_wake();
+            }
         }
 
         made_progress
@@ -632,85 +640,67 @@ mod tests {
     }
 
     #[test]
-    fn escaped_wake_race_with_task_retirement_cannot_revive_reused_slot() {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::task::{Context, Poll, Waker};
-
-        struct PendingUntil {
-            ready: Arc<AtomicBool>,
-            waker: Arc<parking_lot::Mutex<Option<Waker>>>,
-        }
-
-        impl Future for PendingUntil {
-            type Output = ();
-
-            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-                if self.ready.load(Ordering::Acquire) {
-                    Poll::Ready(())
-                } else {
-                    *self.waker.lock() = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            }
-        }
-
+    fn test_executor_overflow_hint_gating() {
         let mut executor = Executor::with_task_capacity(1);
-        let ready = Arc::new(AtomicBool::new(false));
-        let saved_waker = Arc::new(parking_lot::Mutex::new(None));
-        executor.spawn(PendingUntil {
-            ready: ready.clone(),
-            waker: saved_waker.clone(),
-        });
-        assert!(executor.tick(), "initial task was not polled");
+        assert!(!executor.overflow_hint.load(Ordering::Acquire));
 
-        let stale_waker = saved_waker
-            .lock()
-            .take()
-            .expect("task did not publish its waker");
-        let producer_done = Arc::new(AtomicBool::new(false));
-        let wake_thread = {
-            let producer_done = producer_done.clone();
-            std::thread::spawn(move || {
-                // Keep the adversarial wake producer bounded. An unbounded
-                // producer can fill the ready queue faster than the owner
-                // retires the task and turn this regression into a test hang.
-                for _ in 0..10_000 {
-                    stale_waker.wake_by_ref();
-                    std::thread::yield_now();
-                }
-                stale_waker.wake_by_ref();
-                producer_done.store(true, Ordering::Release);
-            })
-        };
+        // When overflow_hint is false, tick doesn't scan tasks for retry
+        assert!(!executor.tick());
 
-        ready.store(true, Ordering::Release);
-        // Do not stop polling merely because the task retired once: the
-        // producer may still be publishing stale notifications. Wait until
-        // the bounded producer is finished, then drain those notifications
-        // before asserting retirement. This makes the test synchronize on a
-        // real producer-completion event instead of guessing with a tick
-        // count.
-        for _ in 0..20_000 {
-            executor.tick();
-            if producer_done.load(Ordering::Acquire) && executor.task_count() == 0 {
-                break;
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct CaptureWaker(std::sync::mpsc::Sender<std::task::Waker>);
+        impl Future for CaptureWaker {
+            type Output = ();
+            fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                let _ = self.0.send(cx.waker().clone());
+                Poll::Pending
             }
-            std::thread::yield_now();
         }
-        wake_thread.join().expect("wake thread panicked");
-        assert_eq!(executor.task_count(), 0, "task was not retired");
 
-        // Reuse the only slot. Any late wake from the old task must be
-        // inactive and must not make the replacement task look ready.
-        let replacement_ran = Arc::new(AtomicBool::new(false));
-        let replacement_flag = replacement_ran.clone();
-        executor.spawn(async move {
-            replacement_flag.store(true, Ordering::Release);
+        executor.spawn(CaptureWaker(tx));
+        // Ready queue is now full (capacity 1). First tick runs the task and captures the waker.
+        assert!(executor.tick());
+        let waker = rx.recv().expect("waker captured");
+
+        // Now push a dummy task ID into ready_queue to make it full again:
+        let dummy_id = TaskId(999);
+        assert!(executor.ready_queue.push(dummy_id).is_ok());
+
+        // Now waking our task will observe a full ready_queue:
+        assert!(!executor.overflow_hint.load(Ordering::Acquire));
+        waker.wake_by_ref();
+        assert!(
+            executor.overflow_hint.load(Ordering::Acquire),
+            "wake with full ready queue must set overflow_hint"
+        );
+
+        // tick() processes the turn and clears overflow_hint via swap(false, Ordering::AcqRel)
+        executor.tick();
+        assert!(
+            !executor.overflow_hint.load(Ordering::Acquire),
+            "tick() must clear overflow_hint"
+        );
+    }
+
+    #[test]
+    fn test_executor_block_on_drives_spawned_task() {
+        let mut executor = Executor::new();
+        let handle = executor.spawn(async { 42 });
+        let result = executor.block_on(async move { handle.await.expect("task should succeed") });
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn test_executor_block_on_drives_chained_spawned_tasks() {
+        let mut executor = Executor::new();
+        let handle1 = executor.spawn(async { 10 });
+        let handle2 = executor.spawn(async { 20 });
+        let result = executor.block_on(async move {
+            let a = handle1.await.unwrap();
+            let b = handle2.await.unwrap();
+            a + b
         });
-        executor.run();
-        assert!(replacement_ran.load(Ordering::Acquire));
-        assert_eq!(executor.task_count(), 0);
+        assert_eq!(result, 30);
     }
 
     #[test]

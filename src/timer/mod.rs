@@ -116,6 +116,12 @@ impl TimerWheel {
     pub fn schedule(&mut self, at: Instant, waker: &Waker) -> TimerId {
         debug_assert!(self.resolution_ms > 0, "Timer resolution must be non-zero");
 
+        // If the wheel was idle with no pending timers, fast-forward current_tick
+        // to the present time so distance and rounds are calculated relative to now.
+        if self.pending_timers == 0 {
+            self.current_tick = self.current_tick.max(self.instant_to_tick(Instant::now()));
+        }
+
         // Use ceiling division: ensures the deadline tick is strictly at or after `at`.
         // Without this, a timer scheduled at 7.5ms would be placed at tick 7 (floor),
         // fire at real time 7.0ms — 0.5ms before the user's deadline.
@@ -179,22 +185,74 @@ impl TimerWheel {
             return;
         }
 
+        if self.pending_timers == 0 {
+            self.current_tick = target_tick.saturating_add(1);
+            return;
+        }
+
+        let num_slots = self.num_slots as u64;
+        let total_ticks = target_tick
+            .saturating_sub(self.current_tick)
+            .saturating_add(1);
+        let full_rounds = total_ticks / num_slots;
+
+        if full_rounds > 0 {
+            let start_slot = (self.current_tick % num_slots) as usize;
+            for offset in 0..self.num_slots {
+                if self.pending_timers == 0 {
+                    break;
+                }
+                let slot_index = (start_slot + offset) % self.num_slots;
+                if let Some(slot) = self.slots.get_mut(slot_index) {
+                    if !slot.is_empty() {
+                        slot.retain(|_, entry| {
+                            if entry.remaining_rounds < full_rounds {
+                                self.pending_timers = self.pending_timers.saturating_sub(1);
+                                ready.push(std::mem::replace(
+                                    &mut entry.waker,
+                                    Waker::noop().clone(),
+                                ));
+                                false
+                            } else {
+                                entry.remaining_rounds -= full_rounds;
+                                true
+                            }
+                        });
+                    }
+                }
+            }
+            self.current_tick = self.current_tick.saturating_add(full_rounds * num_slots);
+            if self.pending_timers == 0 {
+                self.current_tick = target_tick.saturating_add(1);
+                return;
+            }
+        }
+
         while self.current_tick <= target_tick {
-            let slot_index = (self.current_tick % self.num_slots as u64) as usize;
+            if self.pending_timers == 0 {
+                self.current_tick = target_tick.saturating_add(1);
+                break;
+            }
+            let slot_index = (self.current_tick % num_slots) as usize;
 
             if let Some(slot) = self.slots.get_mut(slot_index) {
-                slot.retain(|_, entry| {
-                    if entry.remaining_rounds == 0 {
-                        self.pending_timers = self.pending_timers.saturating_sub(1);
-                        ready.push(std::mem::replace(&mut entry.waker, Waker::noop().clone()));
-                        false
-                    } else {
-                        entry.remaining_rounds -= 1;
-                        true
-                    }
-                });
+                if !slot.is_empty() {
+                    slot.retain(|_, entry| {
+                        if entry.remaining_rounds == 0 {
+                            self.pending_timers = self.pending_timers.saturating_sub(1);
+                            ready.push(std::mem::replace(&mut entry.waker, Waker::noop().clone()));
+                            false
+                        } else {
+                            entry.remaining_rounds -= 1;
+                            true
+                        }
+                    });
+                }
             }
 
+            if self.current_tick == u64::MAX {
+                break;
+            }
             self.current_tick = self.current_tick.saturating_add(1);
         }
     }
@@ -403,5 +461,75 @@ mod tests {
         wheel.expire(now + Duration::from_millis(100), &mut ready);
         assert_eq!(ready.len(), 1);
         assert_eq!(wheel.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_idle_period_then_schedule_new_timer() {
+        let mut wheel = TimerWheel::new(64, 1);
+        let waker = create_test_waker();
+
+        // Simulate 100 seconds of idle time without timers by shifting start_time back
+        wheel.start_time -= Duration::from_secs(100);
+        assert_eq!(wheel.current_tick, 0);
+        assert_eq!(wheel.pending_count(), 0);
+
+        // Schedule a timer for 10ms in the future
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(10);
+        wheel.schedule(deadline, &waker);
+
+        // current_tick must have synchronized to ~100,000 instead of staying 0
+        let now_tick = wheel.instant_to_tick(now);
+        assert!(
+            wheel.current_tick >= now_tick,
+            "current_tick ({}) must synchronize to at least now_tick ({})",
+            wheel.current_tick,
+            now_tick
+        );
+
+        // At deadline + 1ms (to cover ceil division boundary), the timer must expire promptly
+        let mut ready = Vec::new();
+        wheel.expire(deadline + Duration::from_millis(1), &mut ready);
+        assert_eq!(
+            ready.len(),
+            1,
+            "timer must expire at deadline without idle freeze"
+        );
+        assert_eq!(wheel.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_schedule_timers_jump_over_idle_gap() {
+        let mut wheel = TimerWheel::new(16, 1);
+        let now = wheel.start_time;
+
+        let waker1 = create_test_waker();
+        let waker2 = create_test_waker();
+
+        // Schedule timer 15ms and timer 35ms
+        wheel.schedule(now + Duration::from_millis(15), &waker1);
+        wheel.schedule(now + Duration::from_millis(35), &waker2);
+        assert_eq!(wheel.pending_count(), 2);
+
+        let mut ready = Vec::new();
+
+        // Check before any timer expires (10ms)
+        wheel.expire(now + Duration::from_millis(10), &mut ready);
+        assert_eq!(ready.len(), 0);
+        assert_eq!(wheel.pending_count(), 2);
+
+        // Advance to 20ms: timer 1 (15ms) must expire, timer 2 (35ms) remains pending
+        wheel.expire(now + Duration::from_millis(20), &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(wheel.pending_count(), 1);
+
+        // Jump over an idle gap of 5000ms (many multi-round wheel rotations) past 35ms
+        ready.clear();
+        wheel.expire(now + Duration::from_millis(5000), &mut ready);
+        // Timer 2 (35ms) must fire during the multi-round skip
+        assert_eq!(ready.len(), 1);
+        assert_eq!(wheel.pending_count(), 0);
+        // current_tick must be fast-forwarded to target_tick + 1
+        assert_eq!(wheel.current_tick, 5001);
     }
 }

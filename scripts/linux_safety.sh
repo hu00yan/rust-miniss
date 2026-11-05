@@ -56,9 +56,9 @@ run_exact --test runtime_regressions tcp_pending_read_drop_is_drained_before_lat
 run_exact --lib io::uring::tests::queued_read_cancel_drains_terminal_cqe -- --exact
 run_exact --lib io::uring::tests::submitted_read_cancel_drains_terminal_cqe -- --exact
 run_exact --lib io::uring::tests::small_completion_drain_batches_reclaim_all_terminal_operations -- --exact
-run_exact --lib multicore::tests::termination_snapshot_is_zero_after_join -- --exact
-run_exact --lib multicore::tests::cross_core_spawn_wakes_a_parked_worker -- --exact
-run_exact --lib multicore::tests::cross_core_spawn_stress_keeps_bounded_admission_and_affinity -- --exact
+run_exact --test multicore_tests termination_snapshot_is_zero_after_join -- --exact
+run_exact --test multicore_tests cross_core_spawn_wakes_a_parked_worker -- --exact
+run_exact --test multicore_tests cross_core_spawn_stress_keeps_bounded_admission_and_affinity -- --exact
 run_exact --test runtime_regressions multicore_loaded_timer_shutdown_publishes_zero_termination_snapshot -- --exact
 run_exact --all-features --test quinn_h3 quinn_endpoints_run_on_separate_owned_shards -- --exact
 run_exact --all-features --test quinn_h3 quinn_peer_close_is_observed_by_the_client -- --exact

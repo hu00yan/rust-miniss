@@ -153,6 +153,7 @@ impl Future for IoFuture {
                 }
             }
 
+            this.task_id = crate::cpu::current_task_id().or(this.task_id);
             // Store the waker and cached task id in one slot lookup.
             // SAFETY: Single-threaded access.
             unsafe { state.store_waker_and_pending_task(this.token, cx.waker(), this.task_id) };

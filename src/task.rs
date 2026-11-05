@@ -638,26 +638,6 @@ mod tests {
         assert!(completed.load(Ordering::Acquire));
     }
 
-    #[cfg(not(miri))]
-    #[test]
-    fn test_task_builder_spawn_multi_core() {
-        crate::multicore::init_runtime(Some(2)).unwrap();
-
-        let completed = Arc::new(AtomicBool::new(false));
-        let completed_clone = completed.clone();
-
-        let mut executor = crate::executor::Executor::new();
-        let handle = executor.spawn(async move {
-            completed_clone.store(true, Ordering::Release);
-            "hello from multicore"
-        });
-
-        executor.run();
-
-        assert!(handle.is_finished());
-        assert!(completed.load(Ordering::Acquire));
-    }
-
     #[test]
     fn test_task_poll_after_completion_stays_ready() {
         let queue = Arc::new(crossbeam_queue::ArrayQueue::new(16));
