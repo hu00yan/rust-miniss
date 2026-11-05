@@ -4,8 +4,6 @@
 //! It supports basic HTTP/1.1 request parsing and response generation.
 
 use crate::net::AsyncTcpStream;
-#[cfg(target_os = "linux")]
-use crate::Buffer;
 use futures::io::AsyncWrite;
 use smallvec::SmallVec;
 use std::collections::HashMap;
