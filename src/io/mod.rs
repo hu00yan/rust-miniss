@@ -919,7 +919,7 @@ pub enum Op {
     ReadFile {
         fd: i32,
         offset: u64,
-        len: usize,
+        buffer: Buffer,
     },
     WriteFile {
         fd: i32,

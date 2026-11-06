@@ -76,18 +76,36 @@ impl AsyncFile {
     }
 
     /// Reads at most `len` bytes starting at `offset`.
+    ///
+    /// The borrowed shape: allocates a buffer. For zero-allocation loops,
+    /// prefer [`AsyncFile::read_rent_at`].
     pub async fn read_at(
         &self,
         offset: u64,
         len: usize,
     ) -> io::Result<(usize, crate::buffer::Buffer)> {
+        let buf = crate::buffer::Buffer::new_aligned_uninitialized(len, 4096);
+        self.read_rent_at(offset, buf).await
+    }
+
+    /// Reads into `buffer` at `offset`, returning the bytes read and the
+    /// caller's buffer back.
+    ///
+    /// The file-side mirror of `AsyncTcpStream::read_rent` and
+    /// `AsyncFile::write_rent_at`: the caller hands over an owned buffer
+    /// ([`crate::buffer::RentBuffer`]), the runtime writes directly into it,
+    /// and the exact same buffer allocation comes back without heap allocations.
+    pub async fn read_rent_at<T>(&self, offset: u64, buffer: T) -> io::Result<(usize, T)>
+    where
+        T: crate::buffer::RentBuffer,
+    {
         let op = Op::ReadFile {
             fd: self.inner.as_raw_fd(),
             offset,
-            len,
+            buffer: buffer.into(),
         };
         self.run(op, |completion| match completion {
-            CompletionKind::ReadFile { bytes_read, data } => Some((bytes_read, data)),
+            CompletionKind::ReadFile { bytes_read, data } => Some((bytes_read, T::from(data))),
             _ => None,
         })
         .await

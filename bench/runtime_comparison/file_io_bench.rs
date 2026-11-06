@@ -538,10 +538,14 @@ fn bench_miniss_seq_read(path: &Path, file_size: usize, block_size: usize) -> f6
     runtime.block_on(async move {
         let file = AsyncFile::open(&path).expect("miniss open");
         let mut offset = 0u64;
+        let mut buf = rust_miniss::Buffer::new_aligned_uninitialized(block_size, 4096);
         let t0 = Instant::now();
         while (offset as usize) < file_size {
-            let chunk = ((file_size - offset as usize).min(block_size)) as usize;
-            let (n, _b) = file.read_at(offset, chunk).await.expect("miniss read_at");
+            let (n, rbuf) = file
+                .read_rent_at(offset, buf)
+                .await
+                .expect("miniss read_rent_at");
+            buf = rbuf;
             if n == 0 {
                 break;
             }
@@ -576,11 +580,16 @@ fn bench_miniss_rand_read(
             let stop = stop.clone();
             async move {
                 let mut samples = Vec::new();
+                let mut buf = rust_miniss::Buffer::new_aligned_uninitialized(block_size, 4096);
                 while !stop.load(Ordering::Relaxed) {
                     let blk = rand::random::<usize>() % max_blocks;
                     let offset = (blk * block_size) as u64;
                     let t0 = Instant::now();
-                    let (n, _b) = file.read_at(offset, block_size).await.expect("miniss read_at");
+                    let (n, rbuf) = file
+                        .read_rent_at(offset, buf)
+                        .await
+                        .expect("miniss read_rent_at");
+                    buf = rbuf;
                     if n > 0 {
                         samples.push(t0.elapsed().as_micros() as u64);
                     }

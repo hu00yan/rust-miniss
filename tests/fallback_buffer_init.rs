@@ -47,7 +47,7 @@ fn fallback_file_read_publishes_only_short_read_and_eof_lengths() {
         .submit(Op::ReadFile {
             fd: file.as_raw_fd(),
             offset: 0,
-            len: 32,
+            buffer: Buffer::new_uninitialized(32),
         })
         .expect("submit short file read");
     match completion(&backend, token).expect("short file read") {
@@ -63,7 +63,7 @@ fn fallback_file_read_publishes_only_short_read_and_eof_lengths() {
         .submit(Op::ReadFile {
             fd: file.as_raw_fd(),
             offset: 3,
-            len: 32,
+            buffer: Buffer::new_uninitialized(32),
         })
         .expect("submit EOF read");
     match completion(&backend, eof).expect("EOF read") {
@@ -82,7 +82,7 @@ fn fallback_file_read_reports_error_without_a_buffer_completion() {
         .submit(Op::ReadFile {
             fd: -1,
             offset: 0,
-            len: 8,
+            buffer: Buffer::new_uninitialized(8),
         })
         .expect_err("invalid descriptor must fail admission");
 

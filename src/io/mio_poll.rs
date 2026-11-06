@@ -131,8 +131,12 @@ fn dup_owned_file(fd: RawFd) -> io::Result<std::fs::File> {
 
 /// Read a file at an explicit offset without changing the shared open-file
 /// description offset (which `dup` would otherwise share with the caller).
-fn read_file_at(file: &std::fs::File, offset: u64, len: usize) -> io::Result<CompletionKind> {
-    let mut buffer = Buffer::new_zeroed(len);
+fn read_file_at(
+    file: &std::fs::File,
+    offset: u64,
+    mut buffer: Buffer,
+) -> io::Result<CompletionKind> {
+    buffer.prepare_for_safe_read();
     let bytes_read = file.read_at(buffer.as_mut(), offset)?;
     if buffer.publish_read_len(bytes_read) {
         Ok(CompletionKind::ReadFile {
@@ -680,6 +684,41 @@ impl IoProvider for MioBackend {
                     },
                 ));
             }
+            Op::ReadFile {
+                fd: _,
+                offset,
+                buffer,
+            } => {
+                let completed_tx = self.completed_tx.clone();
+                let thread_pool = self.thread_pool.clone();
+                let io_token_copy = io_token;
+                let worker_lease = descriptor_leases[slot]
+                    .as_ref()
+                    .expect("accepted file read retains its descriptor lease")
+                    .lease();
+                let fd_copy = worker_lease.as_raw_fd();
+                let offset_copy = offset;
+                #[cfg(test)]
+                let test_gate = self.blocking_test_gate();
+                self.blocking_operations
+                    .set(self.blocking_operations.get() + 1);
+
+                thread_pool.execute(move || {
+                    #[cfg(test)]
+                    if let Some(gate) = &test_gate {
+                        gate.before_work();
+                    }
+                    let result = dup_owned_file(fd_copy)
+                        .and_then(|file| read_file_at(&file, offset_copy, buffer))
+                        .map_err(IoError::Io);
+                    drop(worker_lease);
+                    let _ = completed_tx.send((io_token_copy, result));
+                    #[cfg(test)]
+                    if let Some(gate) = &test_gate {
+                        gate.after_send();
+                    }
+                });
+            }
             op => match &op {
                 Op::Accept { fd } => {
                     let effective_fd = leased_fd.unwrap_or(*fd);
@@ -744,39 +783,6 @@ impl IoProvider for MioBackend {
                     } else {
                         pending_ops[slot] = Some((io_token, op));
                     }
-                }
-                // File operations are handled asynchronously in thread pool
-                Op::ReadFile { fd: _, offset, len } => {
-                    let completed_tx = self.completed_tx.clone();
-                    let thread_pool = self.thread_pool.clone();
-                    let io_token_copy = io_token;
-                    let worker_lease = descriptor_leases[slot]
-                        .as_ref()
-                        .expect("accepted file read retains its descriptor lease")
-                        .lease();
-                    let fd_copy = worker_lease.as_raw_fd();
-                    let offset_copy = *offset;
-                    let len_copy = *len;
-                    #[cfg(test)]
-                    let test_gate = self.blocking_test_gate();
-                    self.blocking_operations
-                        .set(self.blocking_operations.get() + 1);
-
-                    thread_pool.execute(move || {
-                        #[cfg(test)]
-                        if let Some(gate) = &test_gate {
-                            gate.before_work();
-                        }
-                        let result = dup_owned_file(fd_copy)
-                            .and_then(|file| read_file_at(&file, offset_copy, len_copy))
-                            .map_err(IoError::Io);
-                        drop(worker_lease);
-                        let _ = completed_tx.send((io_token_copy, result));
-                        #[cfg(test)]
-                        if let Some(gate) = &test_gate {
-                            gate.after_send();
-                        }
-                    });
                 }
                 Op::WriteFile {
                     fd: _,
@@ -1554,13 +1560,13 @@ impl IoProvider for MioBackend {
 
                         result
                     }
-                    Op::ReadFile { fd, offset, len } => {
+                    Op::ReadFile { fd, offset, buffer } => {
                         // This fallback is retained for event-driven file I/O.
                         let effective_fd = leased_fd.unwrap_or(fd);
                         // SAFETY: File temporarily wraps fd, then into_raw_fd
                         // prevents closing the descriptor owned by its lease.
                         let file = unsafe { std::fs::File::from_raw_fd(effective_fd) };
-                        let result = read_file_at(&file, offset, len);
+                        let result = read_file_at(&file, offset, buffer);
                         let _ = file.into_raw_fd();
                         result.map_err(IoError::Io)
                     }
@@ -2614,7 +2620,7 @@ mod mio_regression_tests {
             .submit(Op::ReadFile {
                 fd,
                 offset: 1,
-                len: 3,
+                buffer: Buffer::new_uninitialized(3),
             })
             .expect("submit positioned read");
         let write_token = backend
@@ -2654,7 +2660,8 @@ mod mio_regression_tests {
         temp.file
             .seek(SeekFrom::Start(7))
             .expect("reset shared offset");
-        let read = super::read_file_at(&temp.file, 0, 2).expect("inline positioned read");
+        let read = super::read_file_at(&temp.file, 0, Buffer::new_uninitialized(2))
+            .expect("inline positioned read");
         assert!(matches!(
             read,
             CompletionKind::ReadFile { bytes_read: 2, .. }
@@ -2686,7 +2693,7 @@ mod mio_regression_tests {
             .submit(Op::ReadFile {
                 fd: temp.file.as_raw_fd(),
                 offset: 0,
-                len: 7,
+                buffer: Buffer::new_uninitialized(7),
             })
             .expect("submit file read");
         gate.started.wait();

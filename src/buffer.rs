@@ -220,9 +220,13 @@ impl Buffer {
     // compile that backend, but keep the containment API available to it.
     #[allow(dead_code)]
     pub(crate) fn prepare_for_safe_read(&mut self) {
-        let capacity = self.inner.capacity();
-        self.inner.resize(capacity, 0);
-        self.max_publish_len = capacity;
+        let target_len = if self.max_publish_len > 0 {
+            self.max_publish_len.min(self.inner.capacity())
+        } else {
+            self.inner.capacity()
+        };
+        self.inner.resize(target_len, 0);
+        self.max_publish_len = target_len;
     }
 
     /// Publishes bytes written by a kernel read into this buffer.

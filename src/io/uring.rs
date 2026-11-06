@@ -1437,13 +1437,17 @@ impl UringBackend {
                     let entry = opcode::Close::new(types::Fd(leased_fd(fd))).build();
                     (entry, PendingOp::Close)
                 }
-                Op::ReadFile { fd, offset, len } => {
-                    let mut buf = Buffer::new_aligned_uninitialized(len, 4096);
+                Op::ReadFile {
+                    fd,
+                    offset,
+                    mut buffer,
+                } => {
+                    let read_len = buffer.capacity().min(u32::MAX as usize) as u32;
                     let entry =
-                        opcode::Read::new(types::Fd(leased_fd(fd)), buf.as_mut_ptr(), len as u32)
+                        opcode::Read::new(types::Fd(leased_fd(fd)), buffer.as_mut_ptr(), read_len)
                             .offset(offset)
                             .build();
-                    (entry, PendingOp::ReadFile { buf })
+                    (entry, PendingOp::ReadFile { buf: buffer })
                 }
                 Op::UdpRecv { fd, mut buffer } => {
                     let mut iov = Box::new(iovec {
