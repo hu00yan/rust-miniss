@@ -1297,10 +1297,10 @@ impl IoProvider for MioBackend {
                         // it; the completion variant consumes the buffer only
                         // after the requeue decision has been made.
                         let bytes = loop {
+                            let max_read = buffer.max_publish_len().min(buffer.capacity());
                             // SAFETY: `as_mut_ptr` + `capacity()` describe exactly
                             // the allocation. libc::read writes at most that many
                             // bytes and never reads them.
-                            let max_read = buffer.max_publish_len().min(buffer.capacity());
                             let ret = unsafe {
                                 libc::read(
                                     effective_fd,
