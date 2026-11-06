@@ -285,7 +285,7 @@ async fn run_flood_worker(
 ) {
     let bind_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
     let socket = match UdpSocket::bind(bind_addr).await {
-        Ok(s) => Arc::new(s),
+        Ok(s) => s,
         Err(e) => {
             eprintln!("UDP flood bind error: {e}");
             return;
@@ -293,28 +293,15 @@ async fn run_flood_worker(
     };
     let _ = socket.connect(target).await;
 
-    // Spawn receiver task
-    let recv_socket = socket.clone();
-    let recv_stop = stop.clone();
-    let recv_rec = recording.clone();
-    let recv_counter = received.clone();
-    let recv_handle = tokio::spawn(async move {
-        let mut recv_buf = vec![0u8; buf_size + 64];
-        while !recv_stop.load(Ordering::Relaxed) {
-            tokio::select! {
-                res = recv_socket.recv(&mut recv_buf) => {
-                    if res.is_ok() {
-                        if recv_rec.load(Ordering::Relaxed) {
-                            recv_counter.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
-        }
-    });
-
+    // Drain replies inline in the sender task with non-blocking `try_recv`
+    // rather than on a separate `tokio::spawn`ed task. The sender's
+    // `send().await` completes immediately while the send buffer has room, so
+    // a spawned receiver on the same runtime can be starved indefinitely; the
+    // kernel then drops the echo replies and the client reports fictitious
+    // "loss". Draining synchronously keeps the receive buffer empty without
+    // depending on scheduler fairness.
     let send_buf = vec![0x33u8; buf_size];
+    let mut recv_buf = vec![0u8; buf_size + 64];
     let interval = if pps_per_worker > 0 {
         Some(Duration::from_nanos(1_000_000_000 / pps_per_worker))
     } else {
@@ -322,17 +309,33 @@ async fn run_flood_worker(
     };
 
     while !stop.load(Ordering::Relaxed) {
-        if socket.send(&send_buf).await.is_ok() {
-            if recording.load(Ordering::Relaxed) {
-                sent.fetch_add(1, Ordering::Relaxed);
+        // Drain a bounded batch so a saturating server cannot stall sends.
+        for _ in 0..256 {
+            match socket.try_recv(&mut recv_buf) {
+                Ok(_) => {
+                    if recording.load(Ordering::Relaxed) {
+                        received.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
             }
+        }
+
+        if socket.send(&send_buf).await.is_ok() && recording.load(Ordering::Relaxed) {
+            sent.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(dt) = interval {
             tokio::time::sleep(dt).await;
         }
     }
 
-    let _ = recv_handle.await;
+    // Final drain so packets already in the buffer are counted.
+    while let Ok(_) = socket.try_recv(&mut recv_buf) {
+        if recording.load(Ordering::Relaxed) {
+            received.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[tokio::main]
