@@ -1492,6 +1492,28 @@ impl AsyncUdpSocket {
         Ok(Self { inner: socket })
     }
 
+    /// Bind a UDP socket with SO_REUSEPORT enabled, permitting multiple worker
+    /// cores to bind to the same UDP port for kernel-level packet distribution.
+    pub fn bind_reuse_port<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
+        let addr = addr.into();
+        let domain = if addr.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_address(true)?;
+        socket.set_reuse_port(true)?;
+        socket.set_nonblocking(true)?;
+        let size: usize = 4 * 1024 * 1024;
+        let _ = socket.set_send_buffer_size(size);
+        let _ = socket.set_recv_buffer_size(size);
+        socket.bind(&addr.into())?;
+        Ok(Self {
+            inner: socket.into(),
+        })
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }

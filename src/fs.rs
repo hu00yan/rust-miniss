@@ -49,6 +49,12 @@ impl AsyncFile {
         Ok(Self { inner: file })
     }
 
+    /// Wraps an existing [`std::fs::File`] into an [`AsyncFile`].
+    pub fn from_std(file: std::fs::File) -> io::Result<Self> {
+        Self::set_nonblocking(&file)?;
+        Ok(Self { inner: file })
+    }
+
     fn set_nonblocking(file: &std::fs::File) -> io::Result<()> {
         let fd = file.as_raw_fd();
         let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::other)?;

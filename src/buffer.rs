@@ -20,6 +20,7 @@ const POOL_CAPACITY: usize = 256;
 pub struct Buffer {
     inner: ManuallyDrop<Vec<u8>>,
     max_publish_len: usize,
+    offset: usize,
 }
 
 /// Owned buffer abstraction for rent-style I/O.
@@ -81,11 +82,13 @@ impl Buffer {
             return Self {
                 inner: ManuallyDrop::new(vec),
                 max_publish_len: len,
+                offset: 0,
             };
         }
         Self {
             inner: ManuallyDrop::new(vec![0u8; len]),
             max_publish_len: len,
+            offset: 0,
         }
     }
 
@@ -99,11 +102,30 @@ impl Buffer {
             return Self {
                 inner: ManuallyDrop::new(vec),
                 max_publish_len: len,
+                offset: 0,
             };
         }
         Self {
             inner: ManuallyDrop::new(Vec::with_capacity(len)),
             max_publish_len: len,
+            offset: 0,
+        }
+    }
+
+    /// Creates an uninitialized buffer whose raw pointer is guaranteed to be aligned
+    /// to at least `align` bytes (must be a power of two).
+    ///
+    /// This is essential for Linux `O_DIRECT` file and block I/O where the kernel
+    /// enforces memory alignment to sector/page boundaries (typically 512 or 4096 bytes).
+    pub fn new_aligned_uninitialized(len: usize, align: usize) -> Self {
+        assert!(align.is_power_of_two());
+        let mut vec = Vec::with_capacity(len + align);
+        let ptr = vec.as_mut_ptr() as usize;
+        let offset = (align - (ptr % align)) % align;
+        Self {
+            inner: ManuallyDrop::new(vec),
+            max_publish_len: len,
+            offset,
         }
     }
 
@@ -112,6 +134,7 @@ impl Buffer {
         Self {
             inner: ManuallyDrop::new(Vec::new()),
             max_publish_len: 0,
+            offset: 0,
         }
     }
 
@@ -122,11 +145,13 @@ impl Buffer {
             return Self {
                 inner: ManuallyDrop::new(vec),
                 max_publish_len: capacity,
+                offset: 0,
             };
         }
         Self {
             inner: ManuallyDrop::new(Vec::with_capacity(capacity)),
             max_publish_len: capacity,
+            offset: 0,
         }
     }
 
@@ -139,22 +164,31 @@ impl Buffer {
             return Self {
                 inner: ManuallyDrop::new(vec),
                 max_publish_len: len,
+                offset: 0,
             };
         }
         Self {
             inner: ManuallyDrop::new(data.to_vec()),
             max_publish_len: len,
+            offset: 0,
         }
     }
 
     /// Returns the underlying raw pointer for FFI operations.
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.inner.as_mut_ptr()
+        // SAFETY: self.offset + len <= capacity is guaranteed by construction.
+        unsafe { self.inner.as_mut_ptr().add(self.offset) }
+    }
+
+    /// Returns the underlying raw const pointer.
+    pub fn as_ptr(&self) -> *const u8 {
+        // SAFETY: self.offset + len <= capacity is guaranteed by construction.
+        unsafe { self.inner.as_ptr().add(self.offset) }
     }
 
     /// Returns the length of the buffer.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.len().saturating_sub(self.offset)
     }
 
     /// Returns the maximum length that may be published via `publish_read_len`.
@@ -168,12 +202,12 @@ impl Buffer {
 
     /// Returns whether the buffer contains no bytes.
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.len() == 0
     }
 
     /// Returns the capacity of the buffer.
     pub fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.inner.capacity().saturating_sub(self.offset)
     }
 
     /// Makes the complete allocation safe to expose as a mutable byte slice.
@@ -205,25 +239,25 @@ impl Buffer {
         }
         // SAFETY: the caller contract above ensures the newly exposed range
         // was initialized; the capacity bound was checked immediately above.
-        unsafe { self.inner.set_len(len) };
+        unsafe { self.inner.set_len(self.offset + len) };
         true
     }
 
     /// Resizes the buffer to the requested length, zero-filling new bytes.
     pub fn resize(&mut self, new_len: usize, value: u8) {
-        self.inner.resize(new_len, value);
+        self.inner.resize(self.offset + new_len, value);
         self.max_publish_len = self.max_publish_len.max(new_len);
     }
 
     /// Truncates the buffer to the specified length.
     pub fn truncate(&mut self, len: usize) {
-        self.inner.truncate(len);
+        self.inner.truncate(self.offset + len);
     }
 
     /// Appends a slice of bytes to the buffer.
     pub fn extend_from_slice(&mut self, other: &[u8]) {
         self.inner.extend_from_slice(other);
-        self.max_publish_len = self.max_publish_len.max(self.inner.len());
+        self.max_publish_len = self.max_publish_len.max(self.len());
     }
 
     /// Sets the logical length of the buffer without initializing new bytes.
@@ -233,7 +267,7 @@ impl Buffer {
     /// The caller must ensure `len <= capacity()` and that every byte in the
     /// range from the old length to `len` has been initialized before it is read.
     pub unsafe fn set_len(&mut self, len: usize) {
-        self.inner.set_len(len);
+        self.inner.set_len(self.offset + len);
         self.max_publish_len = self.max_publish_len.max(len);
     }
 
@@ -241,11 +275,13 @@ impl Buffer {
     /// possible. `Drop` also recycles, so this is redundant — kept for
     /// compatibility with `BufferPool`.
     pub fn recycle(mut self) {
-        // SAFETY: ManuallyDrop allows taking the value without dropping it.
-        // We forget(self) to prevent Drop from running on the already-moved value.
-        let vec = unsafe { ManuallyDrop::take(&mut self.inner) };
-        Self::recycle_vec(vec);
-        std::mem::forget(self);
+        if self.offset == 0 {
+            // SAFETY: ManuallyDrop allows taking the value without dropping it.
+            // We forget(self) to prevent Drop from running on the already-moved value.
+            let vec = unsafe { ManuallyDrop::take(&mut self.inner) };
+            Self::recycle_vec(vec);
+            std::mem::forget(self);
+        }
     }
 }
 
@@ -254,22 +290,26 @@ impl Drop for Buffer {
         // Take ownership of the Vec and recycle it to the thread-local pool.
         // Without this, the buffer pool is never populated and every
         // Buffer::new_zeroed() allocates fresh memory.
-        // SAFETY: ManuallyDrop lets us take the inner Vec even though
-        // we have Drop. After taking, self.inner is an empty Vec.
-        let vec = unsafe { ManuallyDrop::take(&mut self.inner) };
-        if vec.capacity() > 0 {
-            Self::recycle_vec(vec);
+        if self.offset == 0 {
+            // SAFETY: ManuallyDrop lets us take the inner Vec even though
+            // we have Drop. After taking, self.inner is an empty Vec.
+            let vec = unsafe { ManuallyDrop::take(&mut self.inner) };
+            if vec.capacity() > 0 {
+                Self::recycle_vec(vec);
+            }
+        } else {
+            // SAFETY: Offset is non-zero so this buffer was created with custom alignment
+            // and should not be recycled into the general pool. Drop the inner Vec cleanly.
+            unsafe {
+                ManuallyDrop::drop(&mut self.inner);
+            }
         }
     }
 }
 
 impl Clone for Buffer {
     fn clone(&self) -> Self {
-        // ManuallyDrop doesn't impl Clone, but Vec does, so deref first.
-        Self {
-            inner: ManuallyDrop::new((*self.inner).clone()),
-            max_publish_len: self.max_publish_len,
-        }
+        Self::from_slice(self.as_ref())
     }
 }
 
@@ -279,16 +319,21 @@ impl From<Vec<u8>> for Buffer {
         Self {
             inner: ManuallyDrop::new(inner),
             max_publish_len: cap,
+            offset: 0,
         }
     }
 }
 
 impl From<Buffer> for Vec<u8> {
     fn from(mut buffer: Buffer) -> Self {
-        // SAFETY: ManuallyDrop allows taking the value without running Drop.
-        let vec = unsafe { ManuallyDrop::take(&mut buffer.inner) };
-        std::mem::forget(buffer);
-        vec
+        if buffer.offset == 0 {
+            // SAFETY: ManuallyDrop allows taking the value without running Drop.
+            let vec = unsafe { ManuallyDrop::take(&mut buffer.inner) };
+            std::mem::forget(buffer);
+            vec
+        } else {
+            buffer.as_ref().to_vec()
+        }
     }
 }
 
@@ -308,25 +353,27 @@ impl Deref for Buffer {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        &self.inner
+        let len = self.len();
+        &self.inner[self.offset..self.offset + len]
     }
 }
 
 impl DerefMut for Buffer {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
+        let len = self.len();
+        &mut self.inner[self.offset..self.offset + len]
     }
 }
 
 impl AsRef<[u8]> for Buffer {
     fn as_ref(&self) -> &[u8] {
-        &self.inner
+        self.deref()
     }
 }
 
 impl AsMut<[u8]> for Buffer {
     fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.inner
+        self.deref_mut()
     }
 }
 

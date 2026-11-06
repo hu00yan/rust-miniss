@@ -25,24 +25,78 @@ path = "tokio_echo.rs"
 name = "hyper_tokio_echo"
 path = "hyper_tokio_echo.rs"
 
+[[bin]]
+name = "tcp_perf_miniss"
+path = "tcp_perf_miniss.rs"
+
+[[bin]]
+name = "tcp_perf_tokio"
+path = "tcp_perf_tokio.rs"
+
+[[bin]]
+name = "tcp_perf_monoio"
+path = "tcp_perf_monoio.rs"
+required-features = ["linux-bench"]
+
+[[bin]]
+name = "tcp_perf_tokio_uring"
+path = "tcp_perf_tokio_uring.rs"
+required-features = ["linux-bench"]
+
+[[bin]]
+name = "tcp_perf_client"
+path = "tcp_perf_client.rs"
+
+[[bin]]
+name = "file_io_bench"
+path = "file_io_bench.rs"
+
+[[bin]]
+name = "udp_perf_miniss"
+path = "udp_perf_miniss.rs"
+
+[[bin]]
+name = "udp_perf_tokio"
+path = "udp_perf_tokio.rs"
+
+[[bin]]
+name = "udp_perf_client"
+path = "udp_perf_client.rs"
+
+[[bin]]
+name = "quic_perf_server"
+path = "quic_perf_server.rs"
+
+[[bin]]
+name = "quic_perf_client"
+path = "quic_perf_client.rs"
+
 [features]
 default = []
-linux-bench = ["dep:monoio", "dep:glommio"]
+linux-bench = ["dep:monoio", "dep:glommio", "dep:tokio-uring"]
 
 [dependencies]
+rust-miniss = { path = "../.." }
 # compio 0.12 — last version that compiles on stable Rust (1.88+).
 # Use minimal features for echo server benchmark.
 compio = { version = "0.12", features = ["event", "runtime", "io"] }
 compio-io = "0.4"
-tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "rt-multi-thread", "fs", "time"] }
+futures = "0.3"
 futures-lite = "1"
 socket2 = "0.5"
+rand = "0.8"
 # hyper-on-tokio control for the hyper-on-miniss benchmark comparison.
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
+libc = "0.2"
+quinn = { version = "0.11", features = ["runtime-tokio", "rustls-ring"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 monoio = { version = "0.2", default-features = true, features = ["sync", "macros"], optional = true }
 glommio = { version = "0.9", optional = true }
+tokio-uring = { version = "0.5", optional = true }

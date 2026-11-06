@@ -1438,7 +1438,7 @@ impl UringBackend {
                     (entry, PendingOp::Close)
                 }
                 Op::ReadFile { fd, offset, len } => {
-                    let mut buf = Buffer::new_uninitialized(len);
+                    let mut buf = Buffer::new_aligned_uninitialized(len, 4096);
                     let entry =
                         opcode::Read::new(types::Fd(leased_fd(fd)), buf.as_mut_ptr(), len as u32)
                             .offset(offset)

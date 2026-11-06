@@ -87,15 +87,19 @@ cmake --build build -j"$NPROC" --target photon_static
 
 # 5. phase 2: enforce LIBCURL=OFF on existing build dirs too (vendored static
 #    curl has a broken link order under BUILD_DEPENDENCIES; curl is unused by
-#    the measured HTTP path), then build only the HTTP perf targets
+#    the measured HTTP path), then build the HTTP, network, and file I/O perf targets
 cmake -S . -B build -DPHOTON_ENABLE_LIBCURL=OFF >/dev/null
 cmake --build build -j"$NPROC" \
-    --target http-perf-server http-perf-client http-perf-server-mc
+    --target http-perf-server http-perf-client http-perf-server-mc net-perf io-perf
 
 # 6. collect binaries (statically linked against libphoton.a)
 mkdir -p "$OUT_BIN"
-for b in http-perf-server http-perf-client http-perf-server-mc; do
-    cp -f "build/examples-output/$b" "$OUT_BIN/$b"
+for b in http-perf-server http-perf-client http-perf-server-mc net-perf io-perf; do
+    if [[ -f "build/examples-output/$b" ]]; then
+        cp -f "build/examples-output/$b" "$OUT_BIN/$b"
+    elif [[ -f "build/output/$b" ]]; then
+        cp -f "build/output/$b" "$OUT_BIN/$b"
+    fi
 done
 ls -l "$OUT_BIN"
 echo "photon perf binaries ready in $OUT_BIN"
