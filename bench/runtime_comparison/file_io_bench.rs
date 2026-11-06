@@ -462,10 +462,12 @@ fn bench_miniss_rand_read(
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(all(target_os = "linux", feature = "linux-bench"))]
+#[allow(unused_imports)]
 mod monoio_bench {
     use monoio::fs::File;
-    use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
+    use monoio::io::{AsyncReadRent, AsyncReadRentExt, AsyncWriteRentExt};
     use rand::Rng;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
