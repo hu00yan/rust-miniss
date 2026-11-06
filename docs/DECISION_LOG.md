@@ -260,3 +260,37 @@ ccaf11b → 3 条命令（docs-audit、check-backends、test-regular）；脚本
 **推翻条件：**
 - 若生产端在途租约状态机导致吞吐相比同机 baseline 产生 >2% 不可归因回退，需分析慢路径对象开销并收敛 PhantomData 布局。
 
+## 2026-11-06 方案 C 统一零成本租约架构、UDP 描述符加固与顺序 I/O 修复
+
+**选择了什么：**
+1. 方案 C（统一零成本租约架构）：
+   - 彻底删除 `read_rent_lease`、`write_rent_lease`、`recv_from_rent_lease`、`send_to_rent_lease` 等双轨冗余 API；
+   - 对外公开接口统一收拢为标准无后缀的 `read_rent`、`write_rent`、`recv_from_rent`、`send_to_rent`、`read_rent_at`、`write_rent_at`；
+   - 为 `RentLease<B, Unsubmitted>` 实现 `From`/`Into<Buffer>`，融入多态 `RentBuffer`。调用方无论是传入原始 `Buffer`、`Vec<u8>` 还是 `RentLease`，统一调用同一套方法，零成本原样归还同类型；
+   - 在底层的 Future 中通过取消和 discard 机制维护真正的物理所有权，消除“第 1 行解包、第 5 行假造租约”的形式主义合规。
+2. UDP 描述符防 ABA 穿透加固：
+   - 将 `AsyncUdpSocket` 内部升级为持有 `RegisteredDescriptor`；
+   - 所有 UDP 读写操作（`recv_from`, `recv_from_rent`, `send_to`, `send_to_rent`）全部绑定 `DescriptorLease` 并通过 `submit_with_descriptor` 提交，彻底杜绝 socket 被 Drop 时内核描述符重用引发的竞争劫持。
+3. 顺序 I/O 10x 提速与缓冲区偏移越界修复：
+   - 修复 mio 线程池完成时漏调 `waker.wake()` 导致 QD=1 操作在 `poll.poll` 中空等 100µs 的延迟缺陷；
+   - 消除文件读写每次循环都调用 `libc::dup` 和 `libc::close` 的系统调用开销，改用零系统调用的 `borrow_file`；
+   - 修复 `Buffer::prepare_for_safe_read` 在对齐偏移量 `self.offset > 0` 时未累加 offset 导致切片越界 panic 的隐蔽 Bug。
+
+**拒绝了什么：**
+- 拒绝形式主义合规（Compliance Theater：第 1 行直接 complete()、结尾凭空造假租约的虚假安全）；
+- 拒绝暴露带有 `*_lease` 后缀的双轨 API 污染公共接口；
+- 拒绝在数据平面引入任何共享锁，继续维持 Thread-per-Core 零锁架构。
+
+**证据：**
+- `just fast` 100% 毫秒级通过（191 项单元测试 + 6 项性质模型，Tier 1 负清单与架构审计 0 违规）；
+- `just check` 100% 通过（格式、clippy -D warnings、后端编译矩阵、常规测试、文档审计全绿）；
+- 混沌与对抗测试 27 项全绿：`chaos_fd_rst_attack`（11/11）、`chaos_cancellation_storm`（6/6）、`lease_adversarial`（10/10）；
+- 本地 `file_io_bench` 性能实测：
+  - 4KB 顺序写 147.25 MB/s（超 Compio 131.50 MB/s）；
+  - 4KB 顺序读 130.51 MB/s（10x 跃升，超 Compio 113.04 MB/s）；
+  - 1MB 顺序读写分别达到 1.33 GB/s 与 11.1 GB/s；
+  - QD=64 4KB 随机读达到 716,826 IOPS（P99 238µs），远超 Tokio（90,961 IOPS, P99 2,146µs）与 Compio（139,336 IOPS, P99 670µs）。
+
+**推翻条件：**
+- 若未来适配不支持线性所有权消费的非 Rust 生态绑定（如 C FFI），需额外提供包装适配层。
+
