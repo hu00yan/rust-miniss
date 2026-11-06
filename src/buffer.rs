@@ -158,6 +158,9 @@ impl Buffer {
     }
 
     /// Returns the maximum length that may be published via `publish_read_len`.
+    // Only the fallback epoll/kqueue backend (`io/mio_poll.rs`) calls this;
+    // io_uring builds still compile the containment API, so allow the lint.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn max_publish_len(&self) -> usize {
         self.max_publish_len

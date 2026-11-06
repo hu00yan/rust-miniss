@@ -10,6 +10,10 @@
 //! Pipe writes complete synchronously into the kernel buffer, so readiness
 //! is observable on the next zero-timeout poll without waiting.
 
+// This suite drives the readiness fallback backend directly, which does not
+// exist on io_uring builds; compile it to an empty target there.
+#![cfg(any(io_backend = "epoll", all(unix, not(target_os = "linux"))))]
+
 use rust_miniss::buffer::Buffer;
 use rust_miniss::io::mio_poll::MioBackend;
 use rust_miniss::io::{CompletionKind, IoProvider, Op};
