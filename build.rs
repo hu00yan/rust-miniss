@@ -76,12 +76,23 @@ fn main() {
     eprintln!("Selected IO backend: {}", backend.name());
 }
 
+/// The compile-target OS, not the host OS.
+///
+/// Cargo sets `CARGO_CFG_TARGET_OS` for build scripts. Using `cfg!(target_os)`
+/// here would evaluate the *host*, which silently selects the wrong backend
+/// whenever the crate is cross-compiled (e.g. checking the io_uring path from a
+/// macOS host).
+fn target_os() -> String {
+    std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| std::env::consts::OS.to_string())
+}
+
 /// The backend named by `MINISS_IO_BACKEND`, validated against the target OS.
 fn requested_backend(requested: &str) -> Backend {
+    let target_os = target_os();
     match requested {
-        "io_uring" if cfg!(target_os = "linux") => Backend::IoUring,
-        "epoll" if cfg!(target_os = "linux") => Backend::Epoll,
-        "kqueue" if cfg!(target_os = "macos") => Backend::Kqueue,
+        "io_uring" if target_os == "linux" => Backend::IoUring,
+        "epoll" if target_os == "linux" => Backend::Epoll,
+        "kqueue" if target_os == "macos" => Backend::Kqueue,
         "io_uring" | "epoll" => panic!(
             "MINISS_IO_BACKEND={requested} is Linux-only; the io_uring and epoll backends do not \
              exist on this target"
@@ -95,7 +106,7 @@ fn requested_backend(requested: &str) -> Backend {
 
 /// The backend selected by probing the platform.
 fn probed_backend() -> Backend {
-    if cfg!(target_os = "linux") {
+    if target_os() == "linux" {
         return match get_kernel_version() {
             Ok(version) => {
                 eprintln!("Detected kernel version: {version:?}");

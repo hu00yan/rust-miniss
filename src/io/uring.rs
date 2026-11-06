@@ -22,6 +22,118 @@ use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 use std::task::Poll;
 use std::time::Duration;
 
+/// Kernel-visible storage for one UDP send/receive `msghdr`.
+///
+/// `msghdr` holds raw pointers into `iov` and `addr_storage`, so the bundle is
+/// heap-allocated exactly once and only the `Box` is ever moved. The pointee
+/// therefore keeps a stable address for the SQE's lifetime. The previous
+/// layout used four separate `Box` allocations per datagram.
+struct UdpMsg {
+    iov: iovec,
+    addr_storage: sockaddr_storage,
+    msg: msghdr,
+}
+
+impl UdpMsg {
+    /// Build storage for a receive: the kernel writes the payload into
+    /// `buffer` and the peer address into `addr_storage`.
+    fn new_recv(buffer: &mut Buffer) -> Box<Self> {
+        let mut this = Box::new(Self {
+            iov: iovec {
+                iov_base: buffer.as_mut_ptr() as *mut _,
+                // Same bound the readiness backend enforces: the recvmsg iovec
+                // covers the buffer's writable window, and the completion is
+                // published through `publish_read_len`.
+                iov_len: buffer.read_window(),
+            },
+            // SAFETY: `sockaddr_storage` is plain C storage; it is an output
+            // buffer the kernel fills for `recvmsg`.
+            addr_storage: unsafe { std::mem::zeroed() },
+            // SAFETY: `msghdr` is plain C storage; pointers are installed below.
+            msg: unsafe { std::mem::zeroed() },
+        });
+        this.msg = msghdr {
+            msg_name: (&mut this.addr_storage) as *mut _ as *mut _,
+            // Input capacity; the kernel overwrites it with the actual length.
+            msg_namelen: std::mem::size_of::<sockaddr_storage>() as socklen_t,
+            msg_iov: (&mut this.iov) as *mut _,
+            msg_iovlen: 1,
+            msg_control: std::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        };
+        this
+    }
+
+    /// Build storage for a send: `data` is read by the kernel and the
+    /// destination is copied into `addr_storage`.
+    fn new_send(data: &Buffer, addr: &std::net::SocketAddr) -> Box<Self> {
+        let mut this = Box::new(Self {
+            iov: iovec {
+                iov_base: data.as_ptr() as *mut _,
+                iov_len: data.len(),
+            },
+            // SAFETY: plain C storage, fully initialized by `write_sockaddr`.
+            addr_storage: unsafe { std::mem::zeroed() },
+            // SAFETY: plain C storage; pointers are installed below.
+            msg: unsafe { std::mem::zeroed() },
+        });
+        let addr_len = write_sockaddr(addr, &mut this.addr_storage);
+        this.msg = msghdr {
+            msg_name: (&mut this.addr_storage) as *mut _ as *mut _,
+            msg_namelen: addr_len,
+            msg_iov: (&mut this.iov) as *mut _,
+            msg_iovlen: 1,
+            msg_control: std::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        };
+        this
+    }
+
+    #[inline]
+    fn msg_ptr(&mut self) -> *mut msghdr {
+        &mut self.msg as *mut _
+    }
+}
+
+/// Copy `addr` into `storage` and return the matching `sockaddr` length.
+fn write_sockaddr(addr: &std::net::SocketAddr, storage: &mut sockaddr_storage) -> socklen_t {
+    match addr {
+        std::net::SocketAddr::V4(sa_v4) => {
+            let in_addr = libc::sockaddr_in {
+                sin_family: libc::AF_INET as u16,
+                sin_port: sa_v4.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from(*sa_v4.ip()).to_be(),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `storage` is large and aligned enough for `sockaddr_in`.
+            unsafe {
+                std::ptr::write(storage as *mut _ as *mut libc::sockaddr_in, in_addr);
+            }
+            std::mem::size_of::<libc::sockaddr_in>() as socklen_t
+        }
+        std::net::SocketAddr::V6(sa_v6) => {
+            let sin6 = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as u16,
+                sin6_port: sa_v6.port().to_be(),
+                sin6_flowinfo: sa_v6.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: sa_v6.ip().octets(),
+                },
+                sin6_scope_id: sa_v6.scope_id(),
+            };
+            // SAFETY: `storage` is large and aligned enough for `sockaddr_in6`.
+            unsafe {
+                std::ptr::write(storage as *mut _ as *mut libc::sockaddr_in6, sin6);
+            }
+            std::mem::size_of::<libc::sockaddr_in6>() as socklen_t
+        }
+    }
+}
+
 /// A struct to hold a pending operation and any associated data, like buffers.
 ///
 /// Not `Clone`: several variants hold raw pointers into sibling heap allocations
@@ -51,17 +163,11 @@ enum PendingOp {
     WriteStatic,
     UdpRecv {
         buffer: Buffer,
-        _iov: Box<iovec>,
-        _msg: Box<msghdr>,
-        addr_storage: Box<sockaddr_storage>,
-        addr_len: Box<socklen_t>,
+        msg: Box<UdpMsg>,
     },
     UdpSend {
         data: Buffer,
-        _iov: Box<iovec>,
-        _msg: Box<msghdr>,
-        addr_storage: Box<sockaddr_storage>,
-        addr_len: Box<socklen_t>,
+        msg: Box<UdpMsg>,
     },
     Connect {
         addr_storage: Box<sockaddr_storage>,
@@ -1586,118 +1692,16 @@ impl UringBackend {
                     (entry, PendingOp::ReadFile { buf: buffer })
                 }
                 Op::UdpRecv { fd, mut buffer } => {
-                    let mut iov = Box::new(iovec {
-                        iov_base: buffer.as_mut_ptr() as *mut _,
-                        iov_len: buffer.read_window(),
-                    });
-                    let mut addr_storage =
-                        // SAFETY: sockaddr_storage is plain C storage used as an
-                        // output buffer for recvmsg.
-                        Box::new(unsafe { std::mem::zeroed::<sockaddr_storage>() });
-                    let addr_len = Box::new(std::mem::size_of::<sockaddr_storage>() as socklen_t);
-
-                    let mut msg = Box::new(msghdr {
-                        msg_name: addr_storage.as_mut() as *mut _ as *mut _,
-                        msg_namelen: *addr_len,
-                        msg_iov: &mut *iov as *mut _,
-                        msg_iovlen: 1,
-                        msg_control: std::ptr::null_mut(),
-                        msg_controllen: 0,
-                        msg_flags: 0,
-                    });
-
+                    let mut msg = UdpMsg::new_recv(&mut buffer);
                     let entry =
-                        opcode::RecvMsg::new(types::Fd(leased_fd(fd)), msg.as_mut() as *mut _)
-                            .build();
-
-                    (
-                        entry,
-                        PendingOp::UdpRecv {
-                            buffer,
-                            _iov: iov,
-                            _msg: msg,
-                            addr_storage,
-                            addr_len,
-                        },
-                    )
+                        opcode::RecvMsg::new(types::Fd(leased_fd(fd)), msg.msg_ptr()).build();
+                    (entry, PendingOp::UdpRecv { buffer, msg })
                 }
                 Op::UdpSend { fd, data, addr } => {
-                    let mut iov = Box::new(iovec {
-                        iov_base: data.as_ptr() as *mut _,
-                        iov_len: data.len(),
-                    });
-
-                    let mut addr_storage: Box<sockaddr_storage> =
-                        // SAFETY: sockaddr_storage is plain C storage and will be
-                        // overwritten with the matching socket address.
-                        Box::new(unsafe { std::mem::zeroed() });
-                    let mut addr_len: Box<socklen_t> = Box::new(0);
-                    match addr {
-                        std::net::SocketAddr::V4(sa_v4) => {
-                            let in_addr = libc::sockaddr_in {
-                                sin_family: libc::AF_INET as u16,
-                                sin_port: sa_v4.port().to_be(),
-                                sin_addr: libc::in_addr {
-                                    s_addr: u32::from(*sa_v4.ip()).to_be(),
-                                },
-                                sin_zero: [0; 8],
-                            };
-                            // SAFETY: addr_storage is large/aligned enough for
-                            // sockaddr_in.
-                            unsafe {
-                                std::ptr::write(
-                                    addr_storage.as_mut() as *mut _ as *mut libc::sockaddr_in,
-                                    in_addr,
-                                );
-                            }
-                            *addr_len = std::mem::size_of::<libc::sockaddr_in>() as socklen_t;
-                        }
-                        std::net::SocketAddr::V6(sa_v6) => {
-                            let sin6 = libc::sockaddr_in6 {
-                                sin6_family: libc::AF_INET6 as u16,
-                                sin6_port: sa_v6.port().to_be(),
-                                sin6_flowinfo: sa_v6.flowinfo(),
-                                sin6_addr: libc::in6_addr {
-                                    s6_addr: sa_v6.ip().octets(),
-                                },
-                                sin6_scope_id: sa_v6.scope_id(),
-                            };
-                            // SAFETY: addr_storage is large/aligned enough for
-                            // sockaddr_in6.
-                            unsafe {
-                                std::ptr::write(
-                                    addr_storage.as_mut() as *mut _ as *mut libc::sockaddr_in6,
-                                    sin6,
-                                );
-                            }
-                            *addr_len = std::mem::size_of::<libc::sockaddr_in6>() as socklen_t;
-                        }
-                    }
-
-                    let mut msg = Box::new(msghdr {
-                        msg_name: addr_storage.as_mut() as *mut _ as *mut _,
-                        msg_namelen: *addr_len,
-                        msg_iov: &mut *iov as *mut _,
-                        msg_iovlen: 1,
-                        msg_control: std::ptr::null_mut(),
-                        msg_controllen: 0,
-                        msg_flags: 0,
-                    });
-
+                    let mut msg = UdpMsg::new_send(&data, &addr);
                     let entry =
-                        opcode::SendMsg::new(types::Fd(leased_fd(fd)), msg.as_mut() as *mut _)
-                            .build();
-
-                    (
-                        entry,
-                        PendingOp::UdpSend {
-                            data,
-                            _iov: iov,
-                            _msg: msg,
-                            addr_storage,
-                            addr_len,
-                        },
-                    )
+                        opcode::SendMsg::new(types::Fd(leased_fd(fd)), msg.msg_ptr()).build();
+                    (entry, PendingOp::UdpSend { data, msg })
                 }
                 Op::ReadVectored { fd, buffers } => {
                     // Take ownership of buffers for PendingOp; Op gets empty placeholder.
@@ -2177,12 +2181,7 @@ unsafe fn reconstruct_completion(
                 })
             }
         }
-        PendingOp::UdpRecv {
-            mut buffer,
-            addr_storage,
-            addr_len,
-            ..
-        } => {
+        PendingOp::UdpRecv { mut buffer, msg } => {
             if result < 0 {
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
@@ -2195,7 +2194,7 @@ unsafe fn reconstruct_completion(
                     ));
                 }
                 let socket_addr = {
-                    let storage: *const libc::sockaddr_storage = &*addr_storage as *const _;
+                    let storage: *const libc::sockaddr_storage = &msg.addr_storage as *const _;
                     // SAFETY: storage points at the sockaddr bytes
                     // just filled by the kernel for this recv.
                     unsafe {
@@ -2230,7 +2229,6 @@ unsafe fn reconstruct_completion(
                         }
                     }
                 };
-                let _ = *addr_len;
                 match socket_addr {
                     Ok(sa) => Ok(CompletionKind::UdpRecv {
                         bytes_read,
@@ -2241,14 +2239,10 @@ unsafe fn reconstruct_completion(
                 }
             }
         }
-        PendingOp::UdpSend {
-            data,
-            addr_storage,
-            addr_len,
-            ..
-        } => {
-            let _ = &*addr_storage as *const _;
-            let _ = *addr_len;
+        PendingOp::UdpSend { data, msg } => {
+            // Keep the address storage alive until the completion is consumed;
+            // the kernel only reads it at submission.
+            let _ = &msg.addr_storage as *const _;
             if result < 0 {
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
@@ -3770,6 +3764,61 @@ mod stable_iovec_tests {
                 assert_eq!(iov.iov_len, 8);
                 // SAFETY: `iov.iov_base` points at `bufs[i]`, a live 8-byte allocation.
                 assert_eq!(unsafe { *(iov.iov_base as *const u8) }, i as u8);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod udp_msg_tests {
+    use super::*;
+
+    /// Pins the one-allocation UDP storage contract: `msghdr`'s self-pointers
+    /// stay valid across the slab-like move of the owning `Box<UdpMsg>`, and the
+    /// recv iovec covers the same window the readiness backend enforces.
+    ///
+    /// This fails (not hangs) if the pointers are captured before the pointee
+    /// settles, or if the recv window regresses from `read_window()` to the
+    /// whole `capacity()`.
+    #[test]
+    fn udp_msg_self_pointers_survive_owner_move() {
+        let mut buf = Buffer::with_capacity(64);
+        let recv = UdpMsg::new_recv(&mut buf);
+        assert_eq!(
+            recv.iov.iov_len,
+            buf.read_window(),
+            "recvmsg iovec must be sized to the read window, not the capacity"
+        );
+        assert_eq!(recv.iov.iov_base as *mut u8, buf.as_mut_ptr());
+        assert_eq!(
+            recv.msg.msg_namelen as usize,
+            std::mem::size_of::<sockaddr_storage>(),
+            "recv must accept a full sockaddr_storage"
+        );
+
+        let addr: std::net::SocketAddr = "127.0.0.1:9527".parse().unwrap();
+        let send = UdpMsg::new_send(&buf, &addr);
+        let expected_len = std::mem::size_of::<libc::sockaddr_in>() as socklen_t;
+        assert_eq!(send.msg.msg_namelen, expected_len);
+
+        // Slab insertion moves the `Box`; the pointee must not move with it, so
+        // the self-pointers installed at construction must still resolve.
+        let mut slab: Vec<Box<UdpMsg>> = Vec::with_capacity(4);
+        slab.push(recv);
+        slab.push(send);
+        for msg in slab.iter_mut() {
+            let msg_ptr = msg.msg_ptr();
+            let iov_ptr = &mut msg.iov as *mut iovec;
+            let addr_ptr = &mut msg.addr_storage as *mut sockaddr_storage;
+            // SAFETY: `msg` is a live, uniquely-owned Box; the pointers read
+            // back are the ones the constructor installed and never rewrote.
+            unsafe {
+                assert_eq!((*msg_ptr).msg_iov, iov_ptr, "msg_iov must point at self");
+                assert_eq!(
+                    (*msg_ptr).msg_name,
+                    addr_ptr as *mut _,
+                    "msg_name must point at self"
+                );
             }
         }
     }
