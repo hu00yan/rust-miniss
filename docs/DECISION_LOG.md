@@ -808,3 +808,29 @@ docs-audit）；三后端腿：kqueue 203/203、epoll 203/203、io_uring
 control-plane 永久阻塞，改为显式返回 `Err(Undrained)` 而不是重新引入成功
 超时；若 gRPC 的 `watch` scope 在 child 任务被 spawn 后仍能证明完成过早，
 改为按 child 计数而不是 sender-drop。
+
+## 2026-11-06 UDP/QUIC 多核扩展性：修复度量混淆 + io_uring UDP 每包分配
+
+> 归并说明：本条记录 2026-11-06 的分支工作，在 2026-11-08 rebase 到 main 时并入，
+> 故按并入顺序列于文件末尾（非日期顺序）。
+
+**选择了什么：**
+1. `udp_perf_client` flood 模式改为在发送任务内用非阻塞 `try_recv` 内联排空回包（每轮有界批量 + 收尾排空），删除同 runtime 的接收任务；消除发送循环不让出调度器、接收任务被饿死造成的 95% 虚假丢包；
+2. `quic_perf_client` 新增 `--client-sockets`（默认 `min(connections, 64)`），每个源端口一个 endpoint，worker 轮询分配；单 endpoint/单源端口会让所有连接落入同一 `SO_REUSEPORT` 分片，使 per-core 扫描只测到一个核；
+3. io_uring `Op::UdpRecv` / `Op::UdpSend` 每数据报的 4 个 `Box`（iovec、msghdr、sockaddr_storage、socklen_t）合并为单个 `UdpMsg`（盒指针移动、pointee 地址稳定），严格 echo 从 8 次分配/包降到 2 次；
+4. `build.rs` 改用 `CARGO_CFG_TARGET_OS` 选择后端（原 `cfg!(target_os)` 是宿主），使 io_uring 路径可被交叉 `cargo check`；
+5. 单流跨核调度选项与 QUIC 运行时路径分析记录在 `docs/quic-single-flow-scaling.md`。
+
+**拒绝了什么：**
+- 拒绝在无 Linux 实测的情况下改造 QUIC 的 `PollAdd`/multishot 接收路径（消费者 token 生命周期需整体重设计，属推测性改动）；
+- 拒绝把 eBPF DCID reuseport 当作"单流跨核"方案（内核不迁移已建立流，且不改变单流只用一个核的事实）；
+- 拒绝 per-packet 跨核转发（违反 AGENTS.md 热路径无跨核流量约束）。
+
+**证据：**
+- macOS：`cargo check --lib`、bench `cargo check --bins`、`cargo fmt --all -- --check` 通过；`scripts/audit_architecture.sh` 0 hard-fail；`git diff` 仅触及 allowed 目标（bench 客户端、`src/io/uring.rs`、`build.rs`、docs）；
+- io_uring 代码为 Linux-only，本机无法编译/执行；build.rs 已修正目标 OS 选择，但本机无 musl 交叉 C 工具链（aws-lc-sys 编译失败），因此**未产生任何 Linux 实测数字**；
+- rebase 到 main 后的移植差异：`UdpMsg::new_recv` 的 iovec 长度取 `Buffer::read_window()`（放弃分支版本的 `capacity()`，服从 main 的读边界契约），完成发布仍走 `publish_read_len`；新增 `udp_msg_tests::udp_msg_self_pointers_survive_owner_move` 固定"自引用 `msghdr` 在 slab 式移动后仍指向自身"这一不变量。
+
+**推翻条件：**
+- 若 Linux 1/2/4/8 核扫描显示 UDP 仍不随核数近线性增长，需回到 `src/io/uring.rs` 的提交/等待路径（单次 recv 提交 + park 的 `submit_and_wait` 往返）继续定位；
+- 若 QUIC 单核仍显著慢于 quinn-tokio，按 `docs/quic-single-flow-scaling.md` §4 落地 async/`RecvMsgMulti` 接收。
