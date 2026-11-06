@@ -321,33 +321,32 @@ impl AsyncTcpStream {
     /// backend's copy of the provided-ring buffer), not the caller's original
     /// allocation — the caller's buffer is consumed and dropped unused, and
     /// the returned allocation carries exactly the bytes the kernel received.
-    /// Read into a type-state [`RentLease`], enforcing linear single-use transitions
-    /// and compile-time prevention of buffer access while in-flight.
-    pub async fn read_rent_lease<T>(
-        &self,
-        lease: RentLease<T, Unsubmitted>,
-    ) -> io::Result<(usize, T, RentLease<T, Returned>)>
+    /// Read into a rented buffer owned by the caller.
+    ///
+    /// With `MINISS_URING_BUF_RING=1` and `MINISS_URING_MULTISHOT_RECV=1` on a
+    /// Linux io_uring backend, this method switches from a one-shot
+    /// `Op::ReadRent` to a long-lived multishot receive arm (see
+    /// [`Self::read_rent_multishot`]). One deviation from the single-shot
+    /// contract: the returned buffer is the kernel-delivered ring chunk (the
+    /// backend's copy of the provided-ring buffer), not the caller's original
+    /// allocation — the caller's buffer is consumed and dropped unused, and
+    /// the returned allocation carries exactly the bytes the kernel received.
+    pub async fn read_rent<T>(&self, buffer: T) -> io::Result<(usize, T)>
     where
         T: RentBuffer,
     {
-        let submitted = lease.submit();
         let fd = self.as_raw_fd();
         let multishot = with_io_state(|state| {
             state.io_backend.uses_completion_io() && state.io_backend.supports_multishot_recv()
         });
         if multishot {
-            let (recovered, _) = submitted.complete();
-            let raw: Buffer = recovered.into();
+            let raw: Buffer = buffer.into();
             let (n, returned_raw) = self.read_rent_multishot::<Buffer>(raw).await?;
-            let returned_t = T::from(returned_raw);
-            let re_lease = RentLease::new(returned_t).submit();
-            let (buf, returned) = re_lease.complete();
-            return Ok((n, buf, returned));
+            return Ok((n, T::from(returned_raw)));
         }
 
         let direct = with_io_state(|state| state.io_backend.uses_completion_io());
-        let (recovered, _) = submitted.complete();
-        let mut buffer: Buffer = recovered.into();
+        let mut buffer: Buffer = buffer.into();
 
         match if direct {
             Err(io::Error::from_raw_os_error(libc::EAGAIN))
@@ -363,10 +362,7 @@ impl AsyncTcpStream {
                 unsafe {
                     buffer.set_len(bytes_read);
                 }
-                let t = T::from(buffer);
-                let re_lease = RentLease::new(t).submit();
-                let (buf, ret) = re_lease.complete();
-                Ok((bytes_read, buf, ret))
+                Ok((bytes_read, T::from(buffer)))
             }
             Err(err) if is_wouldblock(&err) => {
                 let op = crate::io::Op::ReadRent { fd, buffer };
@@ -377,10 +373,7 @@ impl AsyncTcpStream {
                 match future.await? {
                     crate::io::CompletionKind::ReadRent { buffer } => {
                         let n = buffer.len();
-                        let t = T::from(buffer);
-                        let re_lease = RentLease::new(t).submit();
-                        let (buf, ret) = re_lease.complete();
-                        Ok((n, buf, ret))
+                        Ok((n, T::from(buffer)))
                     }
                     other => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -392,23 +385,20 @@ impl AsyncTcpStream {
         }
     }
 
-    /// Read into a rented buffer owned by the caller.
-    ///
-    /// With `MINISS_URING_BUF_RING=1` and `MINISS_URING_MULTISHOT_RECV=1` on a
-    /// Linux io_uring backend, this method switches from a one-shot
-    /// `Op::ReadRent` to a long-lived multishot receive arm (see
-    /// [`Self::read_rent_multishot`]). One deviation from the single-shot
-    /// contract: the returned buffer is the kernel-delivered ring chunk (the
-    /// backend's copy of the provided-ring buffer), not the caller's original
-    /// allocation — the caller's buffer is consumed and dropped unused, and
-    /// the returned allocation carries exactly the bytes the kernel received.
-    pub async fn read_rent<T>(&self, buffer: T) -> io::Result<(usize, T)>
+    /// Read into a type-state [`RentLease`], enforcing linear single-use transitions
+    /// and compile-time prevention of buffer access while in-flight.
+    pub async fn read_rent_lease<T>(
+        &self,
+        lease: RentLease<T, Unsubmitted>,
+    ) -> io::Result<(usize, T, RentLease<T, Returned>)>
     where
         T: RentBuffer,
     {
-        let lease = RentLease::new(buffer);
-        let (n, buf, _) = self.read_rent_lease(lease).await?;
-        Ok((n, buf))
+        let buffer = lease.into_inner();
+        let (n, buf) = self.read_rent(buffer).await?;
+        let submitted = RentLease::new(buf).submit();
+        let (buf, returned) = submitted.complete();
+        Ok((n, buf, returned))
     }
 
     /// Multishot receive model for [`Self::read_rent`] (io_uring only,
@@ -540,19 +530,13 @@ impl AsyncTcpStream {
     ///
     /// The runtime consumes the caller's buffer, hands it to the kernel, and
     /// returns the same allocation after completion.
-    /// Write from a type-state [`RentLease`], enforcing linear single-use transitions
-    /// and compile-time prevention of buffer mutation while in-flight.
-    pub async fn write_rent_lease<T>(
-        &self,
-        lease: RentLease<T, Unsubmitted>,
-    ) -> io::Result<(usize, T, RentLease<T, Returned>)>
+    /// Write from a rented buffer owned by the caller.
+    pub async fn write_rent<T>(&self, data: T) -> io::Result<(usize, T)>
     where
         T: RentBuffer,
     {
-        let submitted = lease.submit();
         let fd = self.as_raw_fd();
-        let (recovered, _) = submitted.complete();
-        let data: Buffer = recovered.into();
+        let data: Buffer = data.into();
         match try_write(fd, &data) {
             Ok(bytes_written) => {
                 if bytes_written == 0 && !data.is_empty() {
@@ -561,10 +545,7 @@ impl AsyncTcpStream {
                         "write_rent wrote zero bytes",
                     ));
                 }
-                let t = T::from(data);
-                let re_lease = RentLease::new(t).submit();
-                let (buf, ret) = re_lease.complete();
-                Ok((bytes_written, buf, ret))
+                Ok((bytes_written, T::from(data)))
             }
             Err(err) if is_wouldblock(&err) => {
                 let op = crate::io::Op::WriteRent { fd, data };
@@ -576,12 +557,7 @@ impl AsyncTcpStream {
                     crate::io::CompletionKind::WriteRent {
                         bytes_written,
                         data,
-                    } => {
-                        let t = T::from(data);
-                        let re_lease = RentLease::new(t).submit();
-                        let (buf, ret) = re_lease.complete();
-                        Ok((bytes_written, buf, ret))
-                    }
+                    } => Ok((bytes_written, T::from(data))),
                     _ => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Unexpected completion",
@@ -592,14 +568,20 @@ impl AsyncTcpStream {
         }
     }
 
-    /// Write from a rented buffer owned by the caller.
-    pub async fn write_rent<T>(&self, data: T) -> io::Result<(usize, T)>
+    /// Write from a type-state [`RentLease`], enforcing linear single-use transitions
+    /// and compile-time prevention of buffer mutation while in-flight.
+    pub async fn write_rent_lease<T>(
+        &self,
+        lease: RentLease<T, Unsubmitted>,
+    ) -> io::Result<(usize, T, RentLease<T, Returned>)>
     where
         T: RentBuffer,
     {
-        let lease = RentLease::new(data);
-        let (n, buf, _) = self.write_rent_lease(lease).await?;
-        Ok((n, buf))
+        let data = lease.into_inner();
+        let (n, buf) = self.write_rent(data).await?;
+        let submitted = RentLease::new(buf).submit();
+        let (buf, returned) = submitted.complete();
+        Ok((n, buf, returned))
     }
 
     /// Write a static byte slice without copying it into an owned Buffer.
@@ -1462,7 +1444,7 @@ impl HyperWrite for AsyncTcpStream {
 }
 
 pub struct AsyncUdpSocket {
-    inner: UdpSocket,
+    descriptor: RegisteredDescriptor,
 }
 
 impl AsyncUdpSocket {
@@ -1489,7 +1471,8 @@ impl AsyncUdpSocket {
                 std::mem::size_of::<u32>() as u32,
             );
         }
-        Ok(Self { inner: socket })
+        let descriptor = RegisteredDescriptor::from_owned(OwnedFd::from(socket));
+        Ok(Self { descriptor })
     }
 
     /// Bind a UDP socket with SO_REUSEPORT enabled, permitting multiple worker
@@ -1509,22 +1492,31 @@ impl AsyncUdpSocket {
         let _ = socket.set_send_buffer_size(size);
         let _ = socket.set_recv_buffer_size(size);
         socket.bind(&addr.into())?;
-        Ok(Self {
-            inner: socket.into(),
-        })
+        let descriptor = RegisteredDescriptor::from_owned(OwnedFd::from(socket));
+        Ok(Self { descriptor })
+    }
+
+    #[inline]
+    fn descriptor_lease(&self) -> DescriptorLease {
+        self.descriptor.lease()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
+        let fd = self.descriptor.as_raw_fd();
+        // SAFETY: `fd` is owned by `self.descriptor` and remains valid; ManuallyDrop
+        // ensures the descriptor is not closed when `sock` drops.
+        let sock = std::mem::ManuallyDrop::new(unsafe { std::net::UdpSocket::from_raw_fd(fd) });
+        sock.local_addr()
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let op = crate::io::Op::UdpRecv {
-            fd: self.inner.as_raw_fd(),
+            fd: self.descriptor.as_raw_fd(),
             // Kernel writes into this owned buffer, so zero-fill is wasted work.
             buffer: Buffer::new_uninitialized(buf.len()),
         };
-        let token = with_io_state(|state| state.io_backend.submit(op));
+        let descriptor = self.descriptor_lease();
+        let token = with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
         let future = crate::io::future::IoFuture::new(token);
         match future.await? {
             crate::io::CompletionKind::UdpRecv {
@@ -1550,10 +1542,11 @@ impl AsyncUdpSocket {
         T: RentBuffer,
     {
         let op = crate::io::Op::UdpRecv {
-            fd: self.inner.as_raw_fd(),
+            fd: self.descriptor.as_raw_fd(),
             buffer: buffer.into(),
         };
-        let token = with_io_state(|state| state.io_backend.submit(op));
+        let descriptor = self.descriptor_lease();
+        let token = with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
         let future = crate::io::future::IoFuture::new(token);
         match future.await? {
             crate::io::CompletionKind::UdpRecv {
@@ -1568,6 +1561,21 @@ impl AsyncUdpSocket {
         }
     }
 
+    /// Receive a datagram into a type-state [`RentLease`], enforcing linear single-use transitions.
+    pub async fn recv_from_rent_lease<T>(
+        &self,
+        lease: RentLease<T, Unsubmitted>,
+    ) -> io::Result<(usize, SocketAddr, T, RentLease<T, Returned>)>
+    where
+        T: RentBuffer,
+    {
+        let buffer = lease.into_inner();
+        let (n, addr, buf) = self.recv_from_rent(buffer).await?;
+        let submitted = RentLease::new(buf).submit();
+        let (buf, returned) = submitted.complete();
+        Ok((n, addr, buf, returned))
+    }
+
     /// Send a datagram from an owned buffer and get that same buffer back.
     ///
     /// The send-side mirror of [`Self::recv_from_rent`]: the caller hands over
@@ -1580,11 +1588,12 @@ impl AsyncUdpSocket {
         T: RentBuffer,
     {
         let op = crate::io::Op::UdpSend {
-            fd: self.inner.as_raw_fd(),
+            fd: self.descriptor.as_raw_fd(),
             data: data.into(),
             addr: target,
         };
-        let token = with_io_state(|state| state.io_backend.submit(op));
+        let descriptor = self.descriptor_lease();
+        let token = with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
         let future = crate::io::future::IoFuture::new(token);
         match future.await? {
             crate::io::CompletionKind::UdpSend {
@@ -1598,6 +1607,22 @@ impl AsyncUdpSocket {
         }
     }
 
+    /// Send a datagram from a type-state [`RentLease`], enforcing linear single-use transitions.
+    pub async fn send_to_rent_lease<T>(
+        &self,
+        lease: RentLease<T, Unsubmitted>,
+        target: SocketAddr,
+    ) -> io::Result<(usize, T, RentLease<T, Returned>)>
+    where
+        T: RentBuffer,
+    {
+        let data = lease.into_inner();
+        let (n, buf) = self.send_to_rent(data, target).await?;
+        let submitted = RentLease::new(buf).submit();
+        let (buf, returned) = submitted.complete();
+        Ok((n, buf, returned))
+    }
+
     /// Send a datagram from a borrowed slice.
     ///
     /// A queued datagram has to own its payload, so this pays one copy into an
@@ -1606,6 +1631,23 @@ impl AsyncUdpSocket {
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
         let (bytes_written, _) = self.send_to_rent(Buffer::from_slice(buf), target).await?;
         Ok(bytes_written)
+    }
+}
+
+impl AsRawFd for AsyncUdpSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.descriptor.as_raw_fd()
+    }
+}
+
+impl IntoRawFd for AsyncUdpSocket {
+    fn into_raw_fd(self) -> RawFd {
+        let fd = self.descriptor.as_raw_fd();
+        if let Ok(raw) = self.descriptor.into_raw_fd() {
+            raw
+        } else {
+            fd
+        }
     }
 }
 
@@ -1884,20 +1926,6 @@ pub fn try_write_vectored(fd: RawFd, bufs: &[std::io::IoSlice<'_>]) -> io::Resul
             continue;
         }
         return Err(err);
-    }
-}
-
-impl AsRawFd for AsyncUdpSocket {
-    fn as_raw_fd(&self) -> RawFd {
-        self.inner.as_raw_fd()
-    }
-}
-
-impl IntoRawFd for AsyncUdpSocket {
-    fn into_raw_fd(self) -> RawFd {
-        let fd = self.inner.as_raw_fd();
-        std::mem::forget(self);
-        fd
     }
 }
 

@@ -113,20 +113,15 @@ fn publish_read_len(buffer: &mut Buffer, bytes_read: usize) -> Result<(), IoErro
         })
 }
 
-/// Duplicate `fd` into an owned handle a pool worker may close.
+/// Safely borrow `fd` as a `std::fs::File` without duplicating or closing it.
 ///
-/// The caller's descriptor stays owned by its lease; closing the returned
-/// `File` closes only the duplicate.
-fn dup_owned_file(fd: RawFd) -> io::Result<std::fs::File> {
-    // SAFETY: `dup` returns a fresh descriptor owned by this call; the caller's
-    // descriptor is not consumed.
-    let dup_fd = unsafe { libc::dup(fd) };
-    if dup_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `dup_fd` is a freshly owned descriptor, transferred into `File`
-    // exactly once and closed when that `File` drops.
-    Ok(unsafe { std::fs::File::from_raw_fd(dup_fd) })
+/// The caller's descriptor stays owned by its lease; `ManuallyDrop` ensures that
+/// dropping the returned `File` does not close the caller's descriptor.
+///
+/// # Safety
+/// `fd` must be a live descriptor valid for at least the lifetime of the borrow.
+unsafe fn borrow_file(fd: RawFd) -> std::mem::ManuallyDrop<std::fs::File> {
+    std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(fd))
 }
 
 /// Read a file at an explicit offset without changing the shared open-file
@@ -502,6 +497,7 @@ impl MioBackend {
                 .set(self.blocking_operations.get() + waiters.len());
             let completed_tx = self.completed_tx.clone();
             let thread_pool = self.thread_pool.clone();
+            let waker = self.waker.clone();
             #[cfg(test)]
             let test_gate = self.blocking_test_gate();
             // The syscall runs once for the whole group; every waiter is
@@ -513,12 +509,11 @@ impl MioBackend {
                 if let Some(gate) = &test_gate {
                     gate.before_work();
                 }
-                let outcome = match dup_owned_file(lease.as_raw_fd()) {
-                    Ok(file) => match mode {
-                        FlushMode::Data => file.sync_data(),
-                        FlushMode::All => file.sync_all(),
-                    },
-                    Err(error) => Err(error),
+                // SAFETY: `lease` guarantees the descriptor remains valid until dropped below.
+                let file = unsafe { borrow_file(lease.as_raw_fd()) };
+                let outcome = match mode {
+                    FlushMode::Data => file.sync_data(),
+                    FlushMode::All => file.sync_all(),
                 };
                 // `io::Error` is not `Clone`, so the failure is carried as a
                 // raw code and rebuilt per waiter.
@@ -535,6 +530,7 @@ impl MioBackend {
                     };
                     let _ = completed_tx.send((token, completion));
                 }
+                let _ = waker.wake();
                 #[cfg(test)]
                 if let Some(gate) = &test_gate {
                     gate.after_send();
@@ -580,6 +576,56 @@ impl MioBackend {
         let slot = token.id() & 0xffff_ffff;
         let generation = ((token.id() >> 32) as u32).wrapping_add(1).max(1);
         ((generation as u64) << 32) | slot
+    }
+
+    fn drain_pool_completions(&self) {
+        // SAFETY: shard-local pool completion channel; this thread is its only receiver.
+        let completed_rx = unsafe { &mut *self.completed_rx.get() };
+        // SAFETY: shard-local pending-op slots; this thread is their only accessor.
+        let pending_ops = unsafe { &mut *self.pending_ops.get() };
+        // SAFETY: shard-local descriptor leases; this thread is their only accessor.
+        let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        // SAFETY: shard-local lease→token map; this thread is its only accessor.
+        let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
+        // SAFETY: `drain_pool_completions` runs on the backend owner thread, the sole accessor to UDP buffers.
+        let udp_recv_buffers = unsafe { &mut *self.udp_recv_buffers.get() };
+        // SAFETY: `drain_pool_completions` runs on the backend owner thread, the sole accessor to mio tokens.
+        let mio_tokens = unsafe { &mut *self.mio_tokens.get() };
+        // SAFETY: `drain_pool_completions` runs on the backend owner thread, the sole accessor to token lookup.
+        let active_mio_slots = unsafe { &mut *self.active_mio_slots.get() };
+        // SAFETY: `drain_pool_completions` runs on the backend owner thread, the sole accessor to free slots.
+        let free_slots = unsafe { &mut *self.free_slots.get() };
+        // SAFETY: shard-local completion staging; this thread is its only accessor.
+        let completed_local = unsafe { &mut *self.completed_local.get() };
+
+        loop {
+            match completed_rx.try_recv() {
+                Ok(completion) => {
+                    if let Some(slot) = descriptor_lease_tokens
+                        .iter()
+                        .position(|token| *token == Some(completion.0))
+                    {
+                        self.recycle_slot(
+                            slot,
+                            &mut SlotTables {
+                                pending_ops: &mut *pending_ops,
+                                descriptor_leases: &mut *descriptor_leases,
+                                descriptor_lease_tokens: &mut *descriptor_lease_tokens,
+                                udp_recv_buffers: &mut *udp_recv_buffers,
+                                mio_tokens: &mut *mio_tokens,
+                                active_mio_slots: &mut *active_mio_slots,
+                                free_slots: &mut *free_slots,
+                            },
+                        );
+                    }
+                    let outstanding = self.blocking_operations.get();
+                    debug_assert!(outstanding > 0, "untracked blocking I/O completion");
+                    self.blocking_operations.set(outstanding.saturating_sub(1));
+                    completed_local.push(completion);
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
     }
 }
 
@@ -691,6 +737,7 @@ impl IoProvider for MioBackend {
             } => {
                 let completed_tx = self.completed_tx.clone();
                 let thread_pool = self.thread_pool.clone();
+                let waker = self.waker.clone();
                 let io_token_copy = io_token;
                 let worker_lease = descriptor_leases[slot]
                     .as_ref()
@@ -708,11 +755,49 @@ impl IoProvider for MioBackend {
                     if let Some(gate) = &test_gate {
                         gate.before_work();
                     }
-                    let result = dup_owned_file(fd_copy)
-                        .and_then(|file| read_file_at(&file, offset_copy, buffer))
-                        .map_err(IoError::Io);
+                    // SAFETY: `worker_lease` guarantees `fd_copy` remains valid until dropped below.
+                    let file = unsafe { borrow_file(fd_copy) };
+                    let result = read_file_at(&file, offset_copy, buffer).map_err(IoError::Io);
                     drop(worker_lease);
                     let _ = completed_tx.send((io_token_copy, result));
+                    let _ = waker.wake();
+                    #[cfg(test)]
+                    if let Some(gate) = &test_gate {
+                        gate.after_send();
+                    }
+                });
+            }
+            Op::WriteFile {
+                fd: _,
+                offset,
+                data,
+            } => {
+                let completed_tx = self.completed_tx.clone();
+                let thread_pool = self.thread_pool.clone();
+                let waker = self.waker.clone();
+                let io_token_copy = io_token;
+                let worker_lease = descriptor_leases[slot]
+                    .as_ref()
+                    .expect("accepted file write retains its descriptor lease")
+                    .lease();
+                let fd_copy = worker_lease.as_raw_fd();
+                let offset_copy = offset;
+                #[cfg(test)]
+                let test_gate = self.blocking_test_gate();
+                self.blocking_operations
+                    .set(self.blocking_operations.get() + 1);
+
+                thread_pool.execute(move || {
+                    #[cfg(test)]
+                    if let Some(gate) = &test_gate {
+                        gate.before_work();
+                    }
+                    // SAFETY: `worker_lease` guarantees `fd_copy` remains valid until dropped below.
+                    let file = unsafe { borrow_file(fd_copy) };
+                    let result = write_file_at(&file, offset_copy, data).map_err(IoError::Io);
+                    drop(worker_lease);
+                    let _ = completed_tx.send((io_token_copy, result));
+                    let _ = waker.wake();
                     #[cfg(test)]
                     if let Some(gate) = &test_gate {
                         gate.after_send();
@@ -783,42 +868,6 @@ impl IoProvider for MioBackend {
                     } else {
                         pending_ops[slot] = Some((io_token, op));
                     }
-                }
-                Op::WriteFile {
-                    fd: _,
-                    offset,
-                    data,
-                } => {
-                    let completed_tx = self.completed_tx.clone();
-                    let thread_pool = self.thread_pool.clone();
-                    let io_token_copy = io_token;
-                    let worker_lease = descriptor_leases[slot]
-                        .as_ref()
-                        .expect("accepted file write retains its descriptor lease")
-                        .lease();
-                    let fd_copy = worker_lease.as_raw_fd();
-                    let offset_copy = *offset;
-                    let data_clone = data.clone();
-                    #[cfg(test)]
-                    let test_gate = self.blocking_test_gate();
-                    self.blocking_operations
-                        .set(self.blocking_operations.get() + 1);
-
-                    thread_pool.execute(move || {
-                        #[cfg(test)]
-                        if let Some(gate) = &test_gate {
-                            gate.before_work();
-                        }
-                        let result = dup_owned_file(fd_copy)
-                            .and_then(|file| write_file_at(&file, offset_copy, data_clone))
-                            .map_err(IoError::Io);
-                        drop(worker_lease);
-                        let _ = completed_tx.send((io_token_copy, result));
-                        #[cfg(test)]
-                        if let Some(gate) = &test_gate {
-                            gate.after_send();
-                        }
-                    });
                 }
                 Op::UdpSend {
                     fd,
@@ -1114,6 +1163,7 @@ impl IoProvider for MioBackend {
         // outstanding work is a flush would sleep until the pool happened to
         // wake it.
         self.dispatch_flush_groups();
+        self.drain_pool_completions();
         // SAFETY: `park` runs on the owning event-loop thread, so `poll` is ours alone.
         let poll = unsafe { &mut *self.poll.get() };
         // SAFETY: events is shard-local and reused across park calls; poll()
@@ -1176,6 +1226,7 @@ impl IoProvider for MioBackend {
         // that share one syscall. Everything requested since the previous
         // boundary is closed here and handed to the file thread pool.
         self.dispatch_flush_groups();
+        self.drain_pool_completions();
         // SAFETY: We have exclusive, single-threaded access.
         let poll = unsafe { &mut *self.poll.get() };
         // SAFETY: `events` is shard-local; `drain_completions` runs on the owning thread.
@@ -1196,41 +1247,8 @@ impl IoProvider for MioBackend {
         let free_slots = unsafe { &mut *self.free_slots.get() };
         // SAFETY: shard-local completion staging; this thread is its only accessor.
         let completed_local = unsafe { &mut *self.completed_local.get() };
-        // SAFETY: shard-local pool completion channel; this thread is its only receiver.
-        let completed_rx = unsafe { &mut *self.completed_rx.get() };
 
         let mut completions = mem::take(completed_local);
-
-        // First, collect any completed operations from the thread pool
-        loop {
-            match completed_rx.try_recv() {
-                Ok(completion) => {
-                    if let Some(slot) = descriptor_lease_tokens
-                        .iter()
-                        .position(|token| *token == Some(completion.0))
-                    {
-                        self.recycle_slot(
-                            slot,
-                            &mut SlotTables {
-                                pending_ops: &mut *pending_ops,
-                                descriptor_leases: &mut *descriptor_leases,
-                                descriptor_lease_tokens: &mut *descriptor_lease_tokens,
-                                udp_recv_buffers: &mut *udp_recv_buffers,
-                                mio_tokens: &mut *mio_tokens,
-                                active_mio_slots: &mut *active_mio_slots,
-                                free_slots: &mut *free_slots,
-                            },
-                        );
-                    }
-                    let outstanding = self.blocking_operations.get();
-                    debug_assert!(outstanding > 0, "untracked blocking I/O completion");
-                    self.blocking_operations.set(outstanding.saturating_sub(1));
-                    completions.push(completion)
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
-        }
 
         // Poll for events non-blockingly to avoid delays — unless park()
         // already harvested them, in which case re-polling would clear the

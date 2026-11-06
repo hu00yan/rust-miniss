@@ -514,13 +514,16 @@ fn bench_miniss_seq_write(path: &Path, file_size: usize, block_size: usize) -> f
 
     runtime.block_on(async move {
         let file = AsyncFile::create(&path).expect("miniss create");
-        let buf = vec![0x37u8; block_size];
+        let mut buf = rust_miniss::Buffer::from_slice(&vec![0x37u8; block_size]);
         let mut offset = 0u64;
         let t0 = Instant::now();
         while (offset as usize) < file_size {
-            let chunk = ((file_size - offset as usize).min(block_size)) as usize;
-            file.write_at(offset, &buf[..chunk]).await.expect("miniss write_at");
-            offset += chunk as u64;
+            let (n, rbuf) = file
+                .write_rent_at(offset, buf)
+                .await
+                .expect("miniss write_rent_at");
+            buf = rbuf;
+            offset += n as u64;
         }
         file.sync_all().await.expect("miniss sync_all");
         let elapsed = t0.elapsed().as_secs_f64();
