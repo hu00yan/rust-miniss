@@ -188,6 +188,11 @@ struct Config {
     addr: SocketAddr,
     buf_size: usize,
     connections: usize,
+    /// Number of client-side UDP endpoints (and therefore distinct source
+    /// ports). SO_REUSEPORT on the server hashes the full 5-tuple, so a single
+    /// client source port funnels every connection onto one server shard. Use
+    /// one endpoint per worker (capped) so the kernel can spread flows.
+    client_sockets: usize,
     duration_secs: u64,
     warmup_secs: u64,
     json: bool,
@@ -200,6 +205,7 @@ fn parse_config() -> Config {
     let mut port = 9528u16;
     let mut buf_size = 512usize;
     let mut connections = 32usize;
+    let mut client_sockets = 0usize;
     let mut duration_secs = 10u64;
     let mut warmup_secs = 3u64;
     let mut json = false;
@@ -245,6 +251,11 @@ fn parse_config() -> Config {
                     connections = v.parse().unwrap_or(connections);
                 }
             }
+            "--client-sockets" | "-client_sockets" => {
+                if let Some(v) = args.next() {
+                    client_sockets = v.parse().unwrap_or(client_sockets);
+                }
+            }
             "--duration" | "-duration" | "-d" => {
                 if let Some(v) = args.next() {
                     duration_secs = v.parse().unwrap_or(duration_secs);
@@ -269,6 +280,13 @@ fn parse_config() -> Config {
         addr,
         buf_size: buf_size.max(1),
         connections: connections.max(1),
+        // Default to one endpoint per worker so SO_REUSEPORT can spread the
+        // flows; cap the number of sockets to avoid pathological fd counts.
+        client_sockets: if client_sockets == 0 {
+            connections.clamp(1, 64)
+        } else {
+            client_sockets.clamp(1, connections.max(1))
+        },
         duration_secs: duration_secs.max(1),
         warmup_secs,
         json,
@@ -375,23 +393,8 @@ async fn run_stream_worker(
     conn.close(0u32.into(), b"done");
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = parse_config();
-
-    if !cfg.json && !cfg.csv {
-        println!("============================================================");
-        println!(" quic_perf_client (QUIC Connection & Stream Benchmark)");
-        println!(" Target: {}", cfg.addr);
-        println!(" Mode: {:?}", cfg.mode);
-        println!(" Buffer Size: {} bytes", cfg.buf_size);
-        println!(" Concurrent Workers: {}", cfg.connections);
-        println!(" Duration: {}s", cfg.duration_secs);
-        println!(" Warmup: {}s", cfg.warmup_secs);
-        println!("============================================================");
-    }
-
-    let domain = if cfg.addr.is_ipv4() {
+fn make_client_endpoint(addr: SocketAddr) -> Result<quinn::Endpoint, Box<dyn std::error::Error>> {
+    let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
         socket2::Domain::IPV6
@@ -400,7 +403,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     sock.set_nonblocking(true)?;
-    let bind_addr: SocketAddr = if cfg.addr.is_ipv4() {
+    let bind_addr: SocketAddr = if addr.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
         "[::]:0".parse().unwrap()
@@ -415,6 +418,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(quinn::TokioRuntime),
     )?;
     endpoint.set_default_client_config(client_config());
+    Ok(endpoint)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = parse_config();
+
+    if !cfg.json && !cfg.csv {
+        println!("============================================================");
+        println!(" quic_perf_client (QUIC Connection & Stream Benchmark)");
+        println!(" Target: {}", cfg.addr);
+        println!(" Mode: {:?}", cfg.mode);
+        println!(" Buffer Size: {} bytes", cfg.buf_size);
+        println!(" Concurrent Workers: {}", cfg.connections);
+        println!(" Client source sockets: {}", cfg.client_sockets);
+        println!(" Duration: {}s", cfg.duration_secs);
+        println!(" Warmup: {}s", cfg.warmup_secs);
+        println!("============================================================");
+    }
+
+    // One endpoint (one source port) per configured socket. Workers are
+    // assigned round-robin so distinct source ports reach distinct server
+    // SO_REUSEPORT shards.
+    let mut endpoints = Vec::with_capacity(cfg.client_sockets);
+    for _ in 0..cfg.client_sockets {
+        endpoints.push(make_client_endpoint(cfg.addr)?);
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let recording = Arc::new(AtomicBool::new(false));
@@ -423,8 +453,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hist = Arc::new(LatencyHistogram::new());
 
     let mut handles = Vec::with_capacity(cfg.connections);
-    for _ in 0..cfg.connections {
-        let ep = endpoint.clone();
+    for i in 0..cfg.connections {
+        let ep = endpoints[i % cfg.client_sockets].clone();
         let stop_clone = stop.clone();
         let rec_clone = recording.clone();
         let hist_clone = hist.clone();
