@@ -331,7 +331,7 @@ async fn run_flood_worker(
     }
 
     // Final drain so packets already in the buffer are counted.
-    while let Ok(_) = socket.try_recv(&mut recv_buf) {
+    while socket.try_recv(&mut recv_buf).is_ok() {
         if recording.load(Ordering::Relaxed) {
             received.fetch_add(1, Ordering::Relaxed);
         }
