@@ -46,7 +46,34 @@ unsafe impl monoio::buf::IoBufMut for Box<Aligned4K> {
     fn bytes_total(&mut self) -> usize {
         4096
     }
+    // SAFETY: Aligned4K is a fully initialized fixed 4096-byte array.
     unsafe fn set_init(&mut self, _pos: usize) {}
+}
+
+impl compio::buf::SetBufInit for Aligned4K {
+    // SAFETY: Aligned4K buffer is a fixed-size 4096 byte array whose elements are fully allocated.
+    unsafe fn set_buf_init(&mut self, _len: usize) {}
+}
+
+// SAFETY: Box<Aligned4K> provides a stable, 4096-aligned heap pointer suitable for
+// direct I/O buffers in compio.
+unsafe impl compio::buf::IoBuf for Box<Aligned4K> {
+    fn as_buf_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+    fn buf_len(&self) -> usize {
+        4096
+    }
+    fn buf_capacity(&self) -> usize {
+        4096
+    }
+}
+
+// SAFETY: Box<Aligned4K> provides a stable, 4096-aligned mutable buffer of exactly 4096 bytes.
+unsafe impl compio::buf::IoBufMut for Box<Aligned4K> {
+    fn as_buf_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +89,7 @@ enum RuntimeChoice {
     Miniss,
     Tokio,
     Std,
+    Compio,
     #[cfg(all(target_os = "linux", feature = "linux-bench"))]
     Monoio,
     All,
@@ -91,6 +119,7 @@ fn open_for_read(path: &Path, direct: bool) -> std::fs::File {
     #[cfg(target_os = "macos")]
     if direct {
         use std::os::unix::io::AsRawFd;
+        // SAFETY: file is an open descriptor, setting F_NOCACHE disables the OS page cache.
         unsafe {
             libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
         }
@@ -337,6 +366,128 @@ fn bench_tokio_rand_read(
 
         let t0 = Instant::now();
         tokio::time::sleep(duration).await;
+        stop.store(true, Ordering::Relaxed);
+
+        let mut all_samples = Vec::new();
+        for t in tasks {
+            let s = t.await.unwrap();
+            all_samples.extend(s);
+        }
+        let actual_dur = t0.elapsed().as_secs_f64();
+        let iops = all_samples.len() as f64 / actual_dur;
+        (iops, compute_stats(all_samples))
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Compio Implementation
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn bench_compio_seq_write(path: &Path, file_size: usize, block_size: usize) -> f64 {
+    use compio_io::AsyncWriteAt;
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let path = path.to_owned();
+    rt.block_on(async move {
+        let mut file = compio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .await
+            .expect("compio open");
+        let mut buf = vec![0x37u8; block_size];
+        let mut written = 0usize;
+        let t0 = Instant::now();
+        while written < file_size {
+            let chunk = (file_size - written).min(block_size);
+            buf.resize(chunk, 0x37);
+            let compio::buf::BufResult(res, rbuf) = file.write_at(buf, written as u64).await;
+            buf = rbuf;
+            let n = res.expect("compio write_at");
+            written += n;
+        }
+        file.sync_all().await.expect("compio sync_all");
+        let elapsed = t0.elapsed().as_secs_f64();
+        (file_size as f64 / (1024.0 * 1024.0)) / elapsed
+    })
+}
+
+fn bench_compio_seq_read(path: &Path, file_size: usize, block_size: usize) -> f64 {
+    use compio_io::AsyncReadAt;
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let path = path.to_owned();
+    rt.block_on(async move {
+        let file = compio::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .await
+            .expect("compio open");
+        let mut buf = vec![0u8; block_size];
+        let mut read_bytes = 0usize;
+        let t0 = Instant::now();
+        while read_bytes < file_size {
+            let chunk = (file_size - read_bytes).min(block_size);
+            buf.resize(chunk, 0);
+            let compio::buf::BufResult(res, rbuf) = file.read_at(buf, read_bytes as u64).await;
+            buf = rbuf;
+            let n = res.expect("compio read_at");
+            if n == 0 {
+                break;
+            }
+            read_bytes += n;
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        (file_size as f64 / (1024.0 * 1024.0)) / elapsed
+    })
+}
+
+fn bench_compio_rand_read(
+    path: &Path,
+    file_size: usize,
+    concurrency: usize,
+    duration: Duration,
+    direct: bool,
+) -> (f64, LatencyStats) {
+    use compio_io::AsyncReadAt;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+
+    let rt = compio::runtime::Runtime::new().unwrap();
+    let std_file = open_for_read(path, direct);
+    // SAFETY: std_file is exclusively owned and transferred to compio File.
+    let file = Arc::new(unsafe { compio::fs::File::from_raw_fd(std_file.into_raw_fd()) });
+
+    rt.block_on(async move {
+        let stop = Arc::new(AtomicBool::new(false));
+        let block_size = 4096;
+        let max_blocks = (file_size / block_size).saturating_sub(1).max(1);
+
+        let mut tasks = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            let file = file.clone();
+            let stop = stop.clone();
+            tasks.push(compio::runtime::spawn(async move {
+                let mut rng = rand::thread_rng();
+                let mut buf = Box::new(Aligned4K([0u8; 4096]));
+                let mut samples = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    use rand::Rng;
+                    let blk = rng.gen_range(0..max_blocks);
+                    let offset = (blk * block_size) as u64;
+                    let t0 = Instant::now();
+                    let compio::buf::BufResult(res, rbuf) = file.read_at(buf, offset).await;
+                    buf = rbuf;
+                    if let Err(e) = res {
+                        eprintln!("compio read_at error: {e:?}");
+                        break;
+                    }
+                    samples.push(t0.elapsed().as_micros() as u64);
+                }
+                samples
+            }));
+        }
+
+        let t0 = Instant::now();
+        compio::runtime::time::sleep(duration).await;
         stop.store(true, Ordering::Relaxed);
 
         let mut all_samples = Vec::new();
@@ -614,6 +765,7 @@ fn parse_args() -> BenchConfig {
                         "miniss" => RuntimeChoice::Miniss,
                         "tokio" => RuntimeChoice::Tokio,
                         "std" => RuntimeChoice::Std,
+                        "compio" => RuntimeChoice::Compio,
                         #[cfg(all(target_os = "linux", feature = "linux-bench"))]
                         "monoio" => RuntimeChoice::Monoio,
                         "all" => RuntimeChoice::All,
@@ -723,11 +875,12 @@ fn main() {
         RuntimeChoice::Miniss => vec!["miniss"],
         RuntimeChoice::Tokio => vec!["tokio"],
         RuntimeChoice::Std => vec!["std"],
+        RuntimeChoice::Compio => vec!["compio"],
         #[cfg(all(target_os = "linux", feature = "linux-bench"))]
         RuntimeChoice::Monoio => vec!["monoio"],
         RuntimeChoice::All => {
             #[allow(unused_mut)]
-            let mut list = vec!["std", "tokio", "miniss"];
+            let mut list = vec!["std", "tokio", "compio", "miniss"];
             #[cfg(all(target_os = "linux", feature = "linux-bench"))]
             list.push("monoio");
             list
@@ -747,6 +900,7 @@ fn main() {
                 let mb_s = match *rt {
                     "std" => bench_std_seq_write(&test_file, file_size_bytes, bs),
                     "tokio" => bench_tokio_seq_write(&test_file, file_size_bytes, bs),
+                    "compio" => bench_compio_seq_write(&test_file, file_size_bytes, bs),
                     "miniss" => bench_miniss_seq_write(&test_file, file_size_bytes, bs),
                     #[cfg(all(target_os = "linux", feature = "linux-bench"))]
                     "monoio" => monoio_bench::bench_seq_write(&test_file, file_size_bytes, bs),
@@ -778,6 +932,7 @@ fn main() {
                 let mb_s = match *rt {
                     "std" => bench_std_seq_read(&test_file, file_size_bytes, bs),
                     "tokio" => bench_tokio_seq_read(&test_file, file_size_bytes, bs),
+                    "compio" => bench_compio_seq_read(&test_file, file_size_bytes, bs),
                     "miniss" => bench_miniss_seq_read(&test_file, file_size_bytes, bs),
                     #[cfg(all(target_os = "linux", feature = "linux-bench"))]
                     "monoio" => monoio_bench::bench_seq_read(&test_file, file_size_bytes, bs),
@@ -806,6 +961,7 @@ fn main() {
                 let (iops, stats) = match *rt {
                     "std" => bench_std_rand_read(&test_file, file_size_bytes, c, duration, cfg.direct),
                     "tokio" => bench_tokio_rand_read(&test_file, file_size_bytes, c, duration, cfg.direct),
+                    "compio" => bench_compio_rand_read(&test_file, file_size_bytes, c, duration, cfg.direct),
                     "miniss" => bench_miniss_rand_read(&test_file, file_size_bytes, c, duration, cfg.direct),
                     #[cfg(all(target_os = "linux", feature = "linux-bench"))]
                     "monoio" => monoio_bench::bench_rand_read(&test_file, file_size_bytes, c, duration, cfg.direct),
