@@ -12,6 +12,8 @@ import subprocess
 import re
 import json
 
+from datetime import datetime
+
 SERVER_HOST = "miniss-server.nyc.boxd"
 CLIENT_HOST = "miniss-client.nyc.boxd"
 SERVER_IP = "10.122.107.49"
@@ -19,7 +21,7 @@ SERVER_IP = "10.122.107.49"
 RESULTS_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "results",
-    "boxd-8core-saturation-20261105"
+    f"boxd-8core-saturation-{datetime.now().strftime('%Y%m%d')}"
 )
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
@@ -61,7 +63,7 @@ def run_http_pipelining():
     print("="*70)
 
     servers = [
-        ("photon-uring", "sudo bash -c 'ulimit -l unlimited && /home/boxd/photon-bins/http-perf-server-mc -vcpus 8 --event_engine iouring --socket iouring -port 8080 --body_size 22'"),
+        ("photon", "/home/boxd/photon-bins/http-perf-server-mc -vcpus 8 -port 8080 --body_size 22"),
         ("miniss", "~/rust-miniss/target/release/examples/http_echo --addr 0.0.0.0:8080 --cores 8"),
         ("monoio", "~/rust-miniss/bench/runtime_comparison/target/release/monoio_echo --addr 0.0.0.0:8080 --cores 8"),
         ("tokio", "~/rust-miniss/bench/runtime_comparison/target/release/hyper_tokio_echo --addr 0.0.0.0:8080 --cores 8"),
@@ -112,15 +114,30 @@ def run_http_pipelining():
             u = p99_m.group(2).lower()
             p99_us = v * 1000.0 if "ms" in u else (v if "us" in u else v * 1000000.0)
 
-        idle_samples = []
+        # Parse vmstat CPU metrics accurately:
+        # vmstat columns: ... in cs us sy id wa st gu
+        # parts[-6]=us, parts[-5]=sy, parts[-4]=id, parts[-3]=wa, parts[-2]=st
+        us_samples, sy_samples, wa_samples, id_samples = [], [], [], []
         for line in vm_out.splitlines():
             parts = line.split()
-            if len(parts) >= 15 and parts[-3].isdigit():
-                idle_samples.append(int(parts[-3]))
-        avg_idle = sum(idle_samples[3:]) / len(idle_samples[3:]) if len(idle_samples) > 5 else 100.0
-        cpu_load = 100.0 - avg_idle
+            if len(parts) >= 16 and parts[-6].isdigit() and parts[-5].isdigit():
+                us_samples.append(int(parts[-6]))
+                sy_samples.append(int(parts[-5]))
+                id_samples.append(int(parts[-4]))
+                wa_samples.append(int(parts[-3]))
+        
+        # Discard warmup first 3 samples
+        if len(us_samples) > 5:
+            avg_us = sum(us_samples[3:]) / len(us_samples[3:])
+            avg_sy = sum(sy_samples[3:]) / len(sy_samples[3:])
+            avg_wa = sum(wa_samples[3:]) / len(wa_samples[3:])
+            avg_id = sum(id_samples[3:]) / len(id_samples[3:])
+        else:
+            avg_us, avg_sy, avg_wa, avg_id = 0.0, 0.0, 0.0, 100.0
 
-        print(f"  Result -> RPS: {rps:,.0f}, Lat Avg: {lat_avg_us:.0f} µs, P99: {p99_us:.0f} µs, Server CPU: {cpu_load:.1f}%")
+        real_cpu = avg_us + avg_sy
+
+        print(f"  Result -> RPS: {rps:,.0f}, Lat Avg: {lat_avg_us:.0f} µs, P99: {p99_us:.0f} µs, Real CPU (us+sy): {real_cpu:.1f}% (us:{avg_us:.1f}% sy:{avg_sy:.1f}% wa:{avg_wa:.1f}% id:{avg_id:.1f}%)")
         kill_all_servers()
 
 # ─────────────────────────────────────────────────────────────────────────────
