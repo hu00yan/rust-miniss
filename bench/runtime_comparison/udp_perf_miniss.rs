@@ -2,9 +2,11 @@
 //!
 //! Architecture audit:
 //! - Thread-per-core runtime.
-//! - UDP socket handled on core 0 (single socket; SO_REUSEPORT on AsyncUdpSocket
-//!   requires from_std constructor not yet exposed).
-//! - recv_from / send_to in tight loop; zero per-request allocation in steady state.
+//! - One `bind_reuse_port` UDP socket per worker core, so the kernel
+//!   SO_REUSEPORT hash spreads flows across shards; there is no shared socket
+//!   and no cross-core dispatch.
+//! - recv_from_rent / send_to_rent in a tight loop; the rent operations return
+//!   the same pooled buffer, so steady state allocates no payload buffers.
 
 use rust_miniss::multicore::MultiCoreRuntime;
 use rust_miniss::net::AsyncUdpSocket;
