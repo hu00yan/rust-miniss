@@ -2,8 +2,7 @@
 //!
 //! Relentless adversarial cancellation tests targeting:
 //! - `rust_miniss::net::AsyncTcpStream`
-//! - `read_rent`, `write_rent`
-//! - `read_rent_lease`, `write_rent_lease`
+//! - `read_rent`, `write_rent` (raw Buffer and RentLease)
 //! - `rust_miniss::timer::timeout`
 //! - `rust_miniss::cpu::with_io_state`
 //! - `rust_miniss::lease` shard quarantine pools
@@ -111,14 +110,14 @@ fn test_attack1_unpolled_drop_rent_buffers_and_leases() {
                 drop(fut); // 0 polls
             }
 
-            // Probe 1c: Unpolled drop of read_rent_lease and write_rent_lease
+            // Probe 1c: Unpolled drop of read_rent and write_rent with RentLease
             for _ in 0..100 {
                 let lease = RentLease::new(Buffer::with_capacity(1024));
-                let fut = client_stream.read_rent_lease(lease);
+                let fut = client_stream.read_rent(lease);
                 drop(fut); // 0 polls
 
                 let write_lease = RentLease::new(Buffer::from_slice(b"lease-data"));
-                let write_fut = client_stream.write_rent_lease(write_lease);
+                let write_fut = client_stream.write_rent(write_lease);
                 drop(write_fut); // 0 polls
             }
 
@@ -364,10 +363,10 @@ fn test_attack2_drop_after_one_poll_while_pending() {
                 assert_eq!(w_bytes, 15);
             }
 
-            // ── Scenario 2c: read_rent_lease and write_rent_lease 1-poll drop ──
+            // ── Scenario 2c: read_rent with RentLease 1-poll drop ──
             {
                 let lease = RentLease::new(Buffer::with_capacity(64));
-                let mut lease_read = Box::pin(client_stream.read_rent_lease(lease));
+                let mut lease_read = Box::pin(client_stream.read_rent(lease));
                 let poll_res = lease_read.as_mut().poll(&mut cx);
                 assert!(poll_res.is_pending());
                 drop(lease_read); // Drop after 1 poll
@@ -868,7 +867,7 @@ fn test_attack7_rapid_sequential_cancellations_on_single_stream() {
                 // Also interleave with lease unsubmitted / submitted drops
                 if i % 10 == 0 {
                     let lease = RentLease::new(Buffer::with_capacity(64));
-                    let _ = timeout(timeout_dur, client_stream.read_rent_lease(lease)).await;
+                    let _ = timeout(timeout_dur, client_stream.read_rent(lease)).await;
                 }
             }
 

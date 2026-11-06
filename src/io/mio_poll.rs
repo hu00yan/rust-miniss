@@ -22,7 +22,7 @@ use std::io;
 use std::mem;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::task::Poll as TaskPoll;
 use std::time::Duration;
@@ -598,33 +598,28 @@ impl MioBackend {
         // SAFETY: shard-local completion staging; this thread is its only accessor.
         let completed_local = unsafe { &mut *self.completed_local.get() };
 
-        loop {
-            match completed_rx.try_recv() {
-                Ok(completion) => {
-                    if let Some(slot) = descriptor_lease_tokens
-                        .iter()
-                        .position(|token| *token == Some(completion.0))
-                    {
-                        self.recycle_slot(
-                            slot,
-                            &mut SlotTables {
-                                pending_ops: &mut *pending_ops,
-                                descriptor_leases: &mut *descriptor_leases,
-                                descriptor_lease_tokens: &mut *descriptor_lease_tokens,
-                                udp_recv_buffers: &mut *udp_recv_buffers,
-                                mio_tokens: &mut *mio_tokens,
-                                active_mio_slots: &mut *active_mio_slots,
-                                free_slots: &mut *free_slots,
-                            },
-                        );
-                    }
-                    let outstanding = self.blocking_operations.get();
-                    debug_assert!(outstanding > 0, "untracked blocking I/O completion");
-                    self.blocking_operations.set(outstanding.saturating_sub(1));
-                    completed_local.push(completion);
-                }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        while let Ok(completion) = completed_rx.try_recv() {
+            if let Some(slot) = descriptor_lease_tokens
+                .iter()
+                .position(|token| *token == Some(completion.0))
+            {
+                self.recycle_slot(
+                    slot,
+                    &mut SlotTables {
+                        pending_ops: &mut *pending_ops,
+                        descriptor_leases: &mut *descriptor_leases,
+                        descriptor_lease_tokens: &mut *descriptor_lease_tokens,
+                        udp_recv_buffers: &mut *udp_recv_buffers,
+                        mio_tokens: &mut *mio_tokens,
+                        active_mio_slots: &mut *active_mio_slots,
+                        free_slots: &mut *free_slots,
+                    },
+                );
             }
+            let outstanding = self.blocking_operations.get();
+            debug_assert!(outstanding > 0, "untracked blocking I/O completion");
+            self.blocking_operations.set(outstanding.saturating_sub(1));
+            completed_local.push(completion);
         }
     }
 }

@@ -430,6 +430,20 @@ impl RentLease<Vec<u8>, Unsubmitted> {
     }
 }
 
+impl<B: RentBuffer> From<RentLease<B, Unsubmitted>> for Buffer {
+    #[inline]
+    fn from(lease: RentLease<B, Unsubmitted>) -> Self {
+        lease.into_inner().into()
+    }
+}
+
+impl<B: RentBuffer> From<Buffer> for RentLease<B, Unsubmitted> {
+    #[inline]
+    fn from(buf: Buffer) -> Self {
+        RentLease::new(B::from(buf))
+    }
+}
+
 impl<B: RentBuffer> RentLease<B, Submitted> {
     /// Binds an `IoToken` to this submitted lease.
     #[inline]

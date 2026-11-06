@@ -14,7 +14,7 @@
 //!    isolates in-flight operations to prevent descriptor aliasing or cross-talk.
 //! 3. Half-close / shutdown(Write) race:
 //!    Client calls `shutdown(Shutdown::Write)` while server is in the middle of
-//!    `read_rent` and `write_rent`. Verify clean EOF handling in `read_rent_lease`.
+//!    `read_rent` and `write_rent`. Verify clean EOF handling in `read_rent`.
 //! 4. Mid-flight socket drop:
 //!    Drop the `AsyncTcpStream` while `write_rent` / `read_rent` is actively in-flight.
 //!    Verify that the underlying FD is safely quarantined/managed and not prematurely
@@ -25,7 +25,7 @@ use rust_miniss::buffer::Buffer;
 use rust_miniss::cpu::with_io_state;
 use rust_miniss::lease::{
     confirm_all_terminal, premature_reclaims_detected, purge_quarantine_for_test,
-    quarantined_descriptor_count, reclaim_descriptor_quarantine, DescriptorLease, RentLease,
+    quarantined_descriptor_count, reclaim_descriptor_quarantine, DescriptorLease,
 };
 use rust_miniss::net::AsyncTcpListener;
 use rust_miniss::timer::timeout;
@@ -551,8 +551,8 @@ fn test_descriptor_quarantine_prevents_fd_aliasing() {
 // Attack 3: Half-close / shutdown(Write) race
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Attack 3A: Client calls `shutdown(Shutdown::Write)` while server is waiting in `read_rent_lease`.
-/// Verify clean EOF handling (`n == 0`), buffer retention, and linear lease state transition.
+/// Attack 3A: Client calls `shutdown(Shutdown::Write)` while server is waiting in `read_rent`.
+/// Verify clean EOF handling (`n == 0`) and buffer retention.
 #[test]
 fn test_half_close_shutdown_write_clean_eof() {
     let runtime = Runtime::new();
@@ -576,27 +576,15 @@ fn test_half_close_shutdown_write_clean_eof() {
 
             let (stream, _) = listener.accept().await.expect("accept");
 
-            let lease = RentLease::new(Buffer::with_capacity(128));
-            let (n, buf, returned_lease) = stream
-                .read_rent_lease(lease)
-                .await
-                .expect("read_rent_lease");
+            let buf = Buffer::with_capacity(128);
+            let (n, buf) = stream.read_rent(buf).await.expect("read_rent");
 
             assert_eq!(n, 0, "EOF must yield 0 bytes read");
             assert_eq!(buf.len(), 0);
-            assert!(
-                returned_lease.is_completed(),
-                "lease must be marked completed"
-            );
 
             // Subsequent read on half-closed socket must consistently return 0 (EOF)
-            let second_lease = RentLease::new(buf);
-            let (n2, _, returned2) = stream
-                .read_rent_lease(second_lease)
-                .await
-                .expect("second read");
+            let (n2, _) = stream.read_rent(buf).await.expect("second read");
             assert_eq!(n2, 0);
-            assert!(returned2.is_completed());
 
             drop(stream);
             client_handle.join().expect("join client handle");
@@ -641,8 +629,8 @@ fn test_half_close_bidirectional_server_reply() {
 
             let (stream, _) = listener.accept().await.expect("accept");
 
-            let lease = RentLease::new(Buffer::with_capacity(64));
-            let (n, _, _) = stream.read_rent_lease(lease).await.expect("read EOF");
+            let buf = Buffer::with_capacity(64);
+            let (n, _) = stream.read_rent(buf).await.expect("read EOF");
             assert_eq!(n, 0, "expected EOF from client FIN");
 
             // Server can still write back to client after client half-closed!
@@ -667,7 +655,7 @@ fn test_half_close_bidirectional_server_reply() {
     });
 }
 
-/// Attack 3C: Concurrent `read_rent_lease` and `write_rent` on the server while client shuts down write.
+/// Attack 3C: Concurrent `read_rent` and `write_rent` on the server while client shuts down write.
 #[test]
 fn test_half_close_race_concurrent_read_write() {
     let runtime = Runtime::new();
@@ -697,13 +685,9 @@ fn test_half_close_race_concurrent_read_write() {
 
             let stream_read = stream.clone();
             let read_task = async move {
-                let lease = RentLease::new(Buffer::with_capacity(64));
-                let (n, _, returned) = stream_read
-                    .read_rent_lease(lease)
-                    .await
-                    .expect("read_rent_lease");
+                let buf = Buffer::with_capacity(64);
+                let (n, _) = stream_read.read_rent(buf).await.expect("read_rent");
                 assert_eq!(n, 0, "expected EOF");
-                assert!(returned.is_completed());
             };
 
             let stream_write = stream.clone();

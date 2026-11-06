@@ -1,6 +1,5 @@
 use crate::cpu::{try_with_io_state, with_io_state};
 use crate::io::{DescriptorLease, IoToken, RegisteredDescriptor};
-use crate::lease::{RentLease, Returned, Unsubmitted};
 use crate::{Buffer, RentBuffer};
 use borrowed::{BorrowedRead, BorrowedWrite};
 use futures::io::{AsyncRead, AsyncWrite};
@@ -385,22 +384,6 @@ impl AsyncTcpStream {
         }
     }
 
-    /// Read into a type-state [`RentLease`], enforcing linear single-use transitions
-    /// and compile-time prevention of buffer access while in-flight.
-    pub async fn read_rent_lease<T>(
-        &self,
-        lease: RentLease<T, Unsubmitted>,
-    ) -> io::Result<(usize, T, RentLease<T, Returned>)>
-    where
-        T: RentBuffer,
-    {
-        let buffer = lease.into_inner();
-        let (n, buf) = self.read_rent(buffer).await?;
-        let submitted = RentLease::new(buf).submit();
-        let (buf, returned) = submitted.complete();
-        Ok((n, buf, returned))
-    }
-
     /// Multishot receive model for [`Self::read_rent`] (io_uring only,
     /// opt-in via `MINISS_URING_BUF_RING=1` + `MINISS_URING_MULTISHOT_RECV=1`).
     ///
@@ -566,22 +549,6 @@ impl AsyncTcpStream {
             }
             Err(err) => Err(err),
         }
-    }
-
-    /// Write from a type-state [`RentLease`], enforcing linear single-use transitions
-    /// and compile-time prevention of buffer mutation while in-flight.
-    pub async fn write_rent_lease<T>(
-        &self,
-        lease: RentLease<T, Unsubmitted>,
-    ) -> io::Result<(usize, T, RentLease<T, Returned>)>
-    where
-        T: RentBuffer,
-    {
-        let data = lease.into_inner();
-        let (n, buf) = self.write_rent(data).await?;
-        let submitted = RentLease::new(buf).submit();
-        let (buf, returned) = submitted.complete();
-        Ok((n, buf, returned))
     }
 
     /// Write a static byte slice without copying it into an owned Buffer.
@@ -1561,21 +1528,6 @@ impl AsyncUdpSocket {
         }
     }
 
-    /// Receive a datagram into a type-state [`RentLease`], enforcing linear single-use transitions.
-    pub async fn recv_from_rent_lease<T>(
-        &self,
-        lease: RentLease<T, Unsubmitted>,
-    ) -> io::Result<(usize, SocketAddr, T, RentLease<T, Returned>)>
-    where
-        T: RentBuffer,
-    {
-        let buffer = lease.into_inner();
-        let (n, addr, buf) = self.recv_from_rent(buffer).await?;
-        let submitted = RentLease::new(buf).submit();
-        let (buf, returned) = submitted.complete();
-        Ok((n, addr, buf, returned))
-    }
-
     /// Send a datagram from an owned buffer and get that same buffer back.
     ///
     /// The send-side mirror of [`Self::recv_from_rent`]: the caller hands over
@@ -1605,22 +1557,6 @@ impl AsyncUdpSocket {
                 format!("Unexpected completion for send_to_rent: {other:?}"),
             )),
         }
-    }
-
-    /// Send a datagram from a type-state [`RentLease`], enforcing linear single-use transitions.
-    pub async fn send_to_rent_lease<T>(
-        &self,
-        lease: RentLease<T, Unsubmitted>,
-        target: SocketAddr,
-    ) -> io::Result<(usize, T, RentLease<T, Returned>)>
-    where
-        T: RentBuffer,
-    {
-        let data = lease.into_inner();
-        let (n, buf) = self.send_to_rent(data, target).await?;
-        let submitted = RentLease::new(buf).submit();
-        let (buf, returned) = submitted.complete();
-        Ok((n, buf, returned))
     }
 
     /// Send a datagram from a borrowed slice.
