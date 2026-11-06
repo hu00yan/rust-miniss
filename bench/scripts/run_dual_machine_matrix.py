@@ -262,6 +262,9 @@ def run_quic_benchmarks(core_counts):
             client_cmd = (
                 f"~/rust-miniss/bench/runtime_comparison/target/release/quic_perf_client "
                 f"--ip {SERVER_IP} --port 9528 --mode churn --connections 32 "
+                # One client source port per server core so SO_REUSEPORT can
+                # spread the flows instead of funneling them to one shard.
+                f"--client-sockets {c} "
                 f"--duration 30 --warmup 3 --json"
             )
             print(f"  Running 30s QUIC churn client from {CLIENT_HOST}...")
