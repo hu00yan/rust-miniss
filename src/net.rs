@@ -594,6 +594,75 @@ impl AsyncTcpStream {
         Ok(T::from(buffer))
     }
 
+    /// Send from a rented buffer using io_uring zero-copy send (`IORING_OP_SEND_ZC`).
+    ///
+    /// The runtime submits the buffer directly to the zero-copy send queue and returns
+    /// the buffer to the caller only after kernel DMA release notification (`IORING_CQE_F_NOTIF`).
+    ///
+    /// # Platform Support
+    ///
+    /// - **Linux (io_uring, 6.0+)**: Dispatches native `IORING_OP_SEND_ZC`. The buffer
+    ///   remains held by the driver across transmission and is released to the caller only when the
+    ///   kernel posts its `IORING_CQE_F_NOTIF` completion queue entry.
+    /// - **Readiness Backends (macOS kqueue, Linux epoll fallback)**: Emulates the send
+    ///   via standard nonblocking socket writes (`send`/`write`), returning the buffer
+    ///   upon write completion without kernel-level zero-copy.
+    ///
+    /// # Performance Note
+    ///
+    /// Zero-copy send avoids kernel data copies by pinning user pages. According to
+    /// kernel zero-copy networking literature and page-pinning cost characteristics,
+    /// sub-MSS payloads (e.g. < 4KB) generally experience higher relative overhead under
+    /// page pinning and dual-CQE notifications than direct copying; prefer
+    /// [`write_rent`](Self::write_rent) or [`write_all_static`](Self::write_all_static)
+    /// for small requests.
+    pub async fn send_zerocopy<T>(&self, data: T) -> io::Result<(usize, T)>
+    where
+        T: RentBuffer,
+    {
+        let fd = self.as_raw_fd();
+        let data: Buffer = data.into();
+        let op = crate::io::Op::SendZc { fd, data };
+        let descriptor = self.descriptor_lease();
+        let token = with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
+        let future = crate::io::future::IoFuture::new(token);
+        match future.await? {
+            crate::io::CompletionKind::SendZc {
+                bytes_written,
+                data,
+            } => Ok((bytes_written, T::from(data))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unexpected completion for send_zerocopy",
+            )),
+        }
+    }
+
+    /// Write all data from a rented buffer using zero-copy send (`IORING_OP_SEND_ZC`).
+    ///
+    /// Consistently advances the cursor on partial writes, returning the original buffer upon completion.
+    ///
+    /// See [`send_zerocopy`](Self::send_zerocopy) for platform support and performance considerations.
+    pub async fn write_all_zerocopy<T>(&self, data: T) -> io::Result<T>
+    where
+        T: RentBuffer,
+    {
+        let mut buffer: Buffer = data.into();
+        while !buffer.is_empty() {
+            let (written, returned) = self.send_zerocopy(buffer).await?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "send_zerocopy wrote zero bytes",
+                ));
+            }
+            buffer = returned;
+            buffer.advance(written);
+        }
+        buffer.reset_cursor();
+        Ok(T::from(buffer))
+    }
+
     /// Write a static byte slice without copying it into an owned Buffer.
     pub async fn write_all_static(&self, mut data: &'static [u8]) -> io::Result<()> {
         while !data.is_empty() {

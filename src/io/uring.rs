@@ -43,8 +43,12 @@ enum PendingOp {
     WriteRent {
         data: Buffer,
     },
+    /// Zero-copy send holding caller's owned buffer until terminal notification CQE.
+    SendZc {
+        data: Buffer,
+        first_result: Option<i32>,
+    },
     WriteStatic,
-    // ... existing UdpRecv/UdpSend extended for multi
     UdpRecv {
         buffer: Buffer,
         _iov: Box<iovec>,
@@ -214,12 +218,21 @@ fn kernel_supports_multishot_accept() -> bool {
         .is_some_and(|(major, minor)| (major, minor) >= (5, 19))
 }
 
+fn kernel_version_at_least(req_major: u32, req_minor: u32) -> bool {
+    crate::io::uring_features::probe_kernel_release()
+        .is_some_and(|(major, minor)| (major, minor) >= (req_major, req_minor))
+}
+
 /// Multishot receive (`IORING_RECV_MULTISHOT` on `IORING_OP_RECV`) landed in
 /// Linux 6.0, one release after the provided buffer ring it depends on. Same
 /// release-file gate as [`kernel_supports_multishot_accept`].
 fn kernel_supports_multishot_recv() -> bool {
-    crate::io::uring_features::probe_kernel_release()
-        .is_some_and(|(major, minor)| (major, minor) >= (6, 0))
+    kernel_version_at_least(6, 0)
+}
+
+/// Zero-copy send (`IORING_OP_SEND_ZC`) landed in Linux 6.0.
+fn kernel_supports_send_zc() -> bool {
+    kernel_version_at_least(6, 0)
 }
 
 /// Default number of buffers in the provided buffer ring.
@@ -364,6 +377,8 @@ pub struct UringBackend {
     /// Runtime opcode probe result. Multishot accept is only advertised when
     /// the kernel reports accept support; unsupported kernels use fallback.
     supports_multishot_accept: bool,
+    /// Runtime probe result for IORING_OP_SEND_ZC (Linux 6.0+).
+    supports_send_zc: bool,
     /// High watermark for proactive submission. When pending SQEs reach this
     /// point, submit() flushes before the ring gets too full.
     flush_high_watermark: usize,
@@ -427,6 +442,7 @@ impl UringBackend {
             | Op::PollAdd { fd, .. }
             | Op::ReadRent { fd, .. }
             | Op::WriteRent { fd, .. }
+            | Op::SendZc { fd, .. }
             | Op::RecvMultishot { fd, .. } => Some(*fd),
             Op::Nop => None,
         }
@@ -687,6 +703,81 @@ impl UringBackend {
         Some(is_terminal)
     }
 
+    /// Single helper for processing an `IORING_OP_SEND_ZC` CQE across all drain paths.
+    ///
+    /// Semantics & kernel protocol:
+    /// - Send ZC produces a dual-CQE protocol when kernel zero-copy is active:
+    ///   1. First CQE (with `IORING_CQE_F_MORE` set): reports the send result (either bytes
+    ///      transmitted or a negative errno). At this point, kernel page pinning is still active.
+    ///      The caller's buffer MUST NOT be returned or dropped into the pool.
+    ///   2. Second CQE (with `IORING_CQE_F_NOTIF` set and no MORE): informs userspace that kernel
+    ///      DMA is complete and page references have been released. This is the terminal CQE.
+    /// - If the transmission fails immediately or falls back to a single CQE (without MORE),
+    ///   the first CQE is terminal.
+    ///
+    /// Returns `Some(is_terminal)` if the slot holds `PendingOp::SendZc`, or `None` if it is another operation.
+    ///
+    /// # Safety
+    ///
+    /// Caller must be the owning thread, `idx` must be a live slab slot whose
+    /// generation matches the CQE, and the CQE must not have been consumed
+    /// elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn handle_send_zc_cqe(
+        &self,
+        pending_ops: &mut Slab<PendingOp>,
+        slot_meta: &mut [SlotMeta],
+        idx: usize,
+        token: IoToken,
+        result: i32,
+        flags: u32,
+        deliver: &mut dyn FnMut(IoToken, Result<CompletionKind, IoError>),
+    ) -> Option<bool> {
+        if !matches!(pending_ops.get(idx), Some(PendingOp::SendZc { .. })) {
+            return None;
+        }
+
+        let has_more = cqueue::more(flags);
+
+        if has_more {
+            // First CQE of dual-CQE SendZc sequence (even if result < 0 on error).
+            // Retain the buffer and slot in pending_ops until the NOTIF CQE arrives!
+            if let Some(PendingOp::SendZc { first_result, .. }) = pending_ops.get_mut(idx) {
+                *first_result = Some(result);
+            }
+            return Some(false);
+        }
+
+        // Terminal CQE (either the second NOTIF CQE, or single CQE if MORE was not set):
+        let pending = pending_ops.try_remove(idx);
+        self.ledger.op_released();
+        self.release_descriptor_lease(idx);
+        let discarded = slot_meta.get(idx).is_some_and(|m| m.discard_queued_results);
+        if let Some(meta) = slot_meta.get_mut(idx) {
+            meta.token_id = 0;
+            meta.discard_queued_results = false;
+        }
+
+        let Some(PendingOp::SendZc { data, first_result }) = pending else {
+            return Some(true);
+        };
+
+        if !discarded {
+            let final_res = first_result.unwrap_or(result);
+            let completion = if final_res < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-final_res)))
+            } else {
+                Ok(CompletionKind::SendZc {
+                    bytes_written: final_res as usize,
+                    data,
+                })
+            };
+            deliver(token, completion);
+        }
+
+        Some(true)
+    }
+
     pub fn new(entries: u32) -> io::Result<Self> {
         // Environment switches are read exactly here, as the default source
         // for the explicit constructors below: geometry + the legacy
@@ -790,6 +881,8 @@ impl UringBackend {
         let supports_multishot_accept = ring.submitter().register_probe(&mut probe).is_ok()
             && probe.is_supported(opcode::Accept::CODE)
             && kernel_supports_multishot_accept();
+        let supports_send_zc =
+            probe.is_supported(opcode::SendZc::CODE) && kernel_supports_send_zc();
 
         // Provided buffer ring: the legacy request degrades to off when the
         // kernel cannot register it (registration is the kernel-version
@@ -864,6 +957,7 @@ impl UringBackend {
             pending_sqes: Cell::new(0),
             sqpoll_enabled,
             supports_multishot_accept,
+            supports_send_zc,
             flush_high_watermark,
             flush_batch_size,
             drain_batch_size,
@@ -1126,6 +1220,49 @@ impl UringBackend {
                     if is_terminal {
                         // If the operation was abandoned/cancelled while in-flight,
                         // consume the discarded marker and recycle the slot.
+                        // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                        unsafe {
+                            let _ = io_state.take_discarded(token);
+                        }
+                    }
+                    processed += 1;
+                    if processed >= self.drain_batch_size.min(batch_limit) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Zero-copy send: dual CQE (data + notif). Dispatches through consolidated helper.
+            {
+                let mut deliver =
+                    |token: IoToken, completion_result: Result<CompletionKind, IoError>| {
+                        // SAFETY: caller runs on shard-owning thread with exclusive access to io_state.
+                        if let Some(task_id) = unsafe { io_state.take_pending_task(token) } {
+                            io_state.push_owner_completion(task_id, token, completion_result);
+                            let _ = io_state.take_waker(token);
+                        } else if let Some(waker) = unsafe {
+                            // SAFETY: caller runs on shard-owning thread with exclusive access to io_state.
+                            io_state.insert_completed_and_take_waker(token, completion_result)
+                        } {
+                            wakeups += 1;
+                            waker.wake();
+                        }
+                    };
+                // SAFETY: caller runs on the owning thread with a live slot whose generation was verified
+                // above and a CQE no other path consumed; `handle_send_zc_cqe` documents the rest.
+                if let Some(is_terminal) = unsafe {
+                    self.handle_send_zc_cqe(
+                        pending_ops,
+                        slot_meta,
+                        idx,
+                        token,
+                        result,
+                        flags,
+                        &mut deliver,
+                    )
+                } {
+                    if is_terminal {
                         // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
                         unsafe {
                             let _ = io_state.take_discarded(token);
@@ -1689,6 +1826,26 @@ impl UringBackend {
                     );
                     (entry, PendingOp::WriteRent { data })
                 }
+                Op::SendZc { fd, data } => {
+                    if !self.supports_send_zc {
+                        return Err(IoError::Io(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "Op::SendZc requires Linux 6.0+ kernel with IORING_OP_SEND_ZC support",
+                        )));
+                    }
+                    let raw_fd = leased_fd(fd);
+                    let entry =
+                        opcode::SendZc::new(types::Fd(raw_fd), data.as_ptr(), data.len() as u32)
+                            .flags(SOCKET_SEND_FLAGS)
+                            .build();
+                    (
+                        entry,
+                        PendingOp::SendZc {
+                            data,
+                            first_result: None,
+                        },
+                    )
+                }
                 Op::RecvMultishot { fd, buf_group } => {
                     // Multishot receive is only meaningful against a provided
                     // buffer ring: the kernel rejects IORING_RECV_MULTISHOT
@@ -1944,6 +2101,19 @@ unsafe fn reconstruct_completion(
             } else {
                 Ok(CompletionKind::WriteRent {
                     bytes_written: result as usize,
+                    data,
+                })
+            }
+        }
+        // SendZc completions are normally consumed earlier in the drain loop by `handle_send_zc_cqe`.
+        // This arm satisfies exhaustive pattern matching on PendingOp.
+        PendingOp::SendZc { data, first_result } => {
+            let final_res = first_result.unwrap_or(result);
+            if final_res < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-final_res)))
+            } else {
+                Ok(CompletionKind::SendZc {
+                    bytes_written: final_res as usize,
                     data,
                 })
             }
@@ -2597,6 +2767,49 @@ impl IoProvider for UringBackend {
                         // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
                         crate::cpu::try_with_io_state(|io_state| unsafe {
                             let _ = io_state.take_discarded(token);
+                        });
+                    }
+                    processed += 1;
+                    if processed >= self.drain_batch_size {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Zero-copy send: dual CQE (data + notif). Dispatches through consolidated helper.
+            {
+                let mut deliver =
+                    |token: IoToken, completion_result: Result<CompletionKind, IoError>| {
+                        completed_ops.push((token, completion_result));
+                        crate::cpu::try_with_io_state(|io_state| {
+                            // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                            unsafe {
+                                if let Some(waker) = io_state.take_waker(token) {
+                                    waker.wake();
+                                }
+                            }
+                        });
+                    };
+                // SAFETY: caller runs on the owning thread with a live slot whose generation was verified
+                // above and a CQE no other path consumed; `handle_send_zc_cqe` documents the rest.
+                if let Some(is_terminal) = unsafe {
+                    self.handle_send_zc_cqe(
+                        pending_ops,
+                        slot_meta,
+                        idx,
+                        token,
+                        result,
+                        flags,
+                        &mut deliver,
+                    )
+                } {
+                    if is_terminal {
+                        crate::cpu::try_with_io_state(|io_state| {
+                            // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                            unsafe {
+                                let _ = io_state.take_discarded(token);
+                            }
                         });
                     }
                     processed += 1;
@@ -4299,5 +4512,36 @@ mod multishot_recv_tests {
                 futures::future::join(server, client).await;
             }))
             .expect("multishot exhaustion test within the bounded wait");
+    }
+
+    #[test]
+    fn send_zc_cancellation_and_notif_lifecycle() {
+        let backend = match UringBackend::new(8) {
+            Ok(b) if b.supports_send_zc => b,
+            _ => return,
+        };
+        let [reader, writer] = socketpair();
+        let payload = Buffer::from_slice(&[42u8; 1024]);
+        let token = backend
+            .submit(Op::SendZc {
+                fd: writer.as_raw_fd(),
+                data: payload,
+            })
+            .expect("send_zc submit");
+        backend.flush_logged();
+        // Cancel the pending send_zc before completion
+        backend.cancel(token);
+        backend.flush_logged();
+        for _ in 0..10 {
+            let _ = backend.park(Duration::from_millis(10));
+            let _ = backend.drain_completions();
+            if backend.has_terminal_completion(token) {
+                break;
+            }
+        }
+        // Both CQEs (or cancelled CQE) are drained and resources reclaimed
+        assert_eq!(backend.pending_operation_count(), 0);
+        assert_eq!(backend.retained_descriptor_count(), 0);
+        drop(reader);
     }
 }

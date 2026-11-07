@@ -967,6 +967,15 @@ pub enum Op {
         fd: i32,
         data: Buffer,
     },
+    /// Zero-copy send on a socket descriptor using `IORING_OP_SEND_ZC` (Linux 6.0+).
+    ///
+    /// The caller's rented [`Buffer`] is held by the backend until the kernel completes
+    /// transmission and posts its memory release notification (`IORING_CQE_F_NOTIF`).
+    /// Unconditionally executes zero-copy send without payload size branching.
+    SendZc {
+        fd: i32,
+        data: Buffer,
+    },
     /// Arm one long-lived multishot receive on `fd`.
     ///
     /// Requires the io_uring backend with a provided buffer ring
@@ -1113,6 +1122,10 @@ pub enum CompletionKind {
         buffer: Buffer,
     },
     WriteRent {
+        bytes_written: usize,
+        data: Buffer,
+    },
+    SendZc {
         bytes_written: usize,
         data: Buffer,
     },

@@ -834,7 +834,7 @@ impl IoProvider for MioBackend {
                         pending_ops[slot] = Some((io_token, op));
                     }
                 }
-                Op::WriteStatic { fd, .. } | Op::WriteRent { fd, .. } => {
+                Op::WriteStatic { fd, .. } | Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => {
                     let effective_fd = leased_fd.unwrap_or(*fd);
                     let mut source = mio::unix::SourceFd(&effective_fd);
                     if let Err(e) =
@@ -1511,6 +1511,68 @@ impl IoProvider for MioBackend {
                             })
                         }
                     }
+                    Op::SendZc { fd, data } => {
+                        let effective_fd = leased_fd.unwrap_or(fd);
+                        let mut written = 0usize;
+                        let mut requeue = false;
+                        let mut write_error = None;
+                        loop {
+                            let remaining = &data[written..];
+                            if remaining.is_empty() {
+                                break;
+                            }
+                            // SAFETY: `remaining` points to a live slice of `data`; `effective_fd` is kept valid
+                            // by the operation's descriptor lease. `write_no_sigpipe` suppresses SIGPIPE on sockets.
+                            let ret = unsafe {
+                                write_no_sigpipe(
+                                    effective_fd,
+                                    remaining.as_ptr() as *const libc::c_void,
+                                    remaining.len(),
+                                )
+                            };
+                            if ret < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                if err.kind() == io::ErrorKind::WouldBlock && written == 0 {
+                                    requeue = true;
+                                    break;
+                                }
+                                if written == 0 {
+                                    write_error = Some(err);
+                                }
+                                break;
+                            }
+                            written += ret as usize;
+                            if written == data.len() {
+                                break;
+                            }
+                        }
+
+                        if requeue {
+                            match self.register_after_would_block(
+                                poll,
+                                effective_fd,
+                                mio_token,
+                                Interest::WRITABLE,
+                            ) {
+                                Ok(()) => {
+                                    pending_ops[slot] = Some((io_token, Op::SendZc { fd, data }));
+                                    self.ledger.op_acquired();
+                                    continue;
+                                }
+                                Err(error) => Err(IoError::Io(error)),
+                            }
+                        } else if let Some(error) = write_error {
+                            Err(IoError::Io(error))
+                        } else {
+                            Ok(CompletionKind::SendZc {
+                                bytes_written: written,
+                                data,
+                            })
+                        }
+                    }
                     Op::WriteStatic { fd, data } => {
                         let effective_fd = leased_fd.unwrap_or(fd);
                         let mut written = 0usize;
@@ -1974,7 +2036,7 @@ impl AsRawFd for Op {
             Op::ReadVectored { fd, .. } => fd,
             Op::Connect { fd, .. } => fd,
             Op::ReadRent { fd, .. } => fd,
-            Op::WriteRent { fd, .. } => fd,
+            Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => fd,
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
             Op::Nop => panic!("Nop has no file descriptor"),
