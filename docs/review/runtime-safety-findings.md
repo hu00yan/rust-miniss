@@ -663,3 +663,11 @@ are not silently mixed into the implementation batch.
     the findings contract: do not weaken the zero-snapshot assertion to get
     green; fix belongs to the QUIC driver shutdown path or the timer-wheel
     cancel accounting.
+    Addendum (2026-11-07, `fix/grpc-shutdown-evidence` branch): the same
+    `quic_shutdown_props::guard_drop_reports_drain_outcome` test also failed
+    ONCE under `--test-threads=1` ("connection not accepted" panic on a
+    miniss worker thread, then drain outcome TimedOut != Drained) while
+    release builds ran concurrently; 3/3 green immediately after on the same
+    tree and the branch touches no QUIC path. The "parallel-in-binary only"
+    claim above is therefore not absolute — treat the fd oracle as
+    load-sensitive, not merely parallel-sensitive.

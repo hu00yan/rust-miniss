@@ -424,3 +424,50 @@ ccaf11b → 3 条命令（docs-audit、check-backends、test-regular）；脚本
   不成立），可回退 5。
 - `block_on` worker 守卫若与未来 `block_on_cpu` 落地冲突，由 EX-002 的
   收敛方案取代。
+
+## 2026-11-07 对抗性 review 修复：drain 语义真实化与证据补齐
+
+**背景**：`ee5f927` 提交后按合同执行对抗性 review（两个独立审查 agent +
+变异实验；第三个 API-语义镜头的 agent 因 prompt 生成错误未运行，其核心
+检查项——block_on 调用点分类、超时/限流语义等价性——由另两轮覆盖）。
+
+**发现并修复：**
+1. (MAJOR) **drain 超时假动作**：窗口到期仅使 accept loop 退出并触发
+   DoneGuard（drained=true），连接任务继续无限期服务；warn 文案
+   "forcing shard shutdown" 与实现不符。修复：连接任务自己对优雅关闭执行
+   **有界宽限**——窗口到期强制关闭连接（`drain_timeout` 从 worker 任务
+   捕获传入 conn select），"drained" 现在真正意味着连接已终结。
+2. (MAJOR) **stop 广播订阅晚于 accept**：广播接收器只看到订阅后的发送，
+   信号后接受的连接可能永远错过 stop。修复：每轮迭代的连接 stop 接收器
+   提升到 `accept` 之前订阅，僵尸连接窗口消灭。
+3. (MAJOR) **async 门面在 tokio 线程上阻塞**：`serve_with_shutdown` 旧实现
+   用 `recv_timeout` 阻塞轮询线程最长 drain_timeout（对 tokio current_thread
+   是冻结）。修复：done 通道 std mpsc → `tokio::sync::watch`（waker 驱动、
+   无 reactor 依赖、无 unbounded 模式）；`wait_stopped` 变 async；`serve()`
+   不再 park 线程；`serve_with_shutdown` 用 miniss 原生 `timer::timeout` 做
+   有界 async 等待。阻塞等待只剩控制面 `shutdown_with_timeout`（保留 shard
+   守卫）；`MinissGrpcServer::serve`/`serve_handle` 新增 shard 守卫
+   （启动握手含每核 ≤1s admission 等待，文档同步写明）。
+4. (证据) **drained=false 路径无测试**（变异 M1 存活）——新增
+   `shutdown_with_timeout_reports_undrained_while_request_in_flight`：
+   in-flight 慢请求先断言 false（短 deadline），再断言窗口强制关闭后 true，
+   同时钉住修复 1 的 conn 侧行为。`MinissTimeout` None 透传与 Some 触发
+   各补一条（后者放 Tier 2，避免 Tier 1 wall-clock 负清单违规）。
+5. (证据) **S1 完全未被测试钉住**（变异 M2 存活：回退 spawn_detached 后
+   29 个测试全绿）——按审查建议**不做假 pin**，证据等级标注为
+   "代码检查 + 接线测试 + 有界 inbox 背压语义等价"，回退条件同前。
+6. (doc) serve() 停止原因删除不可达的"另一 handle owner"路径；
+   wait_stopped 覆盖面、serve_handle 阻塞说明修正。
+
+**拒绝了什么：** 为 S1 硬造时序测试（无法确定性钉住 ≤1s 阻塞而不依赖
+真实线程调度）——标注证据等级而非伪造证据。
+
+**证据：** 全测试矩阵 66 目标 GREEN（--no-fail-fast 串行）；`just fast`
+GREEN（203 lib + 6 property models）；clippy -D warnings GREEN；
+docs-audit GREEN；变异 M1/M1b 由新测试闭合；`quic_shutdown_props` 串行
+模式单次失败已补进 runtime-safety-findings #49 附加说明（负载敏感，
+复跑 3/3 绿）。
+
+**推翻条件：** 若 watch 通道在 no-tokio 链接环境下表现异常（tokio::sync
+原语不依赖 reactor，理论无影响），回退为自研 waker 通道（即 C2 方向的
+miniss-native sync 模块）。

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rust_miniss::grpc::{DefaultEcho, EchoRequest, EchoResponse, EchoServer, Server};
+use rust_miniss::grpc::{DefaultEcho, Echo, EchoRequest, EchoResponse, EchoServer, Server};
 use rust_miniss::MultiCoreRuntime;
 
 /// Hand-written tonic client for the `echo.Echo` service (same shape as the
@@ -66,6 +66,25 @@ fn free_addr() -> SocketAddr {
         .expect("bind :0")
         .local_addr()
         .expect("local addr")
+}
+
+/// Echo service whose handler sleeps far beyond every window in the tests,
+/// using the miniss-native timer (shard timer wheel, no Tokio timer).
+#[derive(Clone)]
+struct SlowEcho;
+
+impl Echo for SlowEcho {
+    async fn echo(
+        &self,
+        request: tonic::Request<EchoRequest>,
+    ) -> Result<tonic::Response<EchoResponse>, tonic::Status> {
+        if request.into_inner().message == "slow" {
+            rust_miniss::timer::sleep(Duration::from_secs(30)).await;
+        }
+        Ok(tonic::Response::new(EchoResponse {
+            message: "done".to_string(),
+        }))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -301,6 +320,93 @@ fn block_on_from_worker_shard_panics_and_shard_survives() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .expect("runtime shutdown");
+    runtime.join().expect("runtime join");
+}
+
+/// `MinissTimeout::new` with a real deadline must fire `Timeout` when the
+/// inner future never resolves — this is the wall-clock leg; it lives here
+/// (Tier 2) because Tier 1 forbids sleep/wall-clock tests in `--lib`.
+#[tokio::test]
+async fn miniss_timeout_some_maps_to_timeout_error() {
+    struct Pending;
+    impl tower_service::Service<&'static str> for Pending {
+        type Response = String;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Pending<Result<String, std::convert::Infallible>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: &'static str) -> Self::Future {
+            std::future::pending()
+        }
+    }
+
+    let mut svc = rust_miniss::grpc::MinissTimeout::new(Pending, Duration::from_millis(20));
+    assert!(
+        futures::future::poll_fn(|cx| tower_service::Service::poll_ready(&mut svc, cx))
+            .await
+            .is_ok()
+    );
+    match tower_service::Service::call(&mut svc, "x").await {
+        Err(rust_miniss::grpc::MinissTimeoutError::Timeout) => {}
+        other => panic!("expected MinissTimeoutError::Timeout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn shutdown_with_timeout_reports_undrained_while_request_in_flight() {
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+
+    let handle = Server::builder()
+        .with_runtime(runtime.clone())
+        .drain_timeout(Duration::from_secs(2))
+        .add_service(EchoServer::new(SlowEcho))
+        .serve_handle(free_addr())
+        .expect("server failed to start");
+    let bound = handle.local_addr();
+
+    let mut client = EchoClient::connect(format!("http://{bound}"))
+        .await
+        .expect("client connect failed");
+
+    // Fire an RPC whose handler sleeps far beyond every window below; the
+    // request is in flight while shutdown starts.
+    let inflight = tokio::spawn(async move { client.echo("slow").await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Short wait: the in-flight request outlives the deadline, so the drain
+    // cannot have completed — the bool must report that. Pins the `false`
+    // path (adversarial-review mutation M1 survived without this).
+    let undrained = handle.shutdown_with_timeout(Duration::from_millis(300));
+    assert!(
+        !undrained,
+        "drain must report false while an in-flight request is still draining"
+    );
+
+    // The connection task force-closes its connection at the drain window;
+    // workers then exit and a longer wait reports drained. Pins the conn-side
+    // bounded graceful shutdown (review R2).
+    let drained = handle.shutdown_with_timeout(Duration::from_secs(5));
+    assert!(
+        drained,
+        "conn force-close at the drain window must let workers exit and drain"
+    );
+
+    assert!(
+        tokio::net::TcpStream::connect(bound).await.is_err(),
+        "listener must be closed after a drained shutdown"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), inflight).await;
 
     runtime
         .shutdown_with_timeout(Duration::from_secs(2))

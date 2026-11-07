@@ -431,14 +431,15 @@ where
 /// Handle to a running [`MinissGrpcServer`], enabling graceful shutdown.
 ///
 /// Dropping the handle signals shutdown (non-blocking). To wait for the drain
-/// to complete, use [`MinissServerHandle::shutdown_with_timeout`].
+/// to complete, use [`MinissServerHandle::shutdown_with_timeout`] (blocking,
+/// control plane) or await [`MinissServerHandle::wait_stopped`] (async).
 pub struct MinissServerHandle {
     addr: std::net::SocketAddr,
     stop_tx: tokio::sync::broadcast::Sender<()>,
-    /// Yields one item per worker accept loop that has fully exited; the
-    /// channel disconnects once every worker exited (last `DoneGuard` dropped
-    /// its sender clone).
-    done_rx: std::sync::mpsc::Receiver<()>,
+    /// Done watch: each worker accept loop holds a `watch::Sender` clone in
+    /// its `DoneGuard`. The receiver observes `Err(Closed)` exactly when every
+    /// worker accept loop has exited (last guard dropped its sender clone).
+    done_rx: tokio::sync::watch::Receiver<()>,
 }
 
 impl MinissServerHandle {
@@ -454,8 +455,8 @@ impl MinissServerHandle {
     /// Signals all worker cores to stop accepting new connections and to drain
     /// in-flight connections within the configured `drain_timeout`.
     ///
-    /// This is non-blocking. Use [`Self::shutdown_with_timeout`] to also wait
-    /// for the drain to complete.
+    /// This is non-blocking. Use [`Self::shutdown_with_timeout`] (blocking) or
+    /// await [`Self::wait_stopped`] (async) to also wait for the drain.
     pub fn shutdown(&self) {
         let _ = self.stop_tx.send(());
     }
@@ -467,23 +468,27 @@ impl MinissServerHandle {
     ///
     /// Blocks the calling thread for at most `timeout`; must not be called
     /// from a worker shard thread (the shard's own accept task could not make
-    /// progress, so the wait could never observe it exit).
+    /// progress, so the wait could never observe it exit). Async callers
+    /// should prefer `shutdown()` followed by awaiting
+    /// [`crate::timer::timeout`] over [`Self::wait_stopped`].
     pub fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
         assert_not_on_worker_shard("MinissServerHandle::shutdown_with_timeout");
         self.shutdown();
         drain_started_cores(&self.done_rx, timeout)
     }
 
-    /// Blocks until every worker accept loop has exited, for any reason:
-    /// [`Self::shutdown`] from another handle owner, runtime shutdown (e.g.
-    /// `install_signal_handler` + `shutdown`), or a fatal accept error.
+    /// Resolves once every worker accept loop has exited — after a runtime
+    /// shutdown (e.g. `install_signal_handler`), after [`Self::shutdown`], or
+    /// once every accept loop has terminated on its own.
     ///
-    /// Must not be called from a worker shard thread (blocking the shard
-    /// event loop can deadlock its own accept task).
-    pub fn wait_stopped(&self) {
-        assert_not_on_worker_shard("MinissServerHandle::wait_stopped");
-        // Drain the per-worker completion signals, then the disconnect.
-        while self.done_rx.recv().is_ok() {}
+    /// Waker-driven and non-blocking: safe to await from any thread, including
+    /// a worker shard. Each exited worker changes the watch value; the future
+    /// completes when the watch closes (last worker guard dropped).
+    pub async fn wait_stopped(&self) {
+        let mut done = self.done_rx.clone();
+        // Each worker's DoneGuard sends one value; once the last sender drops,
+        // `changed()` resolves with `Err(Closed)`.
+        while done.changed().await.is_ok() {}
     }
 }
 
@@ -557,10 +562,13 @@ impl MinissGrpcServer {
     /// [`ShardLocal`] registry entries or the layers in this module) must be created
     /// **inside** `factory`, on the worker thread that will own it.
     ///
-    /// The call blocks the caller only for the bounded startup handshake (binding +
-    /// readiness ACK from each core). If a later shard fails to spawn or bind, every
-    /// already-started shard is signalled to stop and drained before a bounded error
-    /// is returned — no listener task is leaked.
+    /// The call blocks the caller for the bounded startup handshake: per-core task
+    /// admission (up to 1 s each, waiting for a parked shard to wake) plus the
+    /// binding + readiness ACK from each core (5 s overall deadline). It must not
+    /// be called from a worker shard thread — that would block the shard event
+    /// loop for the handshake and deadlock its own accept task. If a later shard
+    /// fails to spawn or bind, every already-started shard is signalled to stop
+    /// and drained before a bounded error is returned — no listener task is leaked.
     ///
     /// A configured port of 0 is resolved once on the calling thread and every shard
     /// is bound to that concrete port; [`MinissServerHandle::local_addr`] returns the
@@ -577,6 +585,9 @@ impl MinissGrpcServer {
         S::Future: Send + 'static,
         S::Error: IntoGrpcResponse + Send + 'static,
     {
+        assert_not_on_worker_shard(
+            "MinissGrpcServer::serve (startup handshake blocks the calling thread)",
+        );
         let cores = self.runtime.cpu_count();
         if cores == 0 {
             return Err(std::io::Error::new(
@@ -599,7 +610,7 @@ impl MinissGrpcServer {
 
         let (stop_tx, _) = tokio::sync::broadcast::channel(1);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(());
         let factory = Arc::new(factory);
         let drain_timeout = self.drain_timeout;
 
@@ -637,6 +648,13 @@ impl MinissGrpcServer {
                 let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
 
                 loop {
+                    // Subscribed BEFORE the accept: a broadcast receiver only
+                    // observes sends made after it was created, so a stop sent
+                    // any time during this iteration is still observed by this
+                    // iteration's connection. (Subscribing after `accept`
+                    // would strand post-signal connections — adversarial
+                    // review R3.)
+                    let mut stop_rx_conn = stop_tx_core.subscribe();
                     let backoff = {
                         let accept_res = tokio::select! {
                             _ = stop_rx.recv() => break,
@@ -645,7 +663,6 @@ impl MinissGrpcServer {
 
                         match accept_res {
                             Ok((stream, _)) => {
-                                let mut stop_rx_conn = stop_tx_core.subscribe();
                                 let conn_drain = drain_tx.clone();
 
                                 let mut conn = serve_grpc_connection(
@@ -659,7 +676,22 @@ impl MinissGrpcServer {
                                     tokio::select! {
                                         _ = stop_rx_conn.recv() => {
                                             Pin::new(&mut conn).graceful_shutdown();
-                                            let _ = conn.await;
+                                            // Bounded grace: hyper's graceful
+                                            // shutdown waits for in-flight
+                                            // streams, so an idle keep-alive or
+                                            // a wedged handler must not hold
+                                            // the drain open past the window —
+                                            // close the connection when it
+                                            // expires (adversarial review R2).
+                                            tokio::select! {
+                                                _ = &mut conn => {}
+                                                _ = crate::timer::sleep(drain_timeout) => {
+                                                    tracing::warn!(
+                                                        core_id,
+                                                        "gRPC connection drain window exceeded; closing connection"
+                                                    );
+                                                }
+                                            }
                                         }
                                         res = &mut conn => {
                                             let _ = res;
@@ -718,12 +750,15 @@ impl MinissGrpcServer {
                 }
 
                 // Bounded drain window for in-flight connections on this shard.
+                // Each connection task enforces the same window on its own
+                // graceful shutdown (see the conn select above), so this arm
+                // fires only when connection tasks are still closing.
                 drop(drain_tx);
                 tokio::select! {
                     _ = crate::timer::sleep(drain_timeout) => {
                         tracing::warn!(
                             core_id,
-                            "gRPC server drain timeout exceeded; forcing shard shutdown"
+                            "gRPC server drain window exceeded on shard; connection tasks are still closing"
                         );
                     }
                     _ = drain_rx.recv() => {}
@@ -941,7 +976,11 @@ impl Router {
         }
     }
 
-    /// Launches the server in the background and returns a [`MinissServerHandle`].
+    /// Launches the server and returns a [`MinissServerHandle`].
+    ///
+    /// Blocks the caller for the bounded startup handshake (per-core admission
+    /// plus readiness ACK, see [`MinissGrpcServer::serve`]); must not be called
+    /// from a worker shard thread.
     pub fn serve_handle(self, addr: std::net::SocketAddr) -> std::io::Result<MinissServerHandle> {
         let runtime = match self.builder.runtime {
             Some(rt) => rt,
@@ -979,29 +1018,30 @@ impl Router {
     ///
     /// Resolves to `Ok(())` once every worker accept loop has exited — after
     /// a shutdown signal reaches the runtime (e.g. `install_signal_handler`
-    /// followed by runtime shutdown), a [`MinissServerHandle::shutdown`] from
-    /// another handle owner, or a fatal accept error on every shard. This
-    /// previously never resolved on its own: the shutdown signal future it
-    /// awaited was backed by a oneshot whose sender lived for the whole call.
+    /// followed by runtime shutdown), or once every accept loop has terminated
+    /// on its own (e.g. a fatal accept error on every shard). This previously
+    /// never resolved on its own: the shutdown signal future it awaited was
+    /// backed by a oneshot whose sender lived for the whole call.
     ///
-    /// Blocking note: the final worker-exit wait parks the polling thread
-    /// without a deadline. Do not poll this future from a worker shard
-    /// thread; drive it from the control plane (e.g. `block_on`) instead.
+    /// The worker-exit wait is waker-driven (`watch`-based) — no thread is
+    /// parked, so this future is safe to await anywhere. Startup itself still
+    /// blocks the polling thread for the bounded per-core handshake (see
+    /// [`MinissGrpcServer::serve`]).
     pub async fn serve(self, addr: std::net::SocketAddr) -> std::io::Result<()> {
         let handle = self.serve_handle(addr)?;
-        handle.wait_stopped();
+        handle.wait_stopped().await;
         Ok(())
     }
 
     /// Serves incoming requests until `signal` resolves, then performs a
     /// graceful shutdown and **waits for the drain to complete** before
-    /// returning: every worker accept loop has stopped accepting and all
-    /// in-flight connections finished (or hit the drain timeout, default
-    /// 5 s — see [`ServerBuilder::drain_timeout`]).
+    /// returning: every worker accept loop has stopped accepting and every
+    /// in-flight connection finished, or its connection task closed it at the
+    /// drain timeout (default 5 s — see [`ServerBuilder::drain_timeout`]).
     ///
-    /// Blocking note: the final drain wait parks the polling thread for at
-    /// most the drain timeout. Do not poll this future from a worker shard
-    /// thread.
+    /// The drain wait is waker-driven (`watch`-based) and bounded by the
+    /// miniss-native timer — no thread is parked, so this future is safe to
+    /// await anywhere.
     pub async fn serve_with_shutdown<F>(
         self,
         addr: std::net::SocketAddr,
@@ -1013,13 +1053,21 @@ impl Router {
         let drain_timeout = self.builder.drain_timeout.unwrap_or(DEFAULT_DRAIN_TIMEOUT);
         let handle = self.serve_handle(addr)?;
         signal.await;
-        handle.shutdown_with_timeout(drain_timeout);
-        Ok(())
+        handle.shutdown();
+        match crate::timer::timeout(drain_timeout, handle.wait_stopped()).await {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                tracing::warn!(
+                    "gRPC server drain window exceeded; exiting with connections still closing"
+                );
+                Ok(())
+            }
+        }
     }
 }
 
-/// Signals the owning `serve` call that a worker task has fully exited.
-struct DoneGuard(std::sync::mpsc::Sender<()>);
+/// Signals watchers that the owning worker task has fully exited.
+struct DoneGuard(tokio::sync::watch::Sender<()>);
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
@@ -1027,25 +1075,29 @@ impl Drop for DoneGuard {
     }
 }
 
-/// Waits (bounded) for every started worker task to observe shutdown and
-/// exit. Returns `true` only when the done channel disconnected — i.e. every
-/// worker exited — before the deadline.
+/// Waits (bounded, blocking) for every started worker task to exit. Returns
+/// `true` only when the done watch closed — i.e. every worker exited — before
+/// the deadline.
 ///
-/// Disconnect is the definitive end signal: the original sender plus one
-/// `DoneGuard` clone per worker task are the only senders, so the channel
-/// disconnects exactly when all worker tasks have exited (each `DoneGuard`
-/// sends one final signal as it drops). Waiting for disconnect — instead of
-/// counting `worker_count` signals — also stays correct when the wait runs
+/// Watch close is the definitive end signal: the original sender plus one
+/// `DoneGuard` clone per worker task are the only senders, so the watch
+/// closes exactly when all worker tasks have exited. Waiting for close —
+/// instead of counting worker signals — also stays correct when the wait runs
 /// more than once or starts after the workers already exited.
-fn drain_started_cores(done_rx: &std::sync::mpsc::Receiver<()>, timeout: Duration) -> bool {
-    use std::sync::mpsc::RecvTimeoutError;
+fn drain_started_cores(done_rx: &tokio::sync::watch::Receiver<()>, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        match done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok(()) => continue,
-            Err(RecvTimeoutError::Disconnected) => return true,
-            Err(RecvTimeoutError::Timeout) => return false,
+        // `Err(Closed)` is permanent: all senders dropped = all workers exited.
+        if done_rx.has_changed().is_err() {
+            return true;
         }
+        if deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+        {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1719,6 +1771,40 @@ mod tests {
             let fut = hyper::service::Service::call(&hyper_svc, "hello");
             let resp = fut.await.unwrap();
             assert_eq!(resp, "mock: hello");
+        });
+    }
+
+    /// A fallible mock: `call` always returns an error, so the timeout
+    /// middleware's error mapping is observable.
+    struct FailService;
+
+    impl tower_service::Service<&'static str> for FailService {
+        type Response = String;
+        type Error = String;
+        type Future = std::future::Ready<Result<String, String>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: &'static str) -> Self::Future {
+            std::future::ready(Err("boom".to_string()))
+        }
+    }
+
+    #[test]
+    fn miniss_timeout_none_is_a_pure_passthrough() {
+        let runtime = crate::Runtime::new();
+        runtime.block_on(async {
+            let mut svc = MinissTimeout::optional(FailService, None);
+            assert!(futures::future::poll_fn(|cx| svc.poll_ready(cx))
+                .await
+                .is_ok());
+            match svc.call("x").await {
+                // `None` timeout must not turn the inner error into a timeout.
+                Err(MinissTimeoutError::Inner(err)) => assert_eq!(err, "boom"),
+                other => panic!("expected MinissTimeoutError::Inner, got {other:?}"),
+            }
         });
     }
 
