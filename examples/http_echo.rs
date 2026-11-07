@@ -27,17 +27,8 @@ async fn handle_client(stream: AsyncTcpStream) {
                     Err(()) => break,
                 };
                 buf = returned_buf;
-                if complete == 1 {
+                for _ in 0..complete {
                     if stream.write_all_static(RESPONSE).await.is_err() {
-                        return;
-                    }
-                } else if complete > 1 {
-                    let total_len = RESPONSE.len() * complete;
-                    let mut batch_buf = Buffer::with_capacity(total_len);
-                    for _ in 0..complete {
-                        batch_buf.extend_from_slice(RESPONSE);
-                    }
-                    if stream.write_all_rent(batch_buf).await.is_err() {
                         return;
                     }
                 }
