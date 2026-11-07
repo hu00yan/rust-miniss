@@ -1,0 +1,1733 @@
+//! Native Tonic gRPC and Tower integration for rust-miniss.
+//!
+//! Provides thread-per-core, zero-lock gRPC serving on top of Hyper 1.0 HTTP/2,
+//! Tower service abstractions, shard-local concurrency limiting with zero atomics,
+//! and native miniss-backed timeout middleware.
+//!
+//! # Architecture audit
+//!
+//! This adapter introduces **no** shared mutable state, locks, or atomics on the
+//! request path:
+//!
+//! - [`ShardLocalTowerService`] / [`TonicRoutesService`] are stateless bridges; they
+//!   clone the inner service per call, and that clone happens on the owning shard.
+//! - [`MinissGrpcServer`] calls the `factory` once per core **on that core's worker
+//!   thread**, so every value it builds (store, limiter, timer layer) is shard-local.
+//!   The only cross-thread traffic is the control-plane readiness handshake and the
+//!   bounded(1) shutdown signal at startup/teardown — never per request.
+//! - [`ShardConcurrencyLimit`] keeps its `Cell<usize>` counter and `VecDeque<Waker>`
+//!   queue in a [`ShardLocal`] registry entry; clones share the owning shard's
+//!   state and permits are released from the in-flight future's `Drop`, with no
+//!   atomics.
+//! - [`ShardLocal`] stores non-`Send` state (for example `Rc<RefCell<_>>`) in a
+//!   per-shard thread-local registry and hands out only a `Send` handle. Accessing
+//!   the value from a foreign thread aborts before the value is touched, and
+//!   dropping a handle never touches the value at all.
+//! - [`MinissTimeout`] uses the miniss timer wheel directly; it creates no Tokio
+//!   runtime and performs no `block_on`/`spawn_blocking`.
+//!
+//! This module contains **no `unsafe impl Send`/`Sync`**. Shard-local state never
+//! crosses the `Send` boundary: only [`ShardLocal`] handles do. See
+//! `docs/grpc-compatibility.md` for the supported Tonic/Tower surface.
+
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use pin_project_lite::pin_project;
+
+use crate::hyper_rt::{MinissHyperExecutor, MinissHyperTimer};
+use crate::multicore::MultiCoreRuntime;
+
+// ---------------------------------------------------------------------------
+// Protobuf Message Definitions (Pure Rust without protoc)
+// ---------------------------------------------------------------------------
+
+/// Pure Rust gRPC echo request protobuf message.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EchoRequest {
+    #[prost(string, tag = "1")]
+    pub message: String,
+}
+
+/// Pure Rust gRPC echo response protobuf message.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EchoResponse {
+    #[prost(string, tag = "1")]
+    pub message: String,
+}
+
+/// Service trait for Echo RPC handlers.
+pub trait Echo: Send + Sync + 'static {
+    fn echo(
+        &self,
+        request: tonic::Request<EchoRequest>,
+    ) -> impl Future<Output = Result<tonic::Response<EchoResponse>, tonic::Status>> + Send;
+}
+
+/// Default echo implementation that returns the incoming message unmodified.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultEcho;
+
+impl Echo for DefaultEcho {
+    async fn echo(
+        &self,
+        request: tonic::Request<EchoRequest>,
+    ) -> Result<tonic::Response<EchoResponse>, tonic::Status> {
+        let msg = request.into_inner().message;
+        Ok(tonic::Response::new(EchoResponse { message: msg }))
+    }
+}
+
+/// A pure-Rust Tonic server for the `echo.Echo` gRPC service.
+#[derive(Clone, Debug)]
+pub struct EchoServer<T> {
+    inner: T,
+}
+
+impl<T: Echo + Clone> EchoServer<T> {
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+}
+
+impl<T> tonic::server::NamedService for EchoServer<T> {
+    const NAME: &'static str = "echo.Echo";
+}
+
+struct EchoUnary<T> {
+    inner: T,
+}
+
+impl<T: Echo + Clone> tonic::server::UnaryService<EchoRequest> for EchoUnary<T> {
+    type Response = EchoResponse;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<tonic::Response<EchoResponse>, tonic::Status>> + Send>>;
+
+    fn call(&mut self, request: tonic::Request<EchoRequest>) -> Self::Future {
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.echo(request).await })
+    }
+}
+
+impl<T> tower_service::Service<http::Request<tonic::body::BoxBody>> for EchoServer<T>
+where
+    T: Echo + Clone + Send + Sync + 'static,
+{
+    type Response = http::Response<tonic::body::BoxBody>;
+    type Error = Infallible;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<tonic::body::BoxBody>) -> Self::Future {
+        let path = req.uri().path().to_owned();
+        let inner = self.inner.clone();
+
+        Box::pin(async move {
+            match path.as_str() {
+                "/echo.Echo/Echo" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    let method = EchoUnary { inner };
+                    let response = grpc.unary(method, req).await;
+                    Ok(response)
+                }
+                _ => {
+                    let mut res = http::Response::new(tonic::body::empty_body());
+                    *res.status_mut() = http::StatusCode::OK;
+                    res.headers_mut().insert(
+                        http::header::CONTENT_TYPE,
+                        http::HeaderValue::from_static("application/grpc"),
+                    );
+                    res.headers_mut().insert(
+                        "grpc-status",
+                        http::HeaderValue::from_static("12"), // UNIMPLEMENTED
+                    );
+                    res.headers_mut().insert(
+                        "grpc-message",
+                        http::HeaderValue::from_static("service or method not implemented"),
+                    );
+                    Ok(res)
+                }
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ShardLocalTowerService
+// ---------------------------------------------------------------------------
+
+/// Clean, zero-lock adapter that bridges a Tower [`Service`][tower_service::Service]
+/// to a Hyper [`Service`][hyper::service::Service].
+#[derive(Clone, Debug)]
+pub struct ShardLocalTowerService<S> {
+    inner: S,
+}
+
+impl<S> ShardLocalTowerService<S> {
+    pub fn new(inner: S) -> Self {
+        Self { inner }
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+pin_project! {
+    /// Future returned by [`ShardLocalTowerService`].
+    pub struct ShardLocalTowerFuture<S, Req>
+    where
+        S: tower_service::Service<Req>,
+    {
+        service: Option<S>,
+        request: Option<Req>,
+        #[pin]
+        calling: Option<S::Future>,
+    }
+}
+
+impl<S, Req> Future for ShardLocalTowerFuture<S, Req>
+where
+    S: tower_service::Service<Req>,
+{
+    type Output = Result<S::Response, S::Error>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+
+        loop {
+            if let Some(fut) = this.calling.as_mut().as_pin_mut() {
+                return fut.poll(cx);
+            }
+
+            let svc = this
+                .service
+                .as_mut()
+                .expect("ShardLocalTowerFuture polled after completion");
+            match svc.poll_ready(cx) {
+                Poll::Ready(Ok(())) => {
+                    let req = this.request.take().expect("request already consumed");
+                    let mut svc = this.service.take().expect("service already consumed");
+                    let fut = svc.call(req);
+                    this.calling.set(Some(fut));
+                }
+                Poll::Ready(Err(err)) => {
+                    this.service.take();
+                    this.request.take();
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl<S, Req> hyper::service::Service<Req> for ShardLocalTowerService<S>
+where
+    S: tower_service::Service<Req> + Clone,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = ShardLocalTowerFuture<S, Req>;
+
+    fn call(&self, req: Req) -> Self::Future {
+        ShardLocalTowerFuture {
+            service: Some(self.inner.clone()),
+            request: Some(req),
+            calling: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TonicRoutesService & HTTP/2 gRPC Helpers
+// ---------------------------------------------------------------------------
+
+/// Adapter to run Tonic services (such as [`tonic::service::Routes`]) on Hyper's HTTP/2 server.
+///
+/// It boxes incoming Hyper `Request<Incoming>` bodies into `Request<tonic::body::BoxBody>`
+/// and routes calls through the shard-local Tower bridge.
+#[derive(Clone, Debug)]
+pub struct TonicRoutesService<S> {
+    inner: S,
+}
+
+impl<S> TonicRoutesService<S> {
+    pub fn new(service: S) -> Self {
+        Self { inner: service }
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+/// Trait for converting service errors into gRPC HTTP responses with status metadata.
+pub trait IntoGrpcResponse {
+    fn into_grpc_response(self) -> http::Response<tonic::body::BoxBody>;
+}
+
+impl IntoGrpcResponse for Infallible {
+    fn into_grpc_response(self) -> http::Response<tonic::body::BoxBody> {
+        match self {}
+    }
+}
+
+impl IntoGrpcResponse for tonic::Status {
+    fn into_grpc_response(self) -> http::Response<tonic::body::BoxBody> {
+        self.into_http()
+    }
+}
+
+impl IntoGrpcResponse for Box<dyn std::error::Error + Send + Sync> {
+    fn into_grpc_response(self) -> http::Response<tonic::body::BoxBody> {
+        tonic::Status::from_error(self).into_http()
+    }
+}
+
+impl IntoGrpcResponse for Box<dyn std::error::Error> {
+    fn into_grpc_response(self) -> http::Response<tonic::body::BoxBody> {
+        tonic::Status::internal(self.to_string()).into_http()
+    }
+}
+
+impl<E: IntoGrpcResponse> IntoGrpcResponse for MinissTimeoutError<E> {
+    fn into_grpc_response(self) -> http::Response<tonic::body::BoxBody> {
+        match self {
+            MinissTimeoutError::Timeout => {
+                tonic::Status::deadline_exceeded("request timed out").into_http()
+            }
+            MinissTimeoutError::Inner(e) => e.into_grpc_response(),
+        }
+    }
+}
+
+pin_project! {
+    /// Future produced by [`TonicRoutesService`].
+    pub struct TonicRoutesFuture<S>
+    where
+        S: tower_service::Service<http::Request<tonic::body::BoxBody>>,
+    {
+        #[pin]
+        inner: ShardLocalTowerFuture<S, http::Request<tonic::body::BoxBody>>,
+    }
+}
+
+impl<S> Future for TonicRoutesFuture<S>
+where
+    S: tower_service::Service<
+            http::Request<tonic::body::BoxBody>,
+            Response = http::Response<tonic::body::BoxBody>,
+        > + Clone,
+    S::Error: IntoGrpcResponse,
+{
+    type Output = Result<http::Response<tonic::body::BoxBody>, Infallible>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        match this.inner.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(resp)) => Poll::Ready(Ok(resp)),
+            Poll::Ready(Err(err)) => Poll::Ready(Ok(err.into_grpc_response())),
+        }
+    }
+}
+
+impl<S> hyper::service::Service<http::Request<hyper::body::Incoming>> for TonicRoutesService<S>
+where
+    S: tower_service::Service<
+            http::Request<tonic::body::BoxBody>,
+            Response = http::Response<tonic::body::BoxBody>,
+        > + Clone,
+    S::Error: IntoGrpcResponse,
+{
+    type Response = http::Response<tonic::body::BoxBody>;
+    type Error = Infallible;
+    type Future = TonicRoutesFuture<S>;
+
+    fn call(&self, req: http::Request<hyper::body::Incoming>) -> Self::Future {
+        let req = req.map(tonic::body::boxed);
+        TonicRoutesFuture {
+            inner: ShardLocalTowerFuture {
+                service: Some(self.inner.clone()),
+                request: Some(req),
+                calling: None,
+            },
+        }
+    }
+}
+
+/// Helper to construct a Hyper HTTP/2 server builder configured with [`MinissHyperExecutor`]
+/// and [`MinissHyperTimer`].
+pub fn grpc_http2_builder(
+    runtime: Arc<MultiCoreRuntime>,
+) -> hyper::server::conn::http2::Builder<MinissHyperExecutor> {
+    let mut builder = hyper::server::conn::http2::Builder::new(MinissHyperExecutor::new(runtime));
+    builder.timer(MinissHyperTimer);
+    builder.max_concurrent_streams(256);
+    builder.initial_connection_window_size(1 << 20); // 1 MiB
+    builder.initial_stream_window_size(1 << 20); // 1 MiB
+    builder.max_frame_size(1 << 14); // 16 KiB
+    builder.max_header_list_size(8 * 1024); // 8 KiB
+    builder.keep_alive_interval(Some(Duration::from_secs(30)));
+    builder.keep_alive_timeout(Duration::from_secs(10));
+    builder
+}
+
+/// Helper to serve a gRPC connection on an I/O stream using Tonic routes and miniss runtime.
+pub fn serve_grpc_connection<I, S>(
+    runtime: Arc<MultiCoreRuntime>,
+    io: I,
+    routes: S,
+) -> hyper::server::conn::http2::Connection<I, TonicRoutesService<S>, MinissHyperExecutor>
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: tower_service::Service<
+            http::Request<tonic::body::BoxBody>,
+            Response = http::Response<tonic::body::BoxBody>,
+        > + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+    S::Error: IntoGrpcResponse + Send + 'static,
+{
+    let builder = grpc_http2_builder(runtime);
+    let service = TonicRoutesService::new(routes);
+    builder.serve_connection(io, service)
+}
+
+// ---------------------------------------------------------------------------
+// MinissGrpcServer facade
+// ---------------------------------------------------------------------------
+
+/// Handle to a running [`MinissGrpcServer`], enabling graceful shutdown.
+///
+/// Dropping the handle is equivalent to calling [`MinissServerHandle::shutdown`].
+pub struct MinissServerHandle {
+    addr: std::net::SocketAddr,
+    stop_tx: tokio::sync::broadcast::Sender<()>,
+}
+
+impl MinissServerHandle {
+    /// Returns the concrete local address the server is listening on.
+    ///
+    /// If the configured address used port 0, the ephemeral port is resolved
+    /// once at startup and every shard binds that same concrete port; this
+    /// method then returns the resolved address, never `:0`.
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+
+    /// Signals all worker cores to stop accepting new connections and to drain
+    /// in-flight connections within the configured `drain_timeout`.
+    pub fn shutdown(&self) {
+        let _ = self.stop_tx.send(());
+    }
+}
+
+impl Drop for MinissServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// High-level builder to configure and launch a thread-per-core Tonic gRPC server.
+///
+/// Every worker core binds its own `SO_REUSEPORT` listener, and the `factory`
+/// closure is invoked **once per core on that core's worker thread**. The service
+/// stack it builds is therefore shard-local by construction: no cross-core locks,
+/// no shared mutable state, no Tokio runtime.
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use rust_miniss::{MultiCoreRuntime, Runtime};
+/// use rust_miniss::grpc::{MinissGrpcServer, MinissTimeoutLayer, ShardConcurrencyLimitLayer};
+/// # use rust_miniss::grpc::{DefaultEcho, EchoServer};
+/// # let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+/// # let addr = "127.0.0.1:0".parse().unwrap();
+/// let server = MinissGrpcServer::new(runtime.clone(), addr);
+/// let handle = server.serve(|| {
+///     tower::ServiceBuilder::new()
+///         .layer(MinissTimeoutLayer::new(Duration::from_secs(1)))
+///         .layer(ShardConcurrencyLimitLayer::new(64))
+///         .service(tonic::service::Routes::new(EchoServer::new(DefaultEcho)))
+/// }).unwrap();
+/// handle.shutdown();
+/// ```
+pub struct MinissGrpcServer {
+    runtime: Arc<MultiCoreRuntime>,
+    addr: std::net::SocketAddr,
+    drain_timeout: Duration,
+}
+
+impl MinissGrpcServer {
+    /// Creates a new gRPC server builder bound to the given runtime and address.
+    pub fn new(runtime: Arc<MultiCoreRuntime>, addr: std::net::SocketAddr) -> Self {
+        Self {
+            runtime,
+            addr,
+            drain_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Configures the maximum drain window for in-flight connections during shutdown.
+    pub fn drain_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
+    }
+
+    /// Starts one `SO_REUSEPORT` accept loop per worker core.
+    ///
+    /// The `factory` is called once per core on that core's worker thread, so every
+    /// shard gets an independent service stack. Any shard-local state (for example
+    /// [`ShardLocal`] registry entries or the layers in this module) must be created
+    /// **inside** `factory`, on the worker thread that will own it.
+    ///
+    /// The call blocks the caller only for the bounded startup handshake (binding +
+    /// readiness ACK from each core). If a later shard fails to spawn or bind, every
+    /// already-started shard is signalled to stop and drained before a bounded error
+    /// is returned — no listener task is leaked.
+    ///
+    /// A configured port of 0 is resolved once on the calling thread and every shard
+    /// is bound to that concrete port; [`MinissServerHandle::local_addr`] returns the
+    /// resolved address.
+    pub fn serve<F, S>(&self, factory: F) -> std::io::Result<MinissServerHandle>
+    where
+        F: Fn() -> S + Send + Sync + 'static,
+        S: tower_service::Service<
+                http::Request<tonic::body::BoxBody>,
+                Response = http::Response<tonic::body::BoxBody>,
+            > + Clone
+            + Send
+            + 'static,
+        S::Future: Send + 'static,
+        S::Error: IntoGrpcResponse + Send + 'static,
+    {
+        let cores = self.runtime.cpu_count();
+        if cores == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "runtime has 0 cores",
+            ));
+        }
+
+        // Resolve port 0 exactly once so every shard joins the same concrete
+        // port. Binding shard 0's listener here (on the calling thread) both
+        // discovers the ephemeral port and keeps it held until that shard takes
+        // ownership, so there is no bind/drop/rebind race.
+        let (bind_addr, mut prebound) = if self.addr.port() == 0 {
+            let listener = crate::net::AsyncTcpListener::bind_reuse_port(self.addr)?;
+            let resolved = listener.local_addr()?;
+            (resolved, Some(listener))
+        } else {
+            (self.addr, None)
+        };
+
+        let (stop_tx, _) = tokio::sync::broadcast::channel(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let factory = Arc::new(factory);
+        let drain_timeout = self.drain_timeout;
+        let mut spawned = 0usize;
+
+        for core_id in 0..cores {
+            let worker_runtime = self.runtime.clone();
+            let ready_tx_core = ready_tx.clone();
+            let done = DoneGuard(done_tx.clone());
+            let mut stop_rx = stop_tx.subscribe();
+            let core_factory = factory.clone();
+            let stop_tx_core = stop_tx.clone();
+            // Only shard 0 may take the listener bound on the calling thread.
+            let listener = if core_id == 0 { prebound.take() } else { None };
+
+            let spawn_res = self.runtime.spawn_on(core_id, async move {
+                // Signals `serve` when this worker task has fully exited, on
+                // every return path (including a failed bind).
+                let _done = done;
+
+                let mut listener = match listener {
+                    Some(listener) => listener,
+                    None => match crate::net::AsyncTcpListener::bind_reuse_port(bind_addr) {
+                        Ok(listener) => listener,
+                        Err(err) => {
+                            let _ = ready_tx_core.send(Err(err));
+                            return;
+                        }
+                    },
+                };
+
+                let service = core_factory();
+                let _ = ready_tx_core.send(Ok(core_id));
+
+                // Held by every in-flight connection task; when the last one
+                // finishes (or is dropped) `drain_rx.recv()` resolves.
+                let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
+
+                loop {
+                    let backoff = {
+                        let accept_res = tokio::select! {
+                            _ = stop_rx.recv() => break,
+                            res = listener.accept() => res,
+                        };
+
+                        match accept_res {
+                            Ok((stream, _)) => {
+                                let mut stop_rx_conn = stop_tx_core.subscribe();
+                                let conn_drain = drain_tx.clone();
+
+                                let mut conn = serve_grpc_connection(
+                                    worker_runtime.clone(),
+                                    stream,
+                                    service.clone(),
+                                );
+
+                                let spawn_res = worker_runtime.spawn_local(async move {
+                                    let _drain = conn_drain;
+                                    tokio::select! {
+                                        _ = stop_rx_conn.recv() => {
+                                            Pin::new(&mut conn).graceful_shutdown();
+                                            let _ = conn.await;
+                                        }
+                                        res = &mut conn => {
+                                            let _ = res;
+                                        }
+                                    }
+                                });
+
+                                if let Err(e) = spawn_res {
+                                    tracing::warn!(
+                                        core_id,
+                                        error = %e,
+                                        "failed to spawn gRPC connection task on worker shard; shedding connection"
+                                    );
+                                }
+                                false
+                            }
+                            Err(err) => {
+                                let is_resource = err.raw_os_error().is_some_and(|code| {
+                                    code == libc::EMFILE
+                                        || code == libc::ENFILE
+                                        || code == libc::ENOBUFS
+                                        || code == libc::ENOMEM
+                                });
+
+                                let is_transient = is_resource
+                                    || matches!(
+                                        err.kind(),
+                                        std::io::ErrorKind::ConnectionRefused
+                                            | std::io::ErrorKind::ConnectionReset
+                                            | std::io::ErrorKind::ConnectionAborted
+                                            | std::io::ErrorKind::Interrupted
+                                    );
+
+                                if is_transient {
+                                    tracing::warn!(
+                                        core_id,
+                                        error = %err,
+                                        "transient error in gRPC listener accept loop"
+                                    );
+                                    is_resource
+                                } else {
+                                    tracing::error!(
+                                        core_id,
+                                        error = %err,
+                                        "fatal error in gRPC listener accept loop; terminating worker accept loop"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    if backoff {
+                        crate::timer::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+
+                // Bounded drain window for in-flight connections on this shard.
+                drop(drain_tx);
+                tokio::select! {
+                    _ = crate::timer::sleep(drain_timeout) => {
+                        tracing::warn!(
+                            core_id,
+                            "gRPC server drain timeout exceeded; forcing shard shutdown"
+                        );
+                    }
+                    _ = drain_rx.recv() => {}
+                }
+            });
+
+            match spawn_res {
+                Ok(_) => spawned += 1,
+                Err(err) => {
+                    // A later core failed to spawn: stop and drain every core
+                    // that already started before returning a bounded error.
+                    let _ = stop_tx.send(());
+                    drop(ready_tx);
+                    drop(done_tx);
+                    drain_started_cores(&done_rx, spawned, drain_timeout);
+                    return Err(std::io::Error::other(format!(
+                        "failed to spawn worker {core_id}: {err}"
+                    )));
+                }
+            }
+        }
+        drop(ready_tx);
+
+        // Bound the whole startup handshake so one wedged core cannot hang `serve`.
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ready_error = None;
+        for _ in 0..cores {
+            let remaining = ready_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                ready_error = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out waiting for worker startup",
+                ));
+                break;
+            }
+            match ready_rx.recv_timeout(remaining) {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    ready_error = Some(err);
+                    break;
+                }
+                Err(err) => {
+                    ready_error = Some(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("worker startup timed out: {err}"),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = ready_error {
+            // A shard failed to bind or ack: tear down every started shard.
+            let _ = stop_tx.send(());
+            drop(done_tx);
+            drain_started_cores(&done_rx, spawned, drain_timeout);
+            return Err(err);
+        }
+
+        Ok(MinissServerHandle {
+            addr: bind_addr,
+            stop_tx,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tokio-compatible Server & ServerBuilder Façade
+// ---------------------------------------------------------------------------
+
+/// High-level Tokio-compatible gRPC server entry point.
+///
+/// Designed as a direct drop-in replacement for `tonic::transport::Server`:
+///
+/// ```no_run
+/// use rust_miniss::grpc::Server;
+/// use std::time::Duration;
+/// # use rust_miniss::grpc::{DefaultEcho, EchoServer};
+/// # async fn doc_example() -> Result<(), Box<dyn std::error::Error>> {
+/// let addr = "127.0.0.1:50051".parse()?;
+/// Server::builder()
+///     .timeout(Duration::from_secs(5))
+///     .concurrency_limit_per_connection(100)
+///     .add_service(EchoServer::new(DefaultEcho))
+///     .serve(addr)
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Server;
+
+impl Server {
+    /// Creates a new `ServerBuilder` matching `tonic::transport::Server::builder()`.
+    pub fn builder() -> ServerBuilder {
+        ServerBuilder::default()
+    }
+}
+
+/// Builder configuring a thread-per-core gRPC server with Tokio-compatible ergonomics.
+#[derive(Clone, Default)]
+pub struct ServerBuilder {
+    runtime: Option<Arc<MultiCoreRuntime>>,
+    timeout: Option<Duration>,
+    concurrency_limit: Option<usize>,
+    drain_timeout: Option<Duration>,
+}
+
+impl ServerBuilder {
+    /// Explicitly binds the server to a specific `MultiCoreRuntime`.
+    ///
+    /// If not called, `serve` will automatically use or instantiate a default multi-core runtime.
+    pub fn with_runtime(mut self, runtime: Arc<MultiCoreRuntime>) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Configures the request timeout using miniss native timer wheel (no Tokio timer required).
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the maximum concurrent requests per shard using shard-local zero-atomic counters.
+    pub fn concurrency_limit_per_connection(mut self, limit: usize) -> Self {
+        self.concurrency_limit = Some(limit);
+        self
+    }
+
+    /// Alias for [`Self::concurrency_limit_per_connection`].
+    pub fn concurrency_limit(mut self, limit: usize) -> Self {
+        self.concurrency_limit = Some(limit);
+        self
+    }
+
+    /// Sets the graceful shutdown drain timeout for in-flight requests.
+    pub fn drain_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = Some(timeout);
+        self
+    }
+
+    /// Adds a Tonic gRPC service, matching `tonic::transport::Server::builder().add_service(svc)`.
+    pub fn add_service<S>(self, service: S) -> Router
+    where
+        S: tower_service::Service<
+                http::Request<tonic::body::BoxBody>,
+                Response = http::Response<tonic::body::BoxBody>,
+                Error = Infallible,
+            > + tonic::server::NamedService
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        let factory = Arc::new(move || tonic::service::Routes::new(service.clone()));
+        Router {
+            builder: self,
+            routes_factory: factory,
+        }
+    }
+
+    /// Adds a service factory invoked per worker core on that core's worker thread.
+    ///
+    /// Essential when microservice stores use shard-local non-Send state (like [`ShardLocal`] or `Rc<RefCell<T>>`).
+    pub fn add_service_factory<F, S>(self, factory: F) -> Router
+    where
+        F: Fn() -> S + Send + Sync + 'static,
+        S: tower_service::Service<
+                http::Request<tonic::body::BoxBody>,
+                Response = http::Response<tonic::body::BoxBody>,
+                Error = Infallible,
+            > + tonic::server::NamedService
+            + Clone
+            + Send
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        let factory = Arc::new(move || tonic::service::Routes::new(factory()));
+        Router {
+            builder: self,
+            routes_factory: factory,
+        }
+    }
+}
+
+/// A configured gRPC service router ready to serve incoming connections.
+#[derive(Clone)]
+pub struct Router {
+    builder: ServerBuilder,
+    routes_factory: Arc<dyn Fn() -> tonic::service::Routes + Send + Sync + 'static>,
+}
+
+impl Router {
+    /// Adds another Tonic service to this router.
+    pub fn add_service<S>(self, service: S) -> Self
+    where
+        S: tower_service::Service<
+                http::Request<tonic::body::BoxBody>,
+                Response = http::Response<tonic::body::BoxBody>,
+                Error = Infallible,
+            > + tonic::server::NamedService
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        let prev = self.routes_factory;
+        let factory = Arc::new(move || prev().add_service(service.clone()));
+        Self {
+            builder: self.builder,
+            routes_factory: factory,
+        }
+    }
+
+    /// Launches the server in the background and returns a [`MinissServerHandle`].
+    pub fn serve_handle(self, addr: std::net::SocketAddr) -> std::io::Result<MinissServerHandle> {
+        let runtime = match self.builder.runtime {
+            Some(rt) => rt,
+            None => {
+                MultiCoreRuntime::new(None) // arch-audit: allow server startup convenience when runtime is omitted
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+            }
+        };
+        let mut server = MinissGrpcServer::new(runtime, addr);
+        if let Some(drain) = self.builder.drain_timeout {
+            server = server.drain_timeout(drain);
+        }
+
+        let timeout = self.builder.timeout;
+        let limit = self.builder.concurrency_limit;
+        let routes_factory = self.routes_factory;
+
+        server.serve(move || {
+            let routes = routes_factory();
+            match (timeout, limit) {
+                (Some(t), Some(l)) => tower::ServiceBuilder::new()
+                    .layer(MinissTimeoutLayer::new(t))
+                    .layer(ShardConcurrencyLimitLayer::new(l))
+                    .service(routes),
+                (Some(t), None) => tower::ServiceBuilder::new()
+                    .layer(MinissTimeoutLayer::new(t))
+                    .layer(ShardConcurrencyLimitLayer::new(usize::MAX))
+                    .service(routes),
+                (None, Some(l)) => tower::ServiceBuilder::new()
+                    .layer(MinissTimeoutLayer::new(Duration::from_secs(
+                        3600 * 24 * 365 * 100,
+                    )))
+                    .layer(ShardConcurrencyLimitLayer::new(l))
+                    .service(routes),
+                (None, None) => tower::ServiceBuilder::new()
+                    .layer(MinissTimeoutLayer::new(Duration::from_secs(
+                        3600 * 24 * 365 * 100,
+                    )))
+                    .layer(ShardConcurrencyLimitLayer::new(usize::MAX))
+                    .service(routes),
+            }
+        })
+    }
+
+    /// Serves incoming gRPC requests until the current runtime or process receives a shutdown signal.
+    pub async fn serve(self, addr: std::net::SocketAddr) -> std::io::Result<()> {
+        let (_signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        self.serve_with_shutdown(addr, async move {
+            let _ = signal_rx.await;
+        })
+        .await
+    }
+
+    /// Serves incoming requests until `signal` resolves, then performs graceful shutdown.
+    pub async fn serve_with_shutdown<F>(
+        self,
+        addr: std::net::SocketAddr,
+        signal: F,
+    ) -> std::io::Result<()>
+    where
+        F: Future<Output = ()>,
+    {
+        let handle = self.serve_handle(addr)?;
+        signal.await;
+        handle.shutdown();
+        Ok(())
+    }
+}
+
+/// Signals the owning `serve` call that a worker task has fully exited.
+struct DoneGuard(std::sync::mpsc::Sender<()>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Waits (bounded) for `count` started worker tasks to observe shutdown and exit.
+fn drain_started_cores(done_rx: &std::sync::mpsc::Receiver<()>, count: usize, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    for _ in 0..count {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if done_rx.recv_timeout(remaining).is_err() {
+            break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MinissTimeoutLayer & MinissTimeout
+// ---------------------------------------------------------------------------
+
+/// Tower layer that enforces request timeouts using miniss's native timer wheel.
+///
+/// Avoids `tower::timeout` panicking due to a missing Tokio runtime reactor.
+#[derive(Clone, Copy, Debug)]
+pub struct MinissTimeoutLayer {
+    timeout: Duration,
+}
+
+impl MinissTimeoutLayer {
+    pub fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
+
+impl<S> tower_layer::Layer<S> for MinissTimeoutLayer {
+    type Service = MinissTimeout<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        MinissTimeout::new(inner, self.timeout)
+    }
+}
+
+/// Tower service middleware enforcing a timeout on each call via miniss native timer.
+#[derive(Clone, Debug)]
+pub struct MinissTimeout<S> {
+    inner: S,
+    timeout: Duration,
+}
+
+impl<S> MinissTimeout<S> {
+    pub fn new(inner: S, timeout: Duration) -> Self {
+        Self { inner, timeout }
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+/// Error produced when a [`MinissTimeout`] service call times out or fails.
+#[derive(Debug)]
+pub enum MinissTimeoutError<E> {
+    Timeout,
+    Inner(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for MinissTimeoutError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "request timed out"),
+            Self::Inner(err) => write!(f, "inner service error: {err}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for MinissTimeoutError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Timeout => None,
+            Self::Inner(err) => Some(err),
+        }
+    }
+}
+
+impl From<MinissTimeoutError<tonic::Status>> for tonic::Status {
+    fn from(err: MinissTimeoutError<tonic::Status>) -> Self {
+        match err {
+            MinissTimeoutError::Timeout => tonic::Status::deadline_exceeded("request timed out"),
+            MinissTimeoutError::Inner(status) => status,
+        }
+    }
+}
+
+impl From<MinissTimeoutError<Infallible>> for tonic::Status {
+    fn from(err: MinissTimeoutError<Infallible>) -> Self {
+        match err {
+            MinissTimeoutError::Timeout => tonic::Status::deadline_exceeded("request timed out"),
+            MinissTimeoutError::Inner(infallible) => match infallible {},
+        }
+    }
+}
+
+pin_project! {
+    /// Future produced by [`MinissTimeout`].
+    pub struct MinissTimeoutFuture<F: Future> {
+        #[pin]
+        inner: crate::timer::Timeout<F>,
+    }
+}
+
+impl<F, T, E> Future for MinissTimeoutFuture<F>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    type Output = Result<T, MinissTimeoutError<E>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        match this.inner.poll(cx) {
+            Poll::Ready(Ok(Ok(response))) => Poll::Ready(Ok(response)),
+            Poll::Ready(Ok(Err(inner_err))) => {
+                Poll::Ready(Err(MinissTimeoutError::Inner(inner_err)))
+            }
+            Poll::Ready(Err(_timeout_err)) => Poll::Ready(Err(MinissTimeoutError::Timeout)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S, Request> tower_service::Service<Request> for MinissTimeout<S>
+where
+    S: tower_service::Service<Request>,
+{
+    type Response = S::Response;
+    type Error = MinissTimeoutError<S::Error>;
+    type Future = MinissTimeoutFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(MinissTimeoutError::Inner)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        MinissTimeoutFuture {
+            inner: crate::timer::Timeout::new(self.inner.call(req), self.timeout),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ShardConcurrencyLimit & ShardConcurrencyLimitLayer
+// ---------------------------------------------------------------------------
+
+/// State held in a [`ShardLocal`] registry entry for one worker shard.
+#[derive(Debug, Default)]
+struct ShardLimitState {
+    current: Cell<usize>,
+    waiters: RefCell<VecDeque<Waker>>,
+}
+
+/// Shard-local concurrency limiter built with zero atomics.
+///
+/// The `Cell<usize>` counter and `VecDeque<Waker>` queue live in a [`ShardLocal`]
+/// registry entry owned by the worker shard. Clones share that entry, so a shard's
+/// concurrency limit requires no cross-thread atomic operations or locks, and the
+/// limiter itself is a genuinely `Send` handle (no `unsafe impl`).
+#[derive(Debug)]
+pub struct ShardConcurrencyLimit<S> {
+    inner: Option<S>,
+    max: usize,
+    state: ShardLocal<ShardLimitState>,
+    has_permit: bool,
+}
+
+impl<S: Clone> Clone for ShardConcurrencyLimit<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            max: self.max,
+            state: self.state,
+            has_permit: false,
+        }
+    }
+}
+
+impl<S> ShardConcurrencyLimit<S> {
+    /// Construct a new concurrency limiter with shard-local state.
+    pub fn new(inner: S, max: usize) -> Self {
+        assert!(max > 0, "max concurrency must be greater than zero");
+        Self {
+            inner: Some(inner),
+            max,
+            state: ShardLocal::new(ShardLimitState::default()),
+            has_permit: false,
+        }
+    }
+
+    /// Construct a limiter sharing an existing shard-local state handle.
+    fn with_state(inner: S, max: usize, state: ShardLocal<ShardLimitState>) -> Self {
+        assert!(max > 0, "max concurrency must be greater than zero");
+        Self {
+            inner: Some(inner),
+            max,
+            state,
+            has_permit: false,
+        }
+    }
+
+    /// Number of concurrent requests currently in-flight on this shard.
+    pub fn current(&self) -> usize {
+        self.state.with(|state| state.current.get())
+    }
+
+    /// Maximum concurrency allowed on this shard.
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    /// Available concurrency slots on this shard.
+    pub fn available(&self) -> usize {
+        self.max.saturating_sub(self.current())
+    }
+
+    pub fn get_ref(&self) -> &S {
+        self.inner.as_ref().expect("service already consumed")
+    }
+
+    pub fn get_mut(&mut self) -> &mut S {
+        self.inner.as_mut().expect("service already consumed")
+    }
+
+    pub fn into_inner(mut self) -> S {
+        self.release_permit();
+        self.inner.take().expect("service already consumed")
+    }
+
+    fn release_permit(&mut self) {
+        if self.has_permit {
+            self.has_permit = false;
+            self.state.with_mut(release_state_permit);
+        }
+    }
+}
+
+impl<S> Drop for ShardConcurrencyLimit<S> {
+    fn drop(&mut self) {
+        // A foreign-thread drop cannot reach the owning shard's registry entry.
+        // Dropping a handle is always safe; only access is thread-affine.
+        if self.has_permit && self.state.is_local() {
+            self.has_permit = false;
+            self.state.with_mut(release_state_permit);
+        }
+    }
+}
+
+/// Releases one permit and wakes every queued waiter without holding a `RefMut`
+/// borrow across the wake calls.
+///
+/// Addresses two key concurrency issues:
+/// 1. F-02: Drops the `RefMut` borrow before calling `waker.wake()`, preventing
+///    `AlreadyBorrowed` panics if a synchronous wake callback triggers `poll_ready()`.
+/// 2. F-01: Wakes all waiting tasks so cancelled requests with dead wakers do not
+///    swallow the wake signal and permanently starve active downstream requests.
+#[inline]
+fn release_state_permit(state: &mut ShardLimitState) {
+    let cur = state.current.get();
+    if cur > 0 {
+        state.current.set(cur - 1);
+    }
+    let wakers: smallvec::SmallVec<[Waker; 8]> = state.waiters.borrow_mut().drain(..).collect();
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+/// Guard held by the in-flight request future to release the concurrency permit on drop.
+#[derive(Debug)]
+pub struct ShardConcurrencyGuard {
+    state: ShardLocal<ShardLimitState>,
+}
+
+impl Drop for ShardConcurrencyGuard {
+    fn drop(&mut self) {
+        // A foreign-thread drop cannot reach the owning shard's registry entry, so
+        // there is nothing safe to release here and no non-`Send` value to touch.
+        if self.state.is_local() {
+            self.state.with_mut(release_state_permit);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ShardLocal: shard-local state behind a genuinely `Send` handle
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Per-worker-shard registry of shard-local values.
+    ///
+    /// Each entry is owned by the thread that created it and is dropped when that
+    /// thread (the worker shard) exits. A [`ShardLocal`] handle is only an index
+    /// into this registry plus the owning `ThreadId`; the value itself never leaves
+    /// the shard.
+    static SHARD_LOCAL_REGISTRY: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A `Send + Sync` handle to state that lives on exactly one worker shard.
+///
+/// `ShardLocal<T>` is the safe replacement for an `unsafe impl Send` thread-affinity
+/// wrapper. `T` is stored in a thread-local registry on the shard where the handle is
+/// created; the handle contains only the owning [`std::thread::ThreadId`] and a
+/// registry index, so it is **automatically** `Send + Sync` even when `T` is not
+/// (for example `Rc<RefCell<_>>`). No `unsafe impl` is involved.
+///
+/// Accessing the value ([`with`](Self::with), [`with_mut`](Self::with_mut)) first
+/// asserts that the current thread is the owning shard. A handle moved to another
+/// thread therefore aborts with a panic before the value is touched, and dropping a
+/// handle never touches the value at all (there is no `Rc` refcount to race on).
+///
+/// # Contract
+///
+/// A `ShardLocal` must be constructed on the worker shard that will own the value.
+/// In the [`MinissGrpcServer`] facade that means constructing it inside the per-core
+/// `factory` closure, which runs on the worker thread.
+#[derive(Debug)]
+pub struct ShardLocal<T: 'static> {
+    owner: std::thread::ThreadId,
+    index: usize,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: 'static> Clone for ShardLocal<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: 'static> Copy for ShardLocal<T> {}
+
+impl<T: 'static> ShardLocal<T> {
+    /// Registers `value` in the current shard's registry and returns a handle.
+    pub fn new(value: T) -> Self {
+        let owner = std::thread::current().id();
+        let index = SHARD_LOCAL_REGISTRY.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            registry.push(Box::new(value));
+            registry.len() - 1
+        });
+        Self {
+            owner,
+            index,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the owning worker shard's thread id.
+    pub fn owner(&self) -> std::thread::ThreadId {
+        self.owner
+    }
+
+    /// Returns `true` if called on the owning worker shard.
+    pub fn is_local(&self) -> bool {
+        self.owner == std::thread::current().id()
+    }
+
+    #[inline]
+    fn assert_local(&self) {
+        assert_eq!(
+            self.owner,
+            std::thread::current().id(),
+            "ShardLocal accessed from a thread other than its owning worker shard"
+        );
+    }
+
+    #[inline]
+    fn with_entry<R>(&self, f: impl FnOnce(&Box<dyn Any>) -> R) -> R {
+        self.assert_local();
+        SHARD_LOCAL_REGISTRY.with(|registry| {
+            let registry = registry.borrow();
+            f(&registry[self.index])
+        })
+    }
+
+    #[inline]
+    fn with_entry_mut<R>(&self, f: impl FnOnce(&mut Box<dyn Any>) -> R) -> R {
+        self.assert_local();
+        SHARD_LOCAL_REGISTRY.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            f(&mut registry[self.index])
+        })
+    }
+
+    /// Runs `f` with a shared reference to the shard-local value.
+    ///
+    /// Panics if called from a thread other than the owning worker shard. The
+    /// registry borrow is held for the duration of `f`, so `f` must not call
+    /// [`with_mut`](Self::with_mut) re-entrantly on this shard.
+    #[inline]
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        self.with_entry(|entry| {
+            let value = entry
+                .downcast_ref::<T>()
+                .expect("ShardLocal<T> type mismatch");
+            f(value)
+        })
+    }
+
+    /// Runs `f` with a mutable reference to the shard-local value.
+    ///
+    /// Panics if called from a thread other than the owning worker shard, or if
+    /// another registry access is already active on this thread.
+    #[inline]
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        self.with_entry_mut(|entry| {
+            let value = entry
+                .downcast_mut::<T>()
+                .expect("ShardLocal<T> type mismatch");
+            f(value)
+        })
+    }
+}
+
+impl<T: 'static + Default> Default for ShardLocal<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+pin_project! {
+    /// Future produced by [`ShardConcurrencyLimit`].
+    pub struct ShardConcurrencyFuture<F> {
+        #[pin]
+        inner: F,
+        guard: Option<ShardConcurrencyGuard>,
+    }
+}
+
+impl<F: Future> Future for ShardConcurrencyFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let res = this.inner.poll(cx);
+        if res.is_ready() {
+            let _ = this.guard.take();
+        }
+        res
+    }
+}
+
+impl<S, Request> tower_service::Service<Request> for ShardConcurrencyLimit<S>
+where
+    S: tower_service::Service<Request>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = ShardConcurrencyFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if !self.has_permit {
+            let acquired = self.state.with_mut(|state| {
+                let cur = state.current.get();
+                if cur >= self.max {
+                    let mut queue = state.waiters.borrow_mut();
+                    if !queue.iter().any(|w| w.will_wake(cx.waker())) {
+                        queue.push_back(cx.waker().clone());
+                    }
+                    false
+                } else {
+                    state.current.set(cur + 1);
+                    true
+                }
+            });
+            if !acquired {
+                return Poll::Pending;
+            }
+            self.has_permit = true;
+        }
+
+        match self
+            .inner
+            .as_mut()
+            .expect("service already consumed")
+            .poll_ready(cx)
+        {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => {
+                self.release_permit();
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        assert!(
+            self.has_permit,
+            "ShardConcurrencyLimit::poll_ready must be called and return Ready before call"
+        );
+        self.has_permit = false;
+        let guard = ShardConcurrencyGuard { state: self.state };
+        let inner_fut = self
+            .inner
+            .as_mut()
+            .expect("service already consumed")
+            .call(req);
+        ShardConcurrencyFuture {
+            inner: inner_fut,
+            guard: Some(guard),
+        }
+    }
+}
+
+/// Tower layer creating [`ShardConcurrencyLimit`] middleware sharing shard-local state.
+#[derive(Debug)]
+pub struct ShardConcurrencyLimitLayer {
+    max: usize,
+    state: ShardLocal<ShardLimitState>,
+}
+
+impl Clone for ShardConcurrencyLimitLayer {
+    fn clone(&self) -> Self {
+        Self {
+            max: self.max,
+            state: self.state,
+        }
+    }
+}
+
+impl ShardConcurrencyLimitLayer {
+    pub fn new(max: usize) -> Self {
+        assert!(max > 0, "max concurrency must be greater than zero");
+        Self {
+            max,
+            state: ShardLocal::new(ShardLimitState::default()),
+        }
+    }
+
+    pub fn current(&self) -> usize {
+        self.state.with(|state| state.current.get())
+    }
+
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    pub fn available(&self) -> usize {
+        self.max.saturating_sub(self.current())
+    }
+}
+
+impl<S> tower_layer::Layer<S> for ShardConcurrencyLimitLayer {
+    type Service = ShardConcurrencyLimit<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ShardConcurrencyLimit::with_state(inner, self.max, self.state)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+    use tower_service::Service;
+
+    #[derive(Clone)]
+    struct MockService;
+
+    impl tower_service::Service<&'static str> for MockService {
+        type Response = String;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<String, Infallible>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: &'static str) -> Self::Future {
+            std::future::ready(Ok(format!("mock: {req}")))
+        }
+    }
+
+    #[test]
+    fn shard_local_tower_service_bridges_to_hyper() {
+        let runtime = crate::Runtime::new();
+        runtime.block_on(async {
+            let tower_svc = MockService;
+            let hyper_svc = ShardLocalTowerService::new(tower_svc);
+            let fut = hyper::service::Service::call(&hyper_svc, "hello");
+            let resp = fut.await.unwrap();
+            assert_eq!(resp, "mock: hello");
+        });
+    }
+
+    #[test]
+    fn shard_concurrency_limit_tracks_slots_and_drop_releases() {
+        let runtime = crate::Runtime::new();
+        runtime.block_on(async {
+            let mut svc = ShardConcurrencyLimit::new(MockService, 2);
+            assert_eq!(svc.current(), 0);
+            assert_eq!(svc.available(), 2);
+
+            // Reserve slot 1
+            assert!(futures::future::poll_fn(|cx| svc.poll_ready(cx))
+                .await
+                .is_ok());
+            assert_eq!(svc.current(), 1);
+            assert_eq!(svc.available(), 1);
+
+            // Call consumes reserved slot into the returned future
+            let fut1 = svc.call("call1");
+            assert_eq!(svc.current(), 1);
+
+            // Reserve slot 2
+            assert!(futures::future::poll_fn(|cx| svc.poll_ready(cx))
+                .await
+                .is_ok());
+            assert_eq!(svc.current(), 2);
+            assert_eq!(svc.available(), 0);
+            let fut2 = svc.call("call2");
+
+            // Slot capacity is full: poll_ready must return Pending
+            let is_pending = futures::future::poll_fn(|cx| match svc.poll_ready(cx) {
+                Poll::Pending => Poll::Ready(true),
+                Poll::Ready(_) => Poll::Ready(false),
+            })
+            .await;
+            assert!(is_pending, "poll_ready should be pending when at capacity");
+
+            // Complete fut1: drops guard and frees 1 slot
+            assert_eq!(fut1.await.unwrap(), "mock: call1");
+            assert_eq!(svc.current(), 1);
+            assert_eq!(svc.available(), 1);
+
+            // Now poll_ready can succeed
+            assert!(futures::future::poll_fn(|cx| svc.poll_ready(cx))
+                .await
+                .is_ok());
+            assert_eq!(svc.current(), 2);
+            let fut3 = svc.call("call3");
+
+            // Drop fut2 without polling: drops guard and frees slot
+            drop(fut2);
+            assert_eq!(svc.current(), 1);
+            assert_eq!(svc.available(), 1);
+
+            // Drop fut3
+            drop(fut3);
+            assert_eq!(svc.current(), 0);
+            assert_eq!(svc.available(), 2);
+        });
+    }
+
+    #[test]
+    fn shard_concurrency_limit_layer_coordinates_across_instances() {
+        let runtime = crate::Runtime::new();
+        runtime.block_on(async {
+            use tower_layer::Layer;
+            let layer = ShardConcurrencyLimitLayer::new(1);
+            let mut svc1 = layer.layer(MockService);
+            let mut svc2 = layer.layer(MockService);
+
+            assert_eq!(layer.current(), 0);
+
+            // Acquire on svc1
+            svc1.ready().await.unwrap();
+            let fut1 = svc1.call("first");
+            assert_eq!(layer.current(), 1);
+            assert_eq!(layer.available(), 0);
+
+            // svc2 should see capacity exhausted
+            let is_pending = futures::future::poll_fn(|cx| match svc2.poll_ready(cx) {
+                Poll::Pending => Poll::Ready(true),
+                Poll::Ready(_) => Poll::Ready(false),
+            })
+            .await;
+            assert!(is_pending);
+
+            // Complete fut1
+            assert_eq!(fut1.await.unwrap(), "mock: first");
+            assert_eq!(layer.current(), 0);
+
+            // Now svc2 can proceed
+            svc2.ready().await.unwrap();
+            let fut2 = svc2.call("second");
+            assert_eq!(layer.current(), 1);
+            assert_eq!(fut2.await.unwrap(), "mock: second");
+            assert_eq!(layer.current(), 0);
+        });
+    }
+
+    #[test]
+    fn pure_rust_echo_server_routes_unary_rpc() {
+        let runtime = crate::Runtime::new();
+        runtime.block_on(async {
+            use prost::Message;
+            let echo = EchoServer::new(DefaultEcho);
+            let mut routes = tonic::service::Routes::new(echo);
+
+            // 1. Valid Echo call
+            let req_msg = EchoRequest {
+                message: "miniss-grpc-test".to_string(),
+            };
+            let mut payload = Vec::new();
+            payload.push(0u8); // uncompressed
+            payload.extend_from_slice(&(req_msg.encoded_len() as u32).to_be_bytes());
+            req_msg.encode(&mut payload).unwrap();
+
+            let http_req = http::Request::builder()
+                .method("POST")
+                .uri("/echo.Echo/Echo")
+                .header("content-type", "application/grpc")
+                .body(tonic::body::boxed(http_body_util::Full::new(
+                    bytes::Bytes::from(payload),
+                )))
+                .unwrap();
+
+            routes.ready().await.unwrap();
+            let http_res = routes.call(http_req).await.unwrap();
+            assert_eq!(http_res.status(), http::StatusCode::OK);
+
+            use http_body_util::BodyExt;
+            let body_bytes = http_res.into_body().collect().await.unwrap().to_bytes();
+            assert!(body_bytes.len() >= 5);
+            let resp_msg = EchoResponse::decode(&body_bytes[5..]).unwrap();
+            assert_eq!(resp_msg.message, "miniss-grpc-test");
+
+            // 2. Unregistered route -> 404 or UNIMPLEMENTED
+            let invalid_req = http::Request::builder()
+                .method("POST")
+                .uri("/unknown.Service/Method")
+                .header("content-type", "application/grpc")
+                .body(tonic::body::empty_body())
+                .unwrap();
+
+            routes.ready().await.unwrap();
+            let http_res = routes.call(invalid_req).await.unwrap();
+            // Axum router inside tonic routes returns 404 or grpc-status 12
+            assert!(
+                http_res.status() == http::StatusCode::NOT_FOUND
+                    || http_res
+                        .headers()
+                        .get("grpc-status")
+                        .map(|v| v == "12")
+                        .unwrap_or(false)
+            );
+        });
+    }
+}

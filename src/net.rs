@@ -344,18 +344,15 @@ impl AsyncTcpStream {
             return Ok((n, T::from(returned_raw)));
         }
 
-        let direct = with_io_state(|state| state.io_backend.uses_completion_io());
         let mut buffer: Buffer = buffer.into();
 
-        match if direct {
-            Err(io::Error::from_raw_os_error(libc::EAGAIN))
-        } else {
-            // SAFETY: The owned buffer provides a writable region up to its full
-            // capacity; the slice is only used for this synchronous syscall.
-            try_read(fd, unsafe {
-                std::slice::from_raw_parts_mut(buffer.as_mut_ptr(), buffer.capacity())
-            })
-        } {
+        // Fast path: try nonblocking read first. If data is already in socket buffer,
+        // return immediately with zero SQE/CQE overhead.
+        // SAFETY: The owned buffer provides a writable region up to its full
+        // capacity; the slice is only used for this synchronous syscall.
+        match try_read(fd, unsafe {
+            std::slice::from_raw_parts_mut(buffer.as_mut_ptr(), buffer.capacity())
+        }) {
             Ok(bytes_read) => {
                 // SAFETY: `try_read` initialized exactly `bytes_read` bytes.
                 unsafe {
@@ -549,6 +546,29 @@ impl AsyncTcpStream {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Write the entire contents of a rented buffer owned by the caller.
+    ///
+    /// Consistently advances the cursor on partial writes, returning the original buffer upon completion.
+    pub async fn write_all_rent<T>(&self, data: T) -> io::Result<T>
+    where
+        T: RentBuffer,
+    {
+        let mut buffer: Buffer = data.into();
+        while !buffer.is_empty() {
+            let (written, returned) = self.write_rent(buffer).await?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            buffer = returned;
+            buffer.advance(written);
+        }
+        buffer.reset_cursor();
+        Ok(T::from(buffer))
     }
 
     /// Write a static byte slice without copying it into an owned Buffer.

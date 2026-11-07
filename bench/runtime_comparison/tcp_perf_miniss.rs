@@ -26,30 +26,17 @@ enum IoMode {
     Borrowed,
 }
 
-/// Zero-copy ownership path using miniss native read_rent/write_rent (RentLease).
+/// Zero-copy ownership path using miniss native read_rent/write_all_rent.
 /// Direct buffer handoff to io_uring SQE with zero memcpy.
 async fn handle_client_rent(stream: AsyncTcpStream, buf_size: usize) {
     let mut buf = Buffer::with_capacity(buf_size);
     loop {
         match stream.read_rent(buf).await {
             Ok((0, _)) | Err(_) => break,
-            Ok((n, filled_buf)) => {
-                let mut data = filled_buf;
-                let mut offset = 0;
-                while offset < n {
-                    match stream.write_rent(data).await {
-                        Ok((written, returned)) => {
-                            data = returned;
-                            if written == 0 {
-                                return;
-                            }
-                            offset += written;
-                        }
-                        Err(_) => return,
-                    }
-                }
-                buf = data;
-            }
+            Ok((_, filled_buf)) => match stream.write_all_rent(filled_buf).await {
+                Ok(returned) => buf = returned,
+                Err(_) => break,
+            },
         }
     }
 }

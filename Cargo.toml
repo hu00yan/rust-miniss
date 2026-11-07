@@ -41,6 +41,13 @@ httparse = "1.8"
 hyper = { version = "1", default-features = false, features = ["client", "http1", "http2", "server"] }
 quinn = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 
+# gRPC and Tower
+tonic = { version = "0.12", default-features = false, features = ["server", "router", "prost"] }
+prost = "0.13"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tower-service = "0.3"
+tower-layer = "0.3"
+
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
@@ -79,6 +86,7 @@ http-body-util = "0.1"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 h2 = "0.4"
+tonic = { version = "0.12", features = ["channel"] }
 # T3 tokio control bench: enables quinn's TokioRuntime for
 # benches/quic_conn_lifecycle_tokio.rs only. Additive to the main
 # `default-features = false, features = ["rustls-ring"]` pin; feature

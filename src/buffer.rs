@@ -205,6 +205,28 @@ impl Buffer {
         self.len() == 0
     }
 
+    /// Advances the internal cursor by `n` bytes.
+    pub fn advance(&mut self, n: usize) {
+        let new_offset = self.offset.saturating_add(n);
+        assert!(
+            new_offset <= self.inner.len(),
+            "advance beyond buffer length"
+        );
+        self.offset = new_offset;
+    }
+
+    /// Resets the internal offset cursor back to 0.
+    pub fn reset_cursor(&mut self) {
+        self.offset = 0;
+    }
+
+    /// Clears the buffer, resetting offset and length to 0 while preserving capacity.
+    pub fn clear(&mut self) {
+        self.offset = 0;
+        self.inner.clear();
+        self.max_publish_len = 0;
+    }
+
     /// Returns the capacity of the buffer.
     pub fn capacity(&self) -> usize {
         self.inner.capacity().saturating_sub(self.offset)

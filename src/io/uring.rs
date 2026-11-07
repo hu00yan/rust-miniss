@@ -391,10 +391,9 @@ pub struct UringBackend {
 }
 
 /// Minimum pending SQEs before flush() calls io_uring_enter submit.
-/// Deferring small batches reduces syscall rate.
-/// Kept below MAX_BUSY_ROUNDS in multicore.rs so busy workers still submit
-/// without waiting for the outer park path.
-const FLUSH_BATCH_SIZE: usize = 61;
+/// Default is 1 so that event-loop ticks submit pending operations immediately
+/// rather than deferring to park().
+const FLUSH_BATCH_SIZE: usize = 1;
 /// Maximum CQEs processed in one drain pass when the runtime asks for a
 /// larger sweep. The caller can still cap this lower on busy shards.
 const MAX_COMPLETIONS_PER_DRAIN: usize = 256;
@@ -2444,24 +2443,18 @@ impl IoProvider for UringBackend {
         // the only code path mutating the ring.
         let ring = unsafe { &mut *self.ring.get() };
 
-        // Check if completions are already available.
-        // No need to wait if results are ready.
-        let ready = ring.completion().len();
-        if ready != 0 {
-            self.assert_ledger_balanced("io_uring park entry (completions ready)");
-            return ready;
-        }
-
-        // Before sleeping, force any pending SQEs into the kernel. Otherwise
-        // the runtime can go idle with low-volume work still sitting in the
-        // submission queue, which inflates tail latency under backlog.
+        // Before sleeping or checking completions, force any pending SQEs into the kernel.
+        // Otherwise the runtime can process completions while leaving unsubmitted work
+        // stranded in the submission queue, inflating latency.
         let flushed = self.pending_submission_count() > 0;
         let flush_started = if flushed {
             Some(std::time::Instant::now())
         } else {
             None
         };
-        self.flush_logged();
+        if flushed {
+            self.flush_logged();
+        }
         if let Some(flush_started) = flush_started {
             let flush_elapsed_us = flush_started.elapsed().as_micros() as u64;
             self.park_flushes.set(self.park_flushes.get() + 1);
@@ -2471,9 +2464,11 @@ impl IoProvider for UringBackend {
                 .set(self.max_park_flush_us.get().max(flush_elapsed_us));
         }
 
+        // Check if completions are already available.
+        // No need to wait if results are ready.
         let ready = ring.completion().len();
         if ready != 0 {
-            self.assert_ledger_balanced("io_uring park tail (flush produced CQEs)");
+            self.assert_ledger_balanced("io_uring park entry (completions ready)");
             return ready;
         }
 

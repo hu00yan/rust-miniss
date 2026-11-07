@@ -49,6 +49,7 @@ pub mod config;
 pub mod cpu;
 pub mod executor;
 pub mod fs;
+pub mod grpc;
 pub mod http;
 pub mod hyper_rt;
 pub mod io;
