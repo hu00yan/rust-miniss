@@ -1,4 +1,4 @@
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::ptr;
 use std::task::Waker;
 use std::time::Instant;
@@ -689,6 +689,11 @@ thread_local! {
     /// Zero-cost access — no Arc clone, no Mutex, no atomic.
     static CURRENT_IO_STATE: std::cell::Cell<*const CpuIoState> = const { std::cell::Cell::new(ptr::null()) };
     static CURRENT_TIMER_WHEEL: std::cell::Cell<*mut TimerWheel> = const { std::cell::Cell::new(ptr::null_mut()) };
+    /// Outbox that routes timer cancels to this shard when a `SleepFuture`
+    /// registered here is dropped on a foreign thread (the wheel itself is
+    /// only reachable from the owning thread). See `cancel_timer_waker`.
+    static CURRENT_TIMER_CANCEL_OUTBOX: RefCell<Option<TimerCancelOutbox>> =
+        const { RefCell::new(None) };
     /// Thread-local current TaskId, set before polling each task.
     /// Used by IoFuture to register for inline completion.
     static CURRENT_TASK_ID: std::cell::Cell<Option<crate::waker::TaskId>> =
@@ -696,6 +701,14 @@ thread_local! {
     /// The shard currently installed on this thread, if any.
     static CURRENT_CORE_ID: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
+
+/// Cross-thread cancel route for timers registered on a shard's wheel.
+///
+/// A `SleepFuture` dropped off its owning shard cannot touch that shard's
+/// wheel, so its drop invokes this closure instead: it posts a bounded
+/// [`crate::multicore::CoreMessage::CancelTimer`] to the owning shard's inbox
+/// (the same owner-routing shape as `CoreMessage::CancelIoToken`).
+pub(crate) type TimerCancelOutbox = std::sync::Arc<dyn Fn(crate::timer::TimerId) + Send + Sync>;
 
 /// Scoped installation for all runtime TLS state.
 ///
@@ -706,6 +719,7 @@ thread_local! {
 pub struct RuntimeContextGuard {
     previous_io: *const CpuIoState,
     previous_timer: *mut TimerWheel,
+    previous_outbox: Option<TimerCancelOutbox>,
     previous_task: Option<crate::waker::TaskId>,
     previous_core: Option<usize>,
 }
@@ -718,14 +732,18 @@ impl RuntimeContextGuard {
         io_state: &CpuIoState,
         timer_wheel: &mut TimerWheel,
         core_id: Option<usize>,
+        timer_cancel_outbox: Option<TimerCancelOutbox>,
     ) -> Self {
         let previous_io = CURRENT_IO_STATE.with(|cell| cell.replace(io_state));
         let previous_timer = CURRENT_TIMER_WHEEL.with(|cell| cell.replace(timer_wheel));
+        let previous_outbox =
+            CURRENT_TIMER_CANCEL_OUTBOX.with(|cell| cell.replace(timer_cancel_outbox));
         let previous_task = CURRENT_TASK_ID.with(|cell| cell.replace(None));
         let previous_core = CURRENT_CORE_ID.with(|cell| cell.replace(core_id));
         Self {
             previous_io,
             previous_timer,
+            previous_outbox,
             previous_task,
             previous_core,
         }
@@ -736,6 +754,7 @@ impl Drop for RuntimeContextGuard {
     fn drop(&mut self) {
         CURRENT_CORE_ID.with(|cell| cell.set(self.previous_core));
         CURRENT_TASK_ID.with(|cell| cell.set(self.previous_task));
+        CURRENT_TIMER_CANCEL_OUTBOX.with(|cell| cell.replace(self.previous_outbox.take()));
         CURRENT_TIMER_WHEEL.with(|cell| cell.set(self.previous_timer));
         CURRENT_IO_STATE.with(|cell| cell.set(self.previous_io));
     }
@@ -841,6 +860,13 @@ pub(crate) fn cancel_timer_waker(id: TimerId) -> bool {
     with_current_timer(|wheel| wheel.cancel(id)).unwrap_or(false)
 }
 
+/// Returns the installed cross-thread timer-cancel route, if any. A
+/// `SleepFuture` clones this at registration time so its drop can reach the
+/// owning shard even from a foreign thread.
+pub(crate) fn timer_cancel_outbox() -> Option<TimerCancelOutbox> {
+    CURRENT_TIMER_CANCEL_OUTBOX.with(|cell| cell.borrow().clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,7 +964,8 @@ mod tests {
         let outer_io = CpuIoState::default();
         let mut outer_timer = TimerWheel::default();
         // SAFETY: both owners live until their matching guards are dropped.
-        let outer = unsafe { RuntimeContextGuard::enter(&outer_io, &mut outer_timer, Some(7)) };
+        let outer =
+            unsafe { RuntimeContextGuard::enter(&outer_io, &mut outer_timer, Some(7), None) };
         set_current_task_id(Some(crate::waker::TaskId(11)));
         let outer_ptr = with_io_state(|state| state as *const _);
         let waker = futures::task::noop_waker();
@@ -947,7 +974,8 @@ mod tests {
         let inner_io = CpuIoState::default();
         let mut inner_timer = TimerWheel::default();
         // SAFETY: both owners live until their matching guards are dropped.
-        let inner = unsafe { RuntimeContextGuard::enter(&inner_io, &mut inner_timer, Some(8)) };
+        let inner =
+            unsafe { RuntimeContextGuard::enter(&inner_io, &mut inner_timer, Some(8), None) };
         set_current_task_id(Some(crate::waker::TaskId(12)));
         assert_eq!(current_core_id(), Some(8));
         assert_eq!(current_task_id(), Some(crate::waker::TaskId(12)));

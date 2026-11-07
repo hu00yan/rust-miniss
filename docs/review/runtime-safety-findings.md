@@ -671,3 +671,30 @@ are not silently mixed into the implementation batch.
     tree and the branch touches no QUIC path. The "parallel-in-binary only"
     claim above is therefore not absolute — treat the fd oracle as
     load-sensitive, not merely parallel-sensitive.
+
+51. **`quic_tests::dropping_owner_socket_drains_pending_receive` exhausts its
+    bounded retirement wait under full-matrix load** (observed 2026-11-07
+    during the timer-residual batch's `--no-fail-fast` full run; 5/5 green on
+    immediate serial rerun and untouched by that batch's diff — the owner
+    same-shard retirement path it exercises is disjoint from the timer
+    routing added there). The test allows 10 × 10 ms park+drain iterations
+    for the retired receive op to surface; under back-to-back suite load the
+    propagation once exceeded that window ("owner drop left a receive
+    operation live: left: 1, right: 0", tests/quic_tests.rs:237). Recorded
+    per contract: do not widen the retry window to mask it; if it recurs,
+    make the wait deadline-driven with a diagnosable timeout message instead
+    of a fixed iteration count.
+    ROOT-CAUSED & FIXED (2026-11-07, same branch): the residual mechanism is
+    a `SleepFuture` registered on a shard's wheel but dropped on a foreign
+    thread — `cancel_timer_waker`'s `with_current_timer` yields `None` off the
+    owning thread and `unwrap_or(false)` silently abandoned the cancel,
+    stranding the entry in the origin wheel. Reproduced deterministically in
+    ONE run by `tests/timer_residual_probe.rs` (foreign-drop probe RED with
+    timer_count=1; owner-drop and natural-expiry controls GREEN), then fixed
+    by routing foreign cancels to the origin shard via the new bounded
+    `CoreMessage::CancelTimer` (same owner-routing shape as
+    `CancelIoToken`). Probe GREEN after the fix; `quic_lifecycle_props` went
+    from deterministically failing (9/9 runs) to 5/5 stable. The
+    "load-sensitive" behaviour of the original failure is explained by which
+    threads happened to drop quinn's driver/connection timers; the mechanism
+    itself was deterministic all along.

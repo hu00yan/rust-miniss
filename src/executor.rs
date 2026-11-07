@@ -78,7 +78,10 @@ impl Runtime {
         let _runtime_context =
             // SAFETY: Runtime owns both RefCell values for its full lifetime;
             // borrows remain active until context guard and block_on return.
-            unsafe { RuntimeContextGuard::enter(&io_state, &mut timer_wheel, None) };
+            // No cross-thread cancel outbox: the executor's wheel has no
+            // inbox to route to; timers dropped off-thread are a documented
+            // executor limitation.
+            unsafe { RuntimeContextGuard::enter(&io_state, &mut timer_wheel, None, None) };
         let mut ready_timers = Vec::with_capacity(crate::config::EXPECTED_WAKEUP_COUNT);
         let mut io_completions: Vec<IoCompletion> =
             Vec::with_capacity(crate::config::EXPECTED_WAKEUP_COUNT * 4);

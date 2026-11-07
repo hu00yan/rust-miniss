@@ -495,6 +495,35 @@ pub enum CoreMessage {
     /// dropped from another thread: the token names backend state that only the
     /// owning shard may touch, so it cannot be retired where the drop happens.
     CancelIoToken { token: IoToken },
+    /// Cancel a timer entry on the shard whose wheel holds it.
+    ///
+    /// Posted by a `SleepFuture` that registered on this shard's wheel but is
+    /// dropped on a foreign thread: the wheel is only reachable from its
+    /// owning thread, so the drop routes the cancel here instead (same
+    /// owner-routing shape as `CancelIoToken`). Failure to route leaks the
+    /// entry until it naturally fires (findings #50).
+    CancelTimer { id: crate::timer::TimerId },
+}
+
+/// Builds the cross-thread cancel route installed on a worker's TLS.
+///
+/// A `SleepFuture` dropped on a foreign thread posts a bounded
+/// [`CoreMessage::CancelTimer`] back to the owning core (the same
+/// owner-routing shape as `CancelIoToken`) and wakes it.
+fn build_timer_cancel_outbox(
+    sender: Sender<CoreMessage>,
+    wakeup: &Arc<CoreWakeup>,
+) -> crate::cpu::TimerCancelOutbox {
+    let wakeup = wakeup.clone();
+    Arc::new(move |id| {
+        if sender.try_send(CoreMessage::CancelTimer { id }).is_err() {
+            // Inbox full (backpressure) or worker gone: the entry stays in the
+            // wheel until it fires naturally and wakes a dead waker —
+            // semantically safe, only the termination snapshot may lag.
+            tracing::debug!("timer cancel inbox unavailable; entry will fire naturally");
+        }
+        wakeup.notify();
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,6 +560,7 @@ impl std::fmt::Debug for CoreMessage {
                 .debug_struct("CancelIoToken")
                 .field("token", token)
                 .finish(),
+            Self::CancelTimer { id } => f.debug_struct("CancelTimer").field("id", id).finish(),
         }
     }
 }
@@ -1102,6 +1132,9 @@ pub struct CpuCore {
     ready_sender: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
     /// Local timer wheel
     timer_wheel: TimerWheel,
+    /// Cross-thread cancel route for timers registered on `timer_wheel`,
+    /// installed into the worker TLS by the context guard.
+    timer_cancel_outbox: crate::cpu::TimerCancelOutbox,
     /// Idle park timeout, configured at runtime startup.
     park_timeout: Duration,
     /// Per-core park wakeup flag, shared with the runtime control plane.
@@ -1194,6 +1227,7 @@ impl CpuCore {
         message_inbox: Receiver<CoreMessage>,
         retirement: Arc<IoRetirementMailbox>,
         ready_sender: std::sync::mpsc::Sender<std::result::Result<(), String>>,
+        timer_cancel_outbox: crate::cpu::TimerCancelOutbox,
         park_timeout: Duration,
         // Write-once publication: the owning worker sets it during exit, the
         // coordinator reads it after joining. `OnceLock` gives lock-free reads
@@ -1216,6 +1250,7 @@ impl CpuCore {
             retirement,
             ready_sender: Some(ready_sender),
             timer_wheel: TimerWheel::new(1024, 1),
+            timer_cancel_outbox,
             park_timeout,
             #[cfg(target_os = "linux")]
             sleep_gate,
@@ -1625,7 +1660,12 @@ impl CpuCore {
     pub fn run_one_turn<D: crate::io::EventLoopDriver>(&mut self, driver: &mut D) -> (bool, usize) {
         // SAFETY: CpuCore owns io_state and timer_wheel for the duration of the turn.
         let _guard = unsafe {
-            RuntimeContextGuard::enter(&self.io_state, &mut self.timer_wheel, Some(self.id))
+            RuntimeContextGuard::enter(
+                &self.io_state,
+                &mut self.timer_wheel,
+                Some(self.id),
+                Some(self.timer_cancel_outbox.clone()),
+            )
         };
         struct LocalSpawnContextGuard;
         impl Drop for LocalSpawnContextGuard {
@@ -1646,7 +1686,12 @@ impl CpuCore {
         // SAFETY: CpuCore owns both fields for the whole run invocation; the
         // context guard drops before CpuCore can be moved or destroyed.
         let _runtime_context = unsafe {
-            RuntimeContextGuard::enter(&self.io_state, &mut self.timer_wheel, Some(self.id))
+            RuntimeContextGuard::enter(
+                &self.io_state,
+                &mut self.timer_wheel,
+                Some(self.id),
+                Some(self.timer_cancel_outbox.clone()),
+            )
         };
         struct LocalSpawnContextGuard;
         impl Drop for LocalSpawnContextGuard {
@@ -1716,7 +1761,12 @@ impl CpuCore {
         // SAFETY: CpuCore owns both fields for the whole run invocation; the
         // context guard drops before CpuCore can be moved or destroyed.
         let _runtime_context = unsafe {
-            RuntimeContextGuard::enter(&self.io_state, &mut self.timer_wheel, Some(self.id))
+            RuntimeContextGuard::enter(
+                &self.io_state,
+                &mut self.timer_wheel,
+                Some(self.id),
+                Some(self.timer_cancel_outbox.clone()),
+            )
         };
         struct LocalSpawnContextGuard;
         impl Drop for LocalSpawnContextGuard {
@@ -1902,6 +1952,9 @@ impl CpuCore {
         let ready_hint = Arc::new(CachePadded::new(AtomicUsize::new(0)));
         let metrics_slot = Arc::new(CachePadded::new(CoreMetricsSlot::default()));
         let termination_report = Arc::new(std::sync::OnceLock::new());
+        // Test core: an outbox with no live sender — cancel messages are
+        // dropped, matching the disconnected-worker semantics.
+        let timer_cancel_outbox: crate::cpu::TimerCancelOutbox = Arc::new(|_id| {});
 
         #[cfg(target_os = "linux")]
         return Self::new(
@@ -1917,6 +1970,7 @@ impl CpuCore {
             message_inbox,
             retirement,
             ready_sender,
+            timer_cancel_outbox,
             Duration::from_millis(10),
             termination_report,
             -1,
@@ -1934,6 +1988,7 @@ impl CpuCore {
             message_inbox,
             retirement,
             ready_sender,
+            timer_cancel_outbox,
             Duration::from_millis(10),
             termination_report,
         );
@@ -2076,6 +2131,13 @@ impl CpuCore {
                     // before sending, so the token names this core's own
                     // backend state and no other shard's.
                     unsafe { self.io_state.cancel_and_discard(token) };
+                    processed += 1;
+                }
+                Ok(CoreMessage::CancelTimer { id }) => {
+                    // The poster recorded this shard as the timer's origin
+                    // before sending, so the id names this core's own wheel
+                    // and no other shard's.
+                    crate::cpu::cancel_timer_waker(id);
                     processed += 1;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -2646,6 +2708,8 @@ impl MultiCoreRuntime {
                     #[cfg(target_os = "linux")]
                     let mut core = {
                         let sleep_gate = wakeup.gate();
+                        let timer_cancel_outbox =
+                            build_timer_cancel_outbox(sender.clone(), &wakeup);
                         CpuCore::new(
                             core_id,
                             affinity_cpu,
@@ -2659,6 +2723,7 @@ impl MultiCoreRuntime {
                             receiver,
                             retirement,
                             ready_sender,
+                            timer_cancel_outbox,
                             crate::config::park_timeout(),
                             termination_report.clone(),
                             wakeup.raw_fd(),
@@ -2676,6 +2741,7 @@ impl MultiCoreRuntime {
                         receiver,
                         retirement,
                         ready_sender,
+                        build_timer_cancel_outbox(sender.clone(), &wakeup),
                         crate::config::park_timeout(),
                         termination_report.clone(),
                     );

@@ -217,7 +217,7 @@ mod tests {
         let mut timers = TimerWheel::default();
         // SAFETY: the test keeps the state and timer on this owner thread
         // until the guard is dropped.
-        let guard = unsafe { RuntimeContextGuard::enter(&state, &mut timers, Some(0)) };
+        let guard = unsafe { RuntimeContextGuard::enter(&state, &mut timers, Some(0), None) };
         let token = state.io_backend.submit(Op::Nop).unwrap();
         let mut future = Box::pin(IoFuture::new(token));
         let waker = Waker::noop();
@@ -246,7 +246,7 @@ mod tests {
         let state = test_io_state(TestProvider);
         let mut timers = TimerWheel::default();
         // SAFETY: the test owns the shard-local state and token.
-        let guard = unsafe { RuntimeContextGuard::enter(&state, &mut timers, Some(0)) };
+        let guard = unsafe { RuntimeContextGuard::enter(&state, &mut timers, Some(0), None) };
         let token = state.io_backend.submit(Op::Nop).unwrap();
         // SAFETY: the completion belongs to the owner-local token.
         unsafe {
@@ -269,7 +269,7 @@ mod tests {
         let mut timers = TimerWheel::default();
         // SAFETY: the test keeps the state and timer on this owner thread
         // until the guard is dropped.
-        let guard = unsafe { RuntimeContextGuard::enter(&state, &mut timers, Some(0)) };
+        let guard = unsafe { RuntimeContextGuard::enter(&state, &mut timers, Some(0), None) };
         let token = state.io_backend.submit(Op::Nop).unwrap();
         let mut future = Box::pin(IoFuture::new(token));
         let waker = Waker::noop();

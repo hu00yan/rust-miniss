@@ -610,7 +610,7 @@ mod completion_connect_tests {
         let mut timers = TimerWheel::default();
         // SAFETY: the test keeps the state and timer on this owner thread
         // until the guard is dropped.
-        let _guard = unsafe { RuntimeContextGuard::enter(&io_state, &mut timers, Some(0)) };
+        let _guard = unsafe { RuntimeContextGuard::enter(&io_state, &mut timers, Some(0), None) };
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
 
@@ -763,7 +763,7 @@ mod canceled_accept_tests {
         let mut timers = TimerWheel::default();
         // SAFETY: the test keeps the state and timer on this owner thread
         // until the guard is dropped.
-        let _guard = unsafe { RuntimeContextGuard::enter(&io_state, &mut timers, Some(0)) };
+        let _guard = unsafe { RuntimeContextGuard::enter(&io_state, &mut timers, Some(0), None) };
         let mut listener =
             AsyncTcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()).unwrap();
         let waker = futures::task::noop_waker();
@@ -905,7 +905,7 @@ mod borrowed_repoll_tests {
         let mut timers = TimerWheel::default();
         // SAFETY: the test keeps the state and timer on this owner thread
         // until the guard is dropped.
-        let _guard = unsafe { RuntimeContextGuard::enter(&io_state, &mut timers, Some(0)) };
+        let _guard = unsafe { RuntimeContextGuard::enter(&io_state, &mut timers, Some(0), None) };
         let mut borrowed = BorrowedRead::new();
         let mut slot = [0_u8; 64];
         let lease = || descriptor.lease();

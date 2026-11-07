@@ -471,3 +471,43 @@ docs-audit GREEN；变异 M1/M1b 由新测试闭合；`quic_shutdown_props` 串�
 **推翻条件：** 若 watch 通道在 no-tokio 链接环境下表现异常（tokio::sync
 原语不依赖 reactor，理论无影响），回退为自研 waker 通道（即 C2 方向的
 miniss-native sync 模块）。
+
+## 2026-11-07 timer 残留根因与确定性修复（findings #50）
+
+**选择了什么：**
+1. **确定性探针先行**（业主要求：不依赖多次运行）：`tests/timer_residual_probe.rs`
+   三探针——跨线程 drop / owner-thread drop 对照 / 自然到期对照。**修复前
+   单次运行 RED（timer_count=1）坐实机制**：`SleepFuture` 在 shard wheel
+   注册后跨线程 drop，`cancel_timer_waker` 的 `with_current_timer` 在非
+   owner 线程返回 `None` → `unwrap_or(false)` 静默放弃 cancel，entry 永久
+   残留。对照探针全绿排除其他机制。
+2. **修复复用既有 owner-routing 模式**（与 `CoreMessage::CancelIoToken`
+   同构）：新增 `CoreMessage::CancelTimer`（bounded crossbeam inbox）；
+   `SleepFuture` 注册时捕获 `origin_thread` + `origin_outbox`
+   （`RuntimeContextGuard::enter` 新增第 4 参，worker TLS 安装）；`Drop`
+   直接 cancel 失败且 thread≠origin → `outbox(id)`（try_send + notify）；
+   inbox 满时 entry 自然到期兜底（唤醒死 waker，语义安全，仅快照可能滞后）。
+3. **eBPF 不采用**（业主"不行再上"）：macOS/kqueue 腿无 eBPF；Rust 原生
+   探针确定性、可移植、单次运行即可判定，完全覆盖。Linux 腿如需内核级
+   证据再议。
+
+**拒绝了什么：**
+- 放宽/移除探针断言换取 GREEN——探针转为永久回归钉。
+- 为 QUIC real leg 造"多跑几次"证据——业主要求确定性手段，且事后证明
+  机制本身一直是确定性的，"负载敏感"只是决定哪个线程恰好 drop 的随机性。
+- executor 单核 Runtime 的 wheel 未接 outbox（无 inbox 可路由）——代码
+  注释标注为已知限制。
+
+**证据：** 探针修复前 1 次运行 RED、修复后 3/3 GREEN；`quic_lifecycle_props`
+从确定性失败（9/9）转 5/5 稳定；全矩阵 67 目标 GREEN（--no-fail-fast 串行）；
+`just fast` GREEN（203 lib + 6 property models）；clippy -D warnings GREEN。
+
+**架构审计（MUST #8）**：新增 TLS `Option<Arc<dyn Fn>>`（每 shard 安装，与
+`CURRENT_TIMER_WHEEL` 同模式）；`CpuCore` 每核持有 outbox；`CoreMessage`
+新增 bounded 变体（合同第 4 条批准的跨核通道）；`SleepFuture` 每 future 增
+两字段（注册时捕获）。无锁、无共享可变热路径状态、无 runtime 创建、无
+阻塞调用新增；fast path（owner 线程直接 cancel）不变。
+
+**推翻条件：** 若 inbox 满导致 cancel 丢失频率可观（自然到期兜底延迟快照
+收敛），为 cancel 消息单独开更高容量的 bounded 通道；若未来 timer wheel
+迁移为跨线程安全结构，撤除整条路由。
