@@ -4,11 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "glommio_echo"
-path = "glommio_echo.rs"
-required-features = ["linux-bench"]
-
-[[bin]]
 name = "monoio_echo"
 path = "monoio_echo.rs"
 required-features = ["linux-bench"]
@@ -20,10 +15,6 @@ path = "compio_echo.rs"
 [[bin]]
 name = "tokio_echo"
 path = "tokio_echo.rs"
-
-[[bin]]
-name = "hyper_tokio_echo"
-path = "hyper_tokio_echo.rs"
 
 [[bin]]
 name = "tcp_perf_miniss"

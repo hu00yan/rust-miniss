@@ -127,11 +127,6 @@ name = "spawn_micro"
 path = "examples/spawn_micro.rs"
 
 [[bench]]
-name = "http_echo_tokio"
-path = "bench/internal/http_echo_tokio.rs"
-harness = false
-
-[[bench]]
 name = "runtime_benchmarks"
 path = "bench/internal/runtime_benchmarks.rs"
 harness = false

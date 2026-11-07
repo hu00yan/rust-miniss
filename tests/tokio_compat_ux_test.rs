@@ -32,6 +32,7 @@ impl EchoClient {
         Ok(Self { inner })
     }
 
+    #[allow(clippy::result_large_err)]
     pub async fn echo(
         &mut self,
         request: EchoRequest,
@@ -143,6 +144,7 @@ where
 }
 
 impl Echo for HealthService {
+    #[allow(clippy::manual_async_fn)]
     fn echo(
         &self,
         _request: Request<EchoRequest>,
@@ -199,7 +201,7 @@ async fn test_multiple_services_routing() {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let greeter = GreeterService::default();
-    let health = HealthService::default();
+    let health = HealthService;
 
     // Multi-service router using identical chained builder pattern
     let handle = Server::builder()
@@ -301,7 +303,7 @@ async fn test_shard_local_service_factory_zero_locks() {
             &self,
             request: Request<EchoRequest>,
         ) -> impl Future<Output = Result<Response<EchoResponse>, Status>> + Send {
-            let history = self.history.clone();
+            let history = self.history;
             async move {
                 let msg = request.into_inner().message;
                 // Zero locks, zero cross-core contention
