@@ -364,3 +364,63 @@ ccaf11b → 3 条命令（docs-audit、check-backends、test-regular）；脚本
 - 若深并发下隔离区边界回收成为可测开销（当前空转 O(0)），把 reclaim 移到
   更低频边界；
 - 若 Phase 4 合并隔离区平行账本落地，本条的 confirm/reclaim 接线一并拆除。
+
+## 2026-11-07 gRPC 门面关停语义修复、超时/限流零成本化与 engine 级证据矩阵
+
+**选择了什么：**
+1. **`Server::serve` 语义修复（C3）**：`serve()` 现在在 server 停止后返回
+   `Ok(())`——`MinissServerHandle` 携带 per-worker done 通道（复用
+   `serve()` 启动失败路径已有的 `DoneGuard` 机制），`wait_stopped()` 等到
+   通道断开（全部 worker accept loop 退出）。拒绝继续保留"oneshot sender
+   绑在局部变量上永不 resolve"的假信号实现。
+2. **`serve_with_shutdown` 等待 drain（C4）**：`shutdown_with_timeout(timeout)
+   -> bool` 阻塞等待全部 worker 退出并报告是否 drained；`serve_with_shutdown`
+   调它之后才返回。`Drop` 保持非阻塞 broadcast。控制面阻塞等待从 shard
+   线程调用时 panic（`assert_not_on_worker_shard`）。
+3. **S1**：`MinissHyperExecutor` 非 shard 路径 `spawn` → `spawn_detached`
+   （该函数注释本就为此场景而写：foreign runtime 的 spawn 契约无法返回
+   admission 结果）。消除 tokio/外部线程上每 hyper 后台任务 ≤1s 的阻塞。
+4. **S2**：`MultiCoreRuntime::block_on` 在 worker shard 上明确 panic。原行为
+   是把 shard 事件循环堵死（I/O future 永久挂死）或在外部线程 panic I/O；
+   挂死不可诊断，panic 可诊断。
+5. **P1**：`MinissTimeout` 持 `Option<Duration>`——`None` 为纯 pass-through
+   （不建 `Timeout` future、不插 timer wheel、无 cancel）；`serve_handle`
+   的 `(None,·)` 配置不再插"100 年超时"。`ShardConcurrencyLimitLayer::
+   unlimited()` + `usize::MAX` 短路：无限制配置不再走 permit 机制。
+6. **P0 证据**：新增 `tests/grpc_engine_matrix.rs`——serve/unary RPC +
+   drain 布尔、serve() 在 runtime 关停后返回（修复前该行为无法被测试，会
+   永久挂死）、serve_with_shutdown 返回后 listener 已关、worker 内
+   block_on panic 且 shard 存活。Linux 腿含线程数不增长断言（S3 回归
+   守卫）。
+
+**拒绝了什么：**
+- `serve()` 携带 fatal accept 错误返回 `Err`：done 通道不传错误类型，
+  保持 `Ok` + 文档语义（tonic 的 `Err` 对应 transport 建立失败，等价物在
+  `serve_handle` 阶段）。
+- `MinissTimeoutLayer::new` 改签名的破坏性变更：保留 `new(Duration)`，
+  新增 `optional(Option<Duration>)`。
+- `drain 等待打开的空闲连接直到窗口超时`不是缺陷：与 tonic 优雅关闭
+  语义一致（已在 engine 矩阵测试注释中固定），不改。
+- S3（per-sleep 线程回退）、P5（park deadline 驱动）、P6/P7 等运行时级
+  改动：另行批次，本轮不做。
+- `tests/quic_lifecycle_props::real_flavor_schedule_integrity_and_quiescence`
+  在 macOS/kqueue 的既有失败（timer_count 残留）：已在
+  `docs/review/runtime-safety-findings.md` #50 登记，不属于本批。
+
+**证据：**
+- `just fast` GREEN（202 lib + 6 property models）。
+- `just check` 前段全绿（fmt/no-ignored/clippy/check/check-backends）；
+  test-regular 65 个目标全绿，唯一失败为上述 main 既有 QUIC 残留
+  （stash 本分支 src 改动后在干净 main 上复现同型失败，非本批回归）。
+- `docs-audit` GREEN；架构审计（MUST #8）：本批未新增共享状态、锁、
+  原子、runtime 创建、阻塞调用或跨核流量；hyper executor 改用既有
+  bounded-inbox 非阻塞派发；done 通道为控制面 std mpsc（沿用既有模式）。
+
+**推翻条件：**
+- 若未来关停管线重构使 force-escalation 不再 drop 剩余 future（DoneGuard
+  不触发），`serve()` 的退出依赖失效——届时需给 server 加显式 stop
+  channel，而不是退回假信号 oneshot。
+- 若后续 gRPC 对照 bench 显示 timeout/limit pass-through 无收益（预期
+  不成立），可回退 5。
+- `block_on` worker 守卫若与未来 `block_on_cpu` 落地冲突，由 EX-002 的
+  收敛方案取代。

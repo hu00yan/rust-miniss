@@ -430,10 +430,15 @@ where
 
 /// Handle to a running [`MinissGrpcServer`], enabling graceful shutdown.
 ///
-/// Dropping the handle is equivalent to calling [`MinissServerHandle::shutdown`].
+/// Dropping the handle signals shutdown (non-blocking). To wait for the drain
+/// to complete, use [`MinissServerHandle::shutdown_with_timeout`].
 pub struct MinissServerHandle {
     addr: std::net::SocketAddr,
     stop_tx: tokio::sync::broadcast::Sender<()>,
+    /// Yields one item per worker accept loop that has fully exited; the
+    /// channel disconnects once every worker exited (last `DoneGuard` dropped
+    /// its sender clone).
+    done_rx: std::sync::mpsc::Receiver<()>,
 }
 
 impl MinissServerHandle {
@@ -448,8 +453,46 @@ impl MinissServerHandle {
 
     /// Signals all worker cores to stop accepting new connections and to drain
     /// in-flight connections within the configured `drain_timeout`.
+    ///
+    /// This is non-blocking. Use [`Self::shutdown_with_timeout`] to also wait
+    /// for the drain to complete.
     pub fn shutdown(&self) {
         let _ = self.stop_tx.send(());
+    }
+
+    /// Signals shutdown and then blocks until every worker accept loop has
+    /// exited, or `timeout` elapses. Returns `true` when all workers drained
+    /// before the deadline. Idempotent: calling it again after a completed
+    /// drain keeps returning `true`.
+    ///
+    /// Blocks the calling thread for at most `timeout`; must not be called
+    /// from a worker shard thread (the shard's own accept task could not make
+    /// progress, so the wait could never observe it exit).
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
+        assert_not_on_worker_shard("MinissServerHandle::shutdown_with_timeout");
+        self.shutdown();
+        drain_started_cores(&self.done_rx, timeout)
+    }
+
+    /// Blocks until every worker accept loop has exited, for any reason:
+    /// [`Self::shutdown`] from another handle owner, runtime shutdown (e.g.
+    /// `install_signal_handler` + `shutdown`), or a fatal accept error.
+    ///
+    /// Must not be called from a worker shard thread (blocking the shard
+    /// event loop can deadlock its own accept task).
+    pub fn wait_stopped(&self) {
+        assert_not_on_worker_shard("MinissServerHandle::wait_stopped");
+        // Drain the per-worker completion signals, then the disconnect.
+        while self.done_rx.recv().is_ok() {}
+    }
+}
+
+/// Blocking control-plane waits must not run on a worker shard: the shard
+/// event loop is the only driver of that shard's accept task, so blocking it
+/// can prevent the very exit the caller is waiting for.
+fn assert_not_on_worker_shard(what: &str) {
+    if crate::cpu::current_core_id().is_some() {
+        panic!("{what} called from a worker shard thread; it blocks the shard event loop and can deadlock. Call it from the control plane instead.");
     }
 }
 
@@ -458,6 +501,9 @@ impl Drop for MinissServerHandle {
         self.shutdown();
     }
 }
+
+/// Default drain window for in-flight connections during server shutdown.
+pub(crate) const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// High-level builder to configure and launch a thread-per-core Tonic gRPC server.
 ///
@@ -494,7 +540,7 @@ impl MinissGrpcServer {
         Self {
             runtime,
             addr,
-            drain_timeout: Duration::from_secs(5),
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
         }
     }
 
@@ -556,7 +602,6 @@ impl MinissGrpcServer {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let factory = Arc::new(factory);
         let drain_timeout = self.drain_timeout;
-        let mut spawned = 0usize;
 
         for core_id in 0..cores {
             let worker_runtime = self.runtime.clone();
@@ -686,14 +731,14 @@ impl MinissGrpcServer {
             });
 
             match spawn_res {
-                Ok(_) => spawned += 1,
+                Ok(_) => {}
                 Err(err) => {
                     // A later core failed to spawn: stop and drain every core
                     // that already started before returning a bounded error.
                     let _ = stop_tx.send(());
                     drop(ready_tx);
                     drop(done_tx);
-                    drain_started_cores(&done_rx, spawned, drain_timeout);
+                    drain_started_cores(&done_rx, drain_timeout);
                     return Err(std::io::Error::other(format!(
                         "failed to spawn worker {core_id}: {err}"
                     )));
@@ -734,13 +779,14 @@ impl MinissGrpcServer {
             // A shard failed to bind or ack: tear down every started shard.
             let _ = stop_tx.send(());
             drop(done_tx);
-            drain_started_cores(&done_rx, spawned, drain_timeout);
+            drain_started_cores(&done_rx, drain_timeout);
             return Err(err);
         }
 
         Ok(MinissServerHandle {
             addr: bind_addr,
             stop_tx,
+            done_rx,
         })
     }
 }
@@ -915,41 +961,47 @@ impl Router {
 
         server.serve(move || {
             let routes = routes_factory();
-            match (timeout, limit) {
-                (Some(t), Some(l)) => tower::ServiceBuilder::new()
-                    .layer(MinissTimeoutLayer::new(t))
-                    .layer(ShardConcurrencyLimitLayer::new(l))
-                    .service(routes),
-                (Some(t), None) => tower::ServiceBuilder::new()
-                    .layer(MinissTimeoutLayer::new(t))
-                    .layer(ShardConcurrencyLimitLayer::new(usize::MAX))
-                    .service(routes),
-                (None, Some(l)) => tower::ServiceBuilder::new()
-                    .layer(MinissTimeoutLayer::new(Duration::from_secs(
-                        3600 * 24 * 365 * 100,
-                    )))
-                    .layer(ShardConcurrencyLimitLayer::new(l))
-                    .service(routes),
-                (None, None) => tower::ServiceBuilder::new()
-                    .layer(MinissTimeoutLayer::new(Duration::from_secs(
-                        3600 * 24 * 365 * 100,
-                    )))
-                    .layer(ShardConcurrencyLimitLayer::new(usize::MAX))
-                    .service(routes),
-            }
+            // `MinissTimeoutLayer::optional(None)` and
+            // `ShardConcurrencyLimitLayer::unlimited()` are pass-throughs: a
+            // server with no timeout/limit configured pays no per-request
+            // timer-wheel registration or permit bookkeeping.
+            tower::ServiceBuilder::new()
+                .layer(MinissTimeoutLayer::optional(timeout))
+                .layer(match limit {
+                    Some(limit) => ShardConcurrencyLimitLayer::new(limit),
+                    None => ShardConcurrencyLimitLayer::unlimited(),
+                })
+                .service(routes)
         })
     }
 
-    /// Serves incoming gRPC requests until the current runtime or process receives a shutdown signal.
+    /// Serves incoming gRPC requests until the server stops, then returns.
+    ///
+    /// Resolves to `Ok(())` once every worker accept loop has exited — after
+    /// a shutdown signal reaches the runtime (e.g. `install_signal_handler`
+    /// followed by runtime shutdown), a [`MinissServerHandle::shutdown`] from
+    /// another handle owner, or a fatal accept error on every shard. This
+    /// previously never resolved on its own: the shutdown signal future it
+    /// awaited was backed by a oneshot whose sender lived for the whole call.
+    ///
+    /// Blocking note: the final worker-exit wait parks the polling thread
+    /// without a deadline. Do not poll this future from a worker shard
+    /// thread; drive it from the control plane (e.g. `block_on`) instead.
     pub async fn serve(self, addr: std::net::SocketAddr) -> std::io::Result<()> {
-        let (_signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
-        self.serve_with_shutdown(addr, async move {
-            let _ = signal_rx.await;
-        })
-        .await
+        let handle = self.serve_handle(addr)?;
+        handle.wait_stopped();
+        Ok(())
     }
 
-    /// Serves incoming requests until `signal` resolves, then performs graceful shutdown.
+    /// Serves incoming requests until `signal` resolves, then performs a
+    /// graceful shutdown and **waits for the drain to complete** before
+    /// returning: every worker accept loop has stopped accepting and all
+    /// in-flight connections finished (or hit the drain timeout, default
+    /// 5 s — see [`ServerBuilder::drain_timeout`]).
+    ///
+    /// Blocking note: the final drain wait parks the polling thread for at
+    /// most the drain timeout. Do not poll this future from a worker shard
+    /// thread.
     pub async fn serve_with_shutdown<F>(
         self,
         addr: std::net::SocketAddr,
@@ -958,9 +1010,10 @@ impl Router {
     where
         F: Future<Output = ()>,
     {
+        let drain_timeout = self.builder.drain_timeout.unwrap_or(DEFAULT_DRAIN_TIMEOUT);
         let handle = self.serve_handle(addr)?;
         signal.await;
-        handle.shutdown();
+        handle.shutdown_with_timeout(drain_timeout);
         Ok(())
     }
 }
@@ -974,16 +1027,24 @@ impl Drop for DoneGuard {
     }
 }
 
-/// Waits (bounded) for `count` started worker tasks to observe shutdown and exit.
-fn drain_started_cores(done_rx: &std::sync::mpsc::Receiver<()>, count: usize, timeout: Duration) {
+/// Waits (bounded) for every started worker task to observe shutdown and
+/// exit. Returns `true` only when the done channel disconnected — i.e. every
+/// worker exited — before the deadline.
+///
+/// Disconnect is the definitive end signal: the original sender plus one
+/// `DoneGuard` clone per worker task are the only senders, so the channel
+/// disconnects exactly when all worker tasks have exited (each `DoneGuard`
+/// sends one final signal as it drops). Waiting for disconnect — instead of
+/// counting `worker_count` signals — also stays correct when the wait runs
+/// more than once or starts after the workers already exited.
+fn drain_started_cores(done_rx: &std::sync::mpsc::Receiver<()>, timeout: Duration) -> bool {
+    use std::sync::mpsc::RecvTimeoutError;
     let deadline = std::time::Instant::now() + timeout;
-    for _ in 0..count {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        if done_rx.recv_timeout(remaining).is_err() {
-            break;
+    loop {
+        match done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(()) => continue,
+            Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) => return false,
         }
     }
 }
@@ -995,13 +1056,24 @@ fn drain_started_cores(done_rx: &std::sync::mpsc::Receiver<()>, count: usize, ti
 /// Tower layer that enforces request timeouts using miniss's native timer wheel.
 ///
 /// Avoids `tower::timeout` panicking due to a missing Tokio runtime reactor.
+///
+/// A `None` timeout is a pure pass-through: requests are **not** wrapped in a
+/// timer registration, so callers that never configure a timeout pay no
+/// per-request timer-wheel insert/cancel cost.
 #[derive(Clone, Copy, Debug)]
 pub struct MinissTimeoutLayer {
-    timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 impl MinissTimeoutLayer {
     pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout: Some(timeout),
+        }
+    }
+
+    /// Builds the layer from an optional timeout; `None` disables timeouts.
+    pub fn optional(timeout: Option<Duration>) -> Self {
         Self { timeout }
     }
 }
@@ -1010,19 +1082,30 @@ impl<S> tower_layer::Layer<S> for MinissTimeoutLayer {
     type Service = MinissTimeout<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        MinissTimeout::new(inner, self.timeout)
+        MinissTimeout::optional(inner, self.timeout)
     }
 }
 
 /// Tower service middleware enforcing a timeout on each call via miniss native timer.
+///
+/// With `timeout: None` the middleware is a zero-cost pass-through (no
+/// `Timeout` future, no timer-wheel registration, no cancel on drop).
 #[derive(Clone, Debug)]
 pub struct MinissTimeout<S> {
     inner: S,
-    timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 impl<S> MinissTimeout<S> {
     pub fn new(inner: S, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout: Some(timeout),
+        }
+    }
+
+    /// Builds the middleware from an optional timeout; `None` is a pass-through.
+    pub fn optional(inner: S, timeout: Option<Duration>) -> Self {
         Self { inner, timeout }
     }
 
@@ -1086,7 +1169,23 @@ pin_project! {
     /// Future produced by [`MinissTimeout`].
     pub struct MinissTimeoutFuture<F: Future> {
         #[pin]
-        inner: crate::timer::Timeout<F>,
+        inner: MinissTimeoutInner<F>,
+    }
+}
+
+pin_project! {
+    /// `Timed` wraps the inner future in the native timer-wheel timeout;
+    /// `Direct` is the zero-cost pass-through used when no timeout is set.
+    #[project = MinissTimeoutInnerProj]
+    enum MinissTimeoutInner<F: Future> {
+        Timed {
+            #[pin]
+            inner: crate::timer::Timeout<F>,
+        },
+        Direct {
+            #[pin]
+            inner: F,
+        },
     }
 }
 
@@ -1097,14 +1196,22 @@ where
     type Output = Result<T, MinissTimeoutError<E>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        match this.inner.poll(cx) {
-            Poll::Ready(Ok(Ok(response))) => Poll::Ready(Ok(response)),
-            Poll::Ready(Ok(Err(inner_err))) => {
-                Poll::Ready(Err(MinissTimeoutError::Inner(inner_err)))
-            }
-            Poll::Ready(Err(_timeout_err)) => Poll::Ready(Err(MinissTimeoutError::Timeout)),
-            Poll::Pending => Poll::Pending,
+        match self.project().inner.project() {
+            MinissTimeoutInnerProj::Timed { inner } => match inner.poll(cx) {
+                Poll::Ready(Ok(Ok(response))) => Poll::Ready(Ok(response)),
+                Poll::Ready(Ok(Err(inner_err))) => {
+                    Poll::Ready(Err(MinissTimeoutError::Inner(inner_err)))
+                }
+                Poll::Ready(Err(_timeout_err)) => Poll::Ready(Err(MinissTimeoutError::Timeout)),
+                Poll::Pending => Poll::Pending,
+            },
+            MinissTimeoutInnerProj::Direct { inner } => match inner.poll(cx) {
+                Poll::Ready(Ok(response)) => Poll::Ready(Ok(response)),
+                Poll::Ready(Err(inner_err)) => {
+                    Poll::Ready(Err(MinissTimeoutError::Inner(inner_err)))
+                }
+                Poll::Pending => Poll::Pending,
+            },
         }
     }
 }
@@ -1122,9 +1229,15 @@ where
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
-        MinissTimeoutFuture {
-            inner: crate::timer::Timeout::new(self.inner.call(req), self.timeout),
-        }
+        let inner = match self.timeout {
+            Some(timeout) => MinissTimeoutInner::Timed {
+                inner: crate::timer::Timeout::new(self.inner.call(req), timeout),
+            },
+            None => MinissTimeoutInner::Direct {
+                inner: self.inner.call(req),
+            },
+        };
+        MinissTimeoutFuture { inner }
     }
 }
 
@@ -1437,6 +1550,16 @@ where
     type Future = ShardConcurrencyFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // `usize::MAX` is the facade's "unlimited" configuration: bypass the
+        // permit machinery entirely (no shard-local registry access, no
+        // waiter bookkeeping, no permit state).
+        if self.max == usize::MAX {
+            return self
+                .inner
+                .as_mut()
+                .expect("service already consumed")
+                .poll_ready(cx);
+        }
         if !self.has_permit {
             let acquired = self.state.with_mut(|state| {
                 let cur = state.current.get();
@@ -1473,6 +1596,17 @@ where
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
+        if self.max == usize::MAX {
+            let inner_fut = self
+                .inner
+                .as_mut()
+                .expect("service already consumed")
+                .call(req);
+            return ShardConcurrencyFuture {
+                inner: inner_fut,
+                guard: None,
+            };
+        }
         assert!(
             self.has_permit,
             "ShardConcurrencyLimit::poll_ready must be called and return Ready before call"
@@ -1512,6 +1646,18 @@ impl ShardConcurrencyLimitLayer {
         assert!(max > 0, "max concurrency must be greater than zero");
         Self {
             max,
+            state: ShardLocal::new(ShardLimitState::default()),
+        }
+    }
+
+    /// An unlimited layer: requests bypass the limiter entirely (no permit
+    /// state, no registry access on the request path). This is what the
+    /// facade uses when no concurrency limit is configured.
+    pub fn unlimited() -> Self {
+        // The registry entry is unused on the request path; it exists only
+        // so `Layer::layer` can hand [`ShardConcurrencyLimit`] a state handle.
+        Self {
+            max: usize::MAX,
             state: ShardLocal::new(ShardLimitState::default()),
         }
     }

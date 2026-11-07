@@ -35,8 +35,16 @@ where
             return;
         }
         // Not on a worker shard (hyper driven from `block_on` on the main
-        // thread): the cross-core path is the only option there.
-        if let Err(e) = self.runtime.spawn(fut) {
+        // thread, or from a foreign runtime such as Tokio): `spawn` would
+        // block the caller for up to 1s waiting for the admission ack —
+        // fatal on a foreign runtime thread. `spawn_detached` keeps the
+        // bounded-inbox backpressure (queue-full still sheds load) without
+        // the blocking wait.
+        //
+        // Architecture audit: no shared state, locks, atomics, runtime
+        // creation, blocking calls, or unbounded queues added; this swaps a
+        // blocking cross-core dispatch for the existing non-blocking one.
+        if let Err(e) = self.runtime.spawn_detached(fut) {
             tracing::warn!(
                 error = %e,
                 "hyper background task spawn failed; shedding load"

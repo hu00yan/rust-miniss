@@ -3756,10 +3756,26 @@ impl MultiCoreRuntime {
     }
 
     /// Block on a future using the runtime
+    ///
+    /// Control-plane helper only: the future is driven on the calling thread
+    /// with **no reactor and no timer**, so any shard I/O it attempts panics
+    /// ("I/O operation attempted outside of a miniss runtime thread"). Panics
+    /// when called from a worker shard thread: blocking the shard event loop
+    /// would stall every task on that shard, and any I/O-dependent future
+    /// polled by `block_on` could then never complete (permanent deadlock).
+    /// Spawn shard work with [`MultiCoreRuntime::spawn_on`] / `spawn_local`
+    /// instead and await its result from the control plane.
     pub fn block_on<F>(&self, future: F) -> F::Output
     where
         F: Future,
     {
+        if current_core_id().is_some() {
+            panic!(
+                "MultiCoreRuntime::block_on called from a worker shard thread; \
+                 blocking the shard event loop deadlocks I/O-dependent futures. \
+                 Use spawn_local/spawn_on for shard tasks instead."
+            );
+        }
         // This compatibility helper must not construct a second runtime.
         // Callers needing shard I/O should use spawn_on/spawn_local instead.
         futures::executor::block_on(future) // arch-audit: allow control-plane compatibility wrapper

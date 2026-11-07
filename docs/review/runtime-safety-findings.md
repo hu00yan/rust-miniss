@@ -644,3 +644,22 @@ are not silently mixed into the implementation batch.
     serializing the guard across the binary), and is out of scope here.
     Both tests are green single-threaded; do not weaken the guard's
     assertion or raise the timeout to mask this.
+
+50. **QUIC real-leg termination snapshot retains timers on macOS/kqueue**
+    (found 2026-11-07 during the `fix/grpc-shutdown-evidence` branch's
+    `just check` run; reproduced on clean `main` (695e00b) with the branch's
+    src changes stashed — pre-existing, not introduced by that branch, and
+    that branch does not touch QUIC paths). Test:
+    `quic_lifecycle_props::real_flavor_schedule_integrity_and_quiescence`
+    (`tests/quic_lifecycle_props.rs:884`, `--test-threads=1`); assertion
+    "quic props real leg: non-zero snapshot" fires with residual
+    `timer_count: 1` (sometimes 2) in `CoreTerminationSnapshot` while every
+    lease/pending-op counter is perfectly balanced (acquired == released).
+    Deterministic across ≥9 consecutive runs on macOS/kqueue; not exercised
+    by Tier 1. Suspected direction (unverified): a quinn driver or keep-alive
+    timer registered through the miniss timer wheel whose owner is dropped
+    during force-escalated shutdown without a wheel `cancel`, or a wheel
+    entry whose cancellation is skipped on the quiescence path. Recorded per
+    the findings contract: do not weaken the zero-snapshot assertion to get
+    green; fix belongs to the QUIC driver shutdown path or the timer-wheel
+    cancel accounting.
