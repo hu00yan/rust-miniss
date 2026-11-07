@@ -14,6 +14,8 @@
 | 6 | **Metrics are per-shard counters, aggregated periodically outside the hot path.** No global atomic counter incremented on every request. | Per-shard counters avoid cache line bouncing. Aggregation is a background task. |
 | 7 | **Every worker owns its accept loop or receives connections through an explicit dispatcher.** Document which model is used (SO_REUSEPORT kernel dispatch or explicit shard dispatcher). | Connection ownership determines shard affinity. |
 | 8 | **Every change must include an architecture audit explaining whether it added shared state, locks, atomics, runtime creation, blocking calls, or cross-core traffic.** | Audit trail prevents silent erosion of the architecture. |
+| 9 | **Shard-affine resources must route cross-thread cleanup to the owner.** A resource whose state lives on one shard (timer entry, I/O token, registry slot, permit, tracked task) may not silently skip its cleanup when dropped off the owning thread: the drop must either complete in place (owner thread), or route to the owner via the unified affine-release mechanism (bounded owner message + quarantine + terminal confirmation; direction sanctioned in `docs/DECISION_LOG.md` 2026-11-07 lease-generalization entry). Routing failure must be observable (ledger/counter/log). | Silent cleanup abandonment leaks permanently and invisibly (findings #50, S6). Same philosophy as MUST #8: a swallowed cleanup failure means the lifecycle design is wrong. |
+| 10 | **Every public semantic promise needs a failing test pin and a semantics mapping.** Each public API promise must have a named test that FAILS (not hangs/times out) if the promise is removed; a promise that cannot be pinned that way is rejected at design time, not at test time. Async facade methods must document a semantics mapping table (source semantics → miniss semantics → blocking/wait difference → pinning test name). | Mutation experiments proved behavior tests do not pin contracts (M2 survived 29 tests); `serve()` never returning survived because its semantics made the test unwritable (C3). |
 
 ## MUST NOT
 
@@ -27,6 +29,8 @@
 | 6 | No global queue without explicit justification in `ARCHITECTURE_EXCEPTIONS.md`. | A global queue in data plane is equivalent to giving up thread-per-core. |
 | 7 | No blocking syscall in async context (e.g. `std::fs::read`, `std::net::TcpStream::connect`). | Blocking a worker thread stalls all tasks on that shard. |
 | 8 | If a compile error seems to require `Arc<Mutex<T>>`, **stop and propose a shard-local design instead**. | This is a signal that state ownership is wrong, not that a lock is needed. |
+| 9 | No resolving flakes by re-running ("rerun until green"). A flaky finding must be converted: isolate the mechanism → write a single-run deterministic mechanism probe → fix → keep the probe as a permanent regression pin. | Nondeterministic evidence hides deterministic bugs (findings #50 failed 9/9 yet was filed as load-sensitive). |
+| 10 | No unplanned emergent concepts in a diff without registration. Every new type, channel, sentinel constant, or protocol introduced by a change that the task did not plan must be flagged in review with a necessity argument — absorbed into an existing abstraction, deepened into a design item, or removed. | Unregistered emergent mechanisms accrete into parallel half-built systems (e.g. `CancelIoToken` shipped with a consumer and no producer; three coexisting lifecycle channels). |
 
 ---
 
@@ -162,6 +166,15 @@ cargo-mutants，`--file src/quic.rs --file src/multicore.rs`，`--timeout 60`
 - When a test times out, record the exact test and backend in
   `docs/review/runtime-safety-findings.md`; do not increase the timeout merely
   to make the suite green.
+- **Flake disposition (MUST NOT #9)**: a flaky failure is a work item, not
+  noise. Isolate the mechanism, write a deterministic single-run probe (see
+  `tests/timer_residual_probe.rs` as the reference shape), fix, and keep the
+  probe. Findings recorded in `runtime-safety-findings.md` without a
+  disposition (fixed / won't-fix with rationale / superseded) are open items,
+  not archives — the review pass re-surfaces them.
+- **Emergent concept audit (MUST NOT #10)**: the adversarial review mode must
+  answer "what unplanned types/channels/constants did this diff introduce,
+  and who asked for them" for every diff.
 - Before handoff, inspect and stop any process started by the current task and
   remove only task-owned temporary output. Do not leave benchmark servers or
   clients running in the workspace.
@@ -182,6 +195,30 @@ cargo-mutants，`--file src/quic.rs --file src/multicore.rs`，`--timeout 60`
 6. `test-full` 重定位为 Tier 3 周期入口，别名 `nightly`。
 7. `arch-audit` 扫描目录修正：`bench/`（非 `benches/`）并补 `examples/`。
 8. `review` 收拢单入口，标准/对抗为其两个模式。
+
+## 修订注记（2026-11-07，业主批准的合同增量）
+
+1. **MUST #9（affine 生命周期路由）**：shard-affine 资源跨线程 Drop 必须路由
+   回 owner 或就地完成，路由失败必须可观测；统一机制方向为 lease.rs 四不变量
+   （线性所有权 / 放弃≠释放（隔离区）/ 代际身份 / 账本闭环）+ 第五件套
+   （跨线程放弃路由），决策记录见 `docs/DECISION_LOG.md` 2026-11-07
+   lease 泛化条目。触发证据：findings #50（timer 跨线程 drop 静默弃权）、S6
+   （ShardLocal 只增不删 / permit 静默跳过）。
+2. **MUST #10（承诺-pin 映射与语义映射表）**：公开语义承诺必须有名指测试 pin
+   （承诺移除时失败而非挂死）；异步门面方法必须附语义映射表。触发证据：变异
+   实验存活（M1/M2）、`serve()` 永不返回因其语义导致测试不可写（C3）。
+3. **MUST NOT #9（flake 处置）**：禁止"多跑几次绿"；flake → 机制探针 → 修复 →
+   探针留驻。参考形状 `tests/timer_residual_probe.rs`。业主裁定原话：
+   "不要依赖多次跑"。
+4. **MUST NOT #10（涌现概念审计）**：diff 中计划外的新类型/通道/哨兵常量必须
+   在 review 登记 + 必要性论证，否则吸收进既有抽象、立项深化、或移除。
+   业主裁定原话："注意所有未经规划冒出来的新概念新结构，反思背后逻辑的必要性；
+   有必要回头深看设计，没必要就干掉"。
+5. 遗留审计清单（由本批涌现审计产生，后续批次处置）：`CoreMessage::CancelIoToken`
+   （消费端无发送点的半成品——由统一机制替代或接线）、`IoRetirementMailbox`
+   （与 core inbox 平行的第二通道——并入统一 OwnerMailbox 后由账本数据决定去留）、
+   每核三重唤醒（unpark/notify/eventfd——登记为单一概念）、
+   `ShardConcurrencyLimitLayer::unlimited()` 的 `usize::MAX` 哨兵（改 `Option<usize>`）。
 
 ---
 

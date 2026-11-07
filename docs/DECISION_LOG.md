@@ -511,3 +511,41 @@ miniss-native sync 模块）。
 **推翻条件：** 若 inbox 满导致 cancel 丢失频率可观（自然到期兜底延迟快照
 收敛），为 cancel 消息单独开更高容量的 bounded 通道；若未来 timer wheel
 迁移为跨线程安全结构，撤除整条路由。
+
+## 2026-11-07 生命周期安全统一方向：lease.rs 四不变量 + 跨线程放弃路由
+
+**选择了什么：**
+1. **以 lease.rs 的思想（非代码形状）作为全生命周期安全的统一机制**：四不变量
+   已在生产验证（线性 typestate / 放弃≠释放（隔离区）/ 代际身份 / 账本闭环），
+   泛化的缺口是**第五件套：跨线程放弃路由**——现有隔离区是 thread-local，
+   假设放弃发生在 owner 线程；finding #50 暴露非 owner 线程 Drop 无路可走。
+   统一机制 = 泛型 ShardQuarantine + 统一 OwnerMailbox（bounded）+ 全资源账本，
+   quiescence 不变量只有一条：shutdown 时所有账本 acquired-released == 0。
+2. **形状按资源分类**：descriptor/buffer 保留 full typestate；timer 不套
+   typestate（相位用户不可见、误序非 bug 类，`Option<timer_id>` 内部状态机已够）；
+   gRPC worker/conn 采用 supervised-lease（drain = 全部 child lease Returned），
+   取代 DoneGuard/drain_tx/drain_rx 三层手工编排；ShardLocal entry 与限流 permit
+   获得 lease 记账 + owner 路由。
+3. **吸收映射**：`CancelIoToken`（无发送点半成品）被 `LeaseAbandoned` 替代或删除；
+   `IoRetirementMailbox` 并入统一 OwnerMailbox 后按账本数据决定是否保留独立通道；
+   本批新引入的 `CoreMessage::CancelTimer`/`TimerCancelOutbox`/enter 第 4 参是
+   同一概念的第三个实例，统一机制落地时一并吸收，避免三通道固化。
+4. **合同增量落地**（业主批准）：AGENTS.md MUST #9/#10、MUST NOT #9/#10 及
+   修订注记 2026-11-07；涌现概念审计进入对抗 review 必答项。
+
+**拒绝了什么：**
+- Arc<Mutex> 式共享清理上下文 / 全局资源注册表（违反合同第一性）。
+- 对 timer/task 硬套 typestate（相位不可见 → 编译期收益为零，API 摩擦为实）。
+- 把"多跑几次绿"制度化；把涌现概念默认保留（默认默认是移除，论证才保留）。
+
+**证据：** #50 修复的探针链（单次 RED → 修复 → 3/3 GREEN，`tests/
+timer_residual_probe.rs`）；S6/P6 的五个不一致实例；变异实验存活（M1/M2）；
+`CancelIoToken` 零发送点审计；`RuntimeContextGuard::enter` 已因此三改签名。
+
+**推翻条件：**
+- 若统一 OwnerMailbox 的单通道在压测下成为 timer/IO 放弃的吞吐瓶颈，恢复
+  独立保留通道（IoRetirementMailbox 形状）但纳入同一账本与同一合同条款。
+- 若 supervised-lease 在 gRPC 编排外的场景（QUIC driver、spawn 族）出现
+  记账开销可观，child 追踪退化为 opt-in 层。
+- 若 typestate 在新资源上被证明有编译期收益（误序成为真实 bug 类），按
+  descriptor 先例逐类引入。
