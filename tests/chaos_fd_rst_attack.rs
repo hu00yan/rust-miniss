@@ -24,8 +24,9 @@ use futures::future;
 use rust_miniss::buffer::Buffer;
 use rust_miniss::cpu::with_io_state;
 use rust_miniss::lease::{
-    confirm_all_terminal, premature_reclaims_detected, purge_quarantine_for_test,
-    quarantined_descriptor_count, reclaim_descriptor_quarantine, DescriptorLease,
+    confirm_all_terminal, drain_descriptor_quarantine, premature_reclaims_detected,
+    purge_quarantine_for_test, quarantined_descriptor_count, reclaim_descriptor_quarantine,
+    DescriptorLease,
 };
 use rust_miniss::net::AsyncTcpListener;
 use rust_miniss::timer::timeout;
@@ -512,8 +513,18 @@ fn test_descriptor_quarantine_prevents_fd_aliasing() {
         "quarantined descriptor must stay open"
     );
 
-    // Premature reclaim is rejected:
+    // Premature reclaim is rejected. The premature-attempt counter belongs
+    // to the explicit observability drain: routine event-loop reclamation
+    // (2026-11-07 wiring) keeps unconfirmed entries silently. See
+    // DECISION_LOG 2026-11-07.
     assert_eq!(reclaim_descriptor_quarantine(), 0);
+    let premature_drained = drain_descriptor_quarantine();
+    assert_eq!(
+        premature_drained.len(),
+        0,
+        "Unconfirmed descriptors are never released by the drain probe"
+    );
+    assert_eq!(quarantined_descriptor_count(), 1);
     assert!(premature_reclaims_detected() > 0);
 
     // Attempt to hijack raw_read_fd by creating 128 new pipes

@@ -142,7 +142,13 @@ fn test_attack1_unpolled_drop_rent_buffers_and_leases() {
                     "Submitted lease drop must enter shard quarantine"
                 );
 
-                // Attempting premature reclaim before terminal CQE must fail and register
+                // Attempting premature reclaim before terminal CQE must fail
+                // and keep the entry quarantined. The premature-attempt
+                // counter belongs to the explicit observability drain: the
+                // routine event-loop reclamation runs on every completion
+                // boundary by design (2026-11-07 wiring) and keeps
+                // unconfirmed entries silently instead of counting them.
+                // See DECISION_LOG 2026-11-07.
                 let initial_premature = premature_reclaims_detected();
                 let reclaimed = reclaim_buffer_quarantine();
                 assert_eq!(
@@ -150,14 +156,25 @@ fn test_attack1_unpolled_drop_rent_buffers_and_leases() {
                     "Premature reclaim before terminal completion must return 0"
                 );
                 assert_eq!(
+                    quarantined_buffer_count(),
+                    1,
+                    "Buffer must remain quarantined"
+                );
+                let premature_drained = drain_buffer_quarantine();
+                assert_eq!(
+                    premature_drained.len(),
+                    0,
+                    "Unconfirmed entries are never released by the drain probe"
+                );
+                assert_eq!(
                     premature_reclaims_detected(),
                     initial_premature + 1,
-                    "Premature reclaim counter must increment"
+                    "Observability drain must register the premature attempt"
                 );
                 assert_eq!(
                     quarantined_buffer_count(),
                     1,
-                    "Buffer must remain quarantined"
+                    "Buffer must remain quarantined after the drain probe"
                 );
 
                 // Once terminal confirmed (e.g. driver shutdown/CQE drain), buffer reclaims cleanly

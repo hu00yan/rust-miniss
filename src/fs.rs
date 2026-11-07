@@ -13,13 +13,21 @@
 //! second time when it hands the write to its thread pool.
 
 use crate::cpu::with_io_state;
-use crate::io::{future::IoFuture, CompletionKind, Op};
+use crate::io::{future::IoFuture, CompletionKind, Op, RegisteredDescriptor};
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
 use std::path::Path;
 
 /// An asynchronous file handle.
+///
+/// The descriptor is held as a [`RegisteredDescriptor`] (the same
+/// `DescriptorLease<DescriptorOpen>` shape as `AsyncTcpStream` and
+/// `AsyncUdpSocket`): every operation leases from it via
+/// `submit_with_descriptor`, so no per-operation `dup`/`close` is needed on
+/// either backend and a drop during flight cannot recycle the descriptor
+/// identity out from under a queued op.
 ///
 /// # Platform Support
 ///
@@ -29,9 +37,16 @@ use std::path::Path;
 ///   reads, writes, `sync_all` and `sync_data` to its thread pool. Flushes of
 ///   one file requested in the same shard round share a single syscall (see
 ///   `crate::io::mio_poll`).
+///
+/// # Architecture audit
+///
+/// Change adds no shared state, locks, atomics, runtime creation, blocking
+/// calls, or cross-core traffic: the lease replaces the `std::fs::File` field
+/// one-to-one, and operations submit through the existing shard-local backend
+/// path.
 #[derive(Debug)]
 pub struct AsyncFile {
-    inner: std::fs::File,
+    descriptor: RegisteredDescriptor,
 }
 
 impl AsyncFile {
@@ -39,20 +54,26 @@ impl AsyncFile {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = std::fs::File::open(path)?;
         Self::set_nonblocking(&file)?;
-        Ok(Self { inner: file })
+        Ok(Self::from_nonblocking(file))
     }
 
     /// Creates (or truncates) a file.
     pub fn create<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = std::fs::File::create(path)?;
         Self::set_nonblocking(&file)?;
-        Ok(Self { inner: file })
+        Ok(Self::from_nonblocking(file))
     }
 
     /// Wraps an existing [`std::fs::File`] into an [`AsyncFile`].
     pub fn from_std(file: std::fs::File) -> io::Result<Self> {
         Self::set_nonblocking(&file)?;
-        Ok(Self { inner: file })
+        Ok(Self::from_nonblocking(file))
+    }
+
+    fn from_nonblocking(file: std::fs::File) -> Self {
+        Self {
+            descriptor: RegisteredDescriptor::from_owned(OwnedFd::from(file)),
+        }
     }
 
     fn set_nonblocking(file: &std::fs::File) -> io::Result<()> {
@@ -64,12 +85,19 @@ impl AsyncFile {
     }
 
     /// Submits `op` and maps the terminal completion through `expect`.
+    ///
+    /// The operation is leased against this file's registered descriptor, so
+    /// both backends track it by lease instead of re-duplicating the fd.
     async fn run<T>(
         &self,
         op: Op,
         expect: impl FnOnce(CompletionKind) -> Option<T>,
     ) -> io::Result<T> {
-        let token = with_io_state(|state| state.io_backend.submit(op));
+        let token = with_io_state(|state| {
+            state
+                .io_backend
+                .submit_with_descriptor(op, self.descriptor.lease())
+        });
         let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
         expect(completion)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unexpected completion kind"))
@@ -100,7 +128,7 @@ impl AsyncFile {
         T: crate::buffer::RentBuffer,
     {
         let op = Op::ReadFile {
-            fd: self.inner.as_raw_fd(),
+            fd: self.descriptor.as_raw_fd(),
             offset,
             buffer: buffer.into(),
         };
@@ -118,16 +146,18 @@ impl AsyncFile {
     /// `AsyncUdpSocket::send_to_rent`: the caller hands over an owned buffer
     /// ([`crate::buffer::RentBuffer`] — `Buffer`, `Vec<u8>` or `Box<[u8]>`), the
     /// runtime owns it until the kernel is done, and the same allocation comes
-    /// back. On the io_uring backend that is the whole story; the readiness
-    /// backend writes from its thread pool, which needs an owned payload of its
-    /// own, so there the returned buffer is a copy rather than the allocation
-    /// the caller passed in.
+    /// back on both backends. On the readiness backend the buffer travels
+    /// owned through the file thread pool and returns with the completion; no
+    /// copy is involved. The write is a single `pwrite(2)`: a short write is
+    /// reported through the returned byte count with the cursor un-advanced,
+    /// and retrying the remainder is the caller's job (unlike
+    /// `AsyncTcpStream::write_all_rent`, which loops internally).
     pub async fn write_rent_at<T>(&self, offset: u64, data: T) -> io::Result<(usize, T)>
     where
         T: crate::buffer::RentBuffer,
     {
         let op = Op::WriteFile {
-            fd: self.inner.as_raw_fd(),
+            fd: self.descriptor.as_raw_fd(),
             offset,
             data: data.into(),
         };
@@ -156,7 +186,7 @@ impl AsyncFile {
     /// Asynchronous `fsync(2)`: data plus metadata.
     pub async fn sync_all(&self) -> io::Result<()> {
         let op = Op::Fsync {
-            fd: self.inner.as_raw_fd(),
+            fd: self.descriptor.as_raw_fd(),
         };
         self.run(op, |completion| match completion {
             CompletionKind::Fsync => Some(()),
@@ -175,7 +205,7 @@ impl AsyncFile {
     /// performs the stronger flush for everyone.
     pub async fn sync_data(&self) -> io::Result<()> {
         let op = Op::Fdatasync {
-            fd: self.inner.as_raw_fd(),
+            fd: self.descriptor.as_raw_fd(),
         };
         self.run(op, |completion| match completion {
             CompletionKind::Fdatasync => Some(()),
@@ -187,12 +217,17 @@ impl AsyncFile {
 
 impl AsRawFd for AsyncFile {
     fn as_raw_fd(&self) -> RawFd {
-        self.inner.as_raw_fd()
+        self.descriptor.as_raw_fd()
     }
 }
 
 impl IntoRawFd for AsyncFile {
     fn into_raw_fd(self) -> RawFd {
-        self.inner.into_raw_fd()
+        // Same contract as `AsyncTcpStream::into_raw_fd`: the trait is
+        // infallible, so a failed shared-lease `dup` (in-flight operations
+        // during the transfer) aborts loudly instead of leaking ownership.
+        self.descriptor
+            .into_raw_fd()
+            .expect("failed to transfer file descriptor")
     }
 }

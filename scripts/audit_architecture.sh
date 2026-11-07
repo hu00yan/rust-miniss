@@ -218,6 +218,46 @@ for pattern in "${SRC_ONLY_PATTERNS[@]}"; do
     done
 done
 
+# ─── Descriptor Lease Dup Containment ───────────────────────────
+# `DescriptorLease::acquire` duplicates an fd (libc::dup). Since the Scheme C
+# lease unification, every shard-local resource (socket, file, listener) owns
+# a `DescriptorLease<DescriptorOpen>` and submits operations through
+# `submit_with_descriptor`, so per-operation `dup`/`close` is a fallback for
+# raw-fd callers only. A new call site outside this allowlist means a hot
+# path silently started paying two syscalls per op — justify it or lease from
+# the owning resource instead.
+echo "--- Descriptor Lease Dup Containment ---"
+ACQUIRE_ALLOWLIST=(
+    "src/lease.rs"
+    "src/io/mod.rs"
+    "src/io/mio_poll.rs"
+    "src/io/uring.rs"
+)
+for dir in "${SRC_SCAN_DIRS[@]}"; do
+    if [ -d "$dir" ]; then
+        results=$(search_pattern "DescriptorLease::acquire" "$dir")
+        while IFS= read -r match; do
+            [ -z "$match" ] && continue
+            file="${match%%:*}"
+            allowed=0
+            for allow in "${ACQUIRE_ALLOWLIST[@]}"; do
+                if [ "$file" = "$allow" ]; then
+                    allowed=1
+                    break
+                fi
+            done
+            if [ "$allowed" -eq 0 ]; then
+                echo "HARD FAIL: 'DescriptorLease::acquire' outside the dup-containment allowlist"
+                echo "$match"
+                echo "  Lease from the owning resource (submit_with_descriptor) or"
+                echo "  add the site to ACQUIRE_ALLOWLIST with a justification."
+                echo ""
+                hard_fail=1
+            fi
+        done <<< "$results"
+    fi
+done
+
 # ─── Needs Justification ────────────────────────────────────────
 echo "--- Needs Justification Patterns ---"
 for pattern in "${NEEDS_JUSTIFICATION_PATTERNS[@]}"; do

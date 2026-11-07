@@ -200,6 +200,24 @@ impl Buffer {
         self.max_publish_len
     }
 
+    /// Length the kernel may fill on a read into this buffer.
+    ///
+    /// This is the single cross-backend contract for read sizing: the
+    /// requested publish length when one was set (`new_uninitialized`,
+    /// `new_zeroed`, `from_slice`), otherwise the full usable capacity for a
+    /// cleared buffer. Both the length handed to the kernel (SQE, `read(2)`
+    /// slice) and the completion-time publish check must use this value, so
+    /// io_uring and the readiness backend accept exactly the same reads for
+    /// the same buffer.
+    #[inline]
+    pub(crate) fn read_window(&self) -> usize {
+        if self.max_publish_len > 0 {
+            self.max_publish_len.min(self.capacity())
+        } else {
+            self.capacity()
+        }
+    }
+
     /// Returns whether the buffer contains no bytes.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -242,12 +260,7 @@ impl Buffer {
     // compile that backend, but keep the containment API available to it.
     #[allow(dead_code)]
     pub(crate) fn prepare_for_safe_read(&mut self) {
-        let capacity = self.capacity();
-        let target_len = if self.max_publish_len > 0 {
-            self.max_publish_len.min(capacity)
-        } else {
-            capacity
-        };
+        let target_len = self.read_window();
         self.inner.resize(self.offset + target_len, 0);
         self.max_publish_len = target_len;
     }
@@ -255,18 +268,24 @@ impl Buffer {
     /// Publishes bytes written by a kernel read into this buffer.
     ///
     /// Returns `false` and leaves the logical length unchanged when `len`
-    /// exceeds the allocation capacity or the requested initial read length.
-    /// Callers must only use this after the kernel or a safe read API has
-    /// initialized the reported range.
-    // Only fallback backend builds call this outside unit tests.
-    #[allow(dead_code)]
+    /// exceeds the read window that was in effect when the operation was
+    /// queued (see [`Self::read_window`]). Callers must only use this after
+    /// the kernel or a safe read API has initialized the reported range.
+    // Called by both backends' completion paths and unit tests.
     pub(crate) fn publish_read_len(&mut self, len: usize) -> bool {
-        if len > self.max_publish_len || len > self.capacity() {
+        if len > self.read_window() {
             return false;
         }
         // SAFETY: the caller contract above ensures the newly exposed range
-        // was initialized; the capacity bound was checked immediately above.
+        // was initialized; the window bound was checked immediately above.
         unsafe { self.inner.set_len(self.offset + len) };
+        // A cleared buffer (max_publish_len == 0) reads from its full
+        // capacity window: promoting the first short read's size into the
+        // publish ceiling would lock every later read on this buffer to that
+        // size, so the bound is only raised when the caller set one.
+        if self.max_publish_len > 0 {
+            self.max_publish_len = self.max_publish_len.max(len);
+        }
         true
     }
 
@@ -295,7 +314,14 @@ impl Buffer {
     /// range from the old length to `len` has been initialized before it is read.
     pub unsafe fn set_len(&mut self, len: usize) {
         self.inner.set_len(self.offset + len);
-        self.max_publish_len = self.max_publish_len.max(len);
+        // Same protection as `publish_read_len`: publishing into an unbounded
+        // (max_publish_len == 0) buffer must not promote this length into the
+        // publish ceiling, or a later read on the reused buffer locks to this
+        // size. Current callers (the Readv completion path) pass fixed-size
+        // chunks with the bound already set, so behavior there is unchanged.
+        if self.max_publish_len > 0 {
+            self.max_publish_len = self.max_publish_len.max(len);
+        }
     }
 
     /// Consumes the buffer and recycles its storage back into the pool if
@@ -558,5 +584,82 @@ mod tests {
         let zeroed = Buffer::new_zeroed(16);
         assert_eq!(zeroed.len(), 16);
         assert!(zeroed.as_ref().iter().all(|byte| *byte == 0));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Read-window contract (cross-backend unification, 2026-11-07). Both
+    // backends size the kernel fill and the completion publish by
+    // `read_window()`; these probes pin the pure-CPU half of that contract.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// VERDICT: FIXED (read-window unification).
+    ///
+    /// A cleared buffer reads from empty, so its window is the usable
+    /// capacity — not zero. Before the unification the readiness backend
+    /// computed `min(max_publish_len=0, capacity) = 0` and a read after
+    /// `clear()` falsely reported EOF.
+    #[test]
+    fn read_window_for_cleared_buffer_is_capacity() {
+        let mut buffer = Buffer::new_zeroed(16);
+        buffer.clear();
+        assert_eq!(buffer.read_window(), 16);
+        assert!(buffer.publish_read_len(16));
+        assert_eq!(buffer.len(), 16);
+    }
+
+    /// VERDICT: FIXED.
+    ///
+    /// A pooled oversized allocation handed to a small `new_uninitialized`
+    /// request reads and publishes only the requested size on every backend —
+    /// this is the contract the io_uring prep used to violate by handing the
+    /// kernel the raw capacity.
+    #[test]
+    fn read_window_is_bounded_by_the_requested_publish_len() {
+        drop(Buffer::with_capacity(4096));
+        let mut buffer = Buffer::new_uninitialized(8);
+        assert_eq!(buffer.capacity(), 4096);
+        assert_eq!(buffer.read_window(), 8);
+        assert!(!buffer.publish_read_len(9));
+        assert!(buffer.publish_read_len(8));
+    }
+
+    /// `from_slice` semantics carry over: the slice length is the publish
+    /// ceiling even when pooled spare capacity exists.
+    #[test]
+    fn read_window_for_from_slice_is_the_slice_len() {
+        drop(Buffer::with_capacity(1024));
+        let buffer = Buffer::from_slice(b"abcd");
+        assert_eq!(buffer.read_window(), 4);
+    }
+
+    /// VERDICT: FIXED (window-lock regression caught in review of the
+    /// read-window unification).
+    ///
+    /// A cleared buffer that takes a short read must keep its full capacity
+    /// window: publishing into an unbounded (max_publish_len == 0) buffer
+    /// must not promote the short read's size into the publish ceiling, or
+    /// streaming reads on a reused buffer lock to the first short read.
+    #[test]
+    fn short_read_does_not_lock_a_cleared_buffers_window() {
+        let mut buffer = Buffer::new_zeroed(4096);
+        buffer.clear();
+        assert!(buffer.publish_read_len(64));
+        assert_eq!(buffer.len(), 64);
+        assert_eq!(buffer.read_window(), 4096);
+        buffer.advance(64);
+        assert_eq!(buffer.read_window(), 4096 - 64);
+    }
+
+    /// `set_len` shares `publish_read_len`'s ceiling discipline: an unbounded
+    /// buffer stays unbounded after a publish, so a later read keeps the full
+    /// capacity window.
+    #[test]
+    fn set_len_does_not_lock_an_unbounded_buffers_window() {
+        let mut buffer = Buffer::new_zeroed(2048);
+        buffer.clear();
+        // SAFETY: 64 <= capacity, and this test touches no uninitialized
+        // byte beyond the freshly zeroed contents.
+        unsafe { buffer.set_len(64) };
+        assert_eq!(buffer.read_window(), 2048);
     }
 }

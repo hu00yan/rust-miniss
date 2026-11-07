@@ -92,10 +92,18 @@ thread_local! {
     static SHARD_BUFFER_QUARANTINE: RefCell<Vec<QuarantinedBufferEntry>> = const { RefCell::new(Vec::new()) };
     static SHARD_DESCRIPTOR_QUARANTINE: RefCell<Vec<QuarantinedDescriptorEntry>> = const { RefCell::new(Vec::new()) };
     static PREMATURE_RECLAIM_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    // Per-pool emptiness fast flags, maintained by the quarantine insert and
+    // drain paths. `confirm_terminal_token` runs at every I/O slot release —
+    // with an empty quarantine the flags keep that hot path to two thread-
+    // local boolean loads instead of two `RefCell::borrow_mut` scans.
+    // Architecture audit: shard-local `Cell<bool>`, no locks/atomics/cross-core.
+    static BUFFER_QUARANTINE_NON_EMPTY: Cell<bool> = const { Cell::new(false) };
+    static DESCRIPTOR_QUARANTINE_NON_EMPTY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Adds a buffer to the shard-local quarantine pool without token binding.
 pub fn quarantine_buffer(buf: Buffer) {
+    BUFFER_QUARANTINE_NON_EMPTY.set(true);
     SHARD_BUFFER_QUARANTINE.with(|q| {
         q.borrow_mut().push(QuarantinedBufferEntry {
             buffer: buf,
@@ -107,6 +115,7 @@ pub fn quarantine_buffer(buf: Buffer) {
 
 /// Adds a buffer to the shard-local quarantine pool bound to `token`.
 pub fn quarantine_buffer_with_token(buf: Buffer, token: IoToken) {
+    BUFFER_QUARANTINE_NON_EMPTY.set(true);
     SHARD_BUFFER_QUARANTINE.with(|q| {
         q.borrow_mut().push(QuarantinedBufferEntry {
             buffer: buf,
@@ -118,20 +127,24 @@ pub fn quarantine_buffer_with_token(buf: Buffer, token: IoToken) {
 
 /// Marks any quarantined entries associated with `token` as terminal confirmed.
 pub fn confirm_terminal_token(token: IoToken) {
-    SHARD_BUFFER_QUARANTINE.with(|q| {
-        for entry in q.borrow_mut().iter_mut() {
-            if entry.token == Some(token) {
-                entry.terminal_confirmed = true;
+    if BUFFER_QUARANTINE_NON_EMPTY.get() {
+        SHARD_BUFFER_QUARANTINE.with(|q| {
+            for entry in q.borrow_mut().iter_mut() {
+                if entry.token == Some(token) {
+                    entry.terminal_confirmed = true;
+                }
             }
-        }
-    });
-    SHARD_DESCRIPTOR_QUARANTINE.with(|q| {
-        for entry in q.borrow_mut().iter_mut() {
-            if entry.token == Some(token) {
-                entry.terminal_confirmed = true;
+        });
+    }
+    if DESCRIPTOR_QUARANTINE_NON_EMPTY.get() {
+        SHARD_DESCRIPTOR_QUARANTINE.with(|q| {
+            for entry in q.borrow_mut().iter_mut() {
+                if entry.token == Some(token) {
+                    entry.terminal_confirmed = true;
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 /// Marks all currently quarantined entries as terminal confirmed (for driver shutdown/drain).
@@ -163,6 +176,8 @@ pub fn purge_quarantine_for_test() {
     SHARD_BUFFER_QUARANTINE.with(|q| q.borrow_mut().clear());
     SHARD_DESCRIPTOR_QUARANTINE.with(|q| q.borrow_mut().clear());
     PREMATURE_RECLAIM_ATTEMPTS.with(|c| c.set(0));
+    BUFFER_QUARANTINE_NON_EMPTY.set(false);
+    DESCRIPTOR_QUARANTINE_NON_EMPTY.set(false);
 }
 
 /// Drains quarantined buffers from this shard whose operations have reached terminal completion.
@@ -170,8 +185,31 @@ pub fn purge_quarantine_for_test() {
 /// Unconfirmed entries remain in quarantine. If unconfirmed entries exist,
 /// premature reclaim counter is incremented.
 pub fn drain_buffer_quarantine() -> Vec<Buffer> {
+    let (drained, unconfirmed) = drain_buffer_quarantine_inner();
+    if unconfirmed > 0 {
+        PREMATURE_RECLAIM_ATTEMPTS.with(|c| c.set(c.get() + 1));
+    }
+    drained
+}
+
+/// Shared drain core: returns `(drained, unconfirmed_count)` without touching
+/// the premature-reclaim counter. Routine reclamation runs this constantly on
+/// the event-loop boundary; only the explicit observability drain above counts
+/// unconfirmed entries as "premature".
+fn drain_buffer_quarantine_inner() -> (Vec<Buffer>, usize) {
     SHARD_BUFFER_QUARANTINE.with(|q| {
         let mut list = q.borrow_mut();
+        // Fast exit: with nothing confirmed nothing can be released. Leave the
+        // list untouched so a resident unconfirmed entry (e.g. a tokenless
+        // abandoned lease waiting for shutdown) costs zero allocation and zero
+        // restructuring per event-loop pass instead of a drain-and-rebuild.
+        if !list.iter().any(|entry| entry.terminal_confirmed) {
+            if list.is_empty() {
+                BUFFER_QUARANTINE_NON_EMPTY.set(false);
+            }
+            let unconfirmed_count = list.len();
+            return (Vec::new(), unconfirmed_count);
+        }
         let mut unconfirmed = Vec::new();
         let mut drained = Vec::new();
         for entry in list.drain(..) {
@@ -181,20 +219,28 @@ pub fn drain_buffer_quarantine() -> Vec<Buffer> {
                 unconfirmed.push(entry);
             }
         }
-        if !unconfirmed.is_empty() {
-            PREMATURE_RECLAIM_ATTEMPTS.with(|c| c.set(c.get() + 1));
-        }
+        let unconfirmed_count = unconfirmed.len();
         *list = unconfirmed;
-        drained
+        if list.is_empty() {
+            BUFFER_QUARANTINE_NON_EMPTY.set(false);
+        }
+        (drained, unconfirmed_count)
     })
 }
 
 /// Reclaims quarantined buffers on this shard whose operations have reached terminal completion,
 /// returning their underlying vectors to the thread-local [`crate::buffer::Buffer`] pool.
 ///
-/// Returns the number of buffers reclaimed. Unconfirmed entries remain quarantined.
+/// Called on event-loop boundaries (see the shard work loop); a no-op when
+/// the quarantine is empty. Unconfirmed entries remain quarantined until
+/// their token is confirmed or the driver drains at shutdown.
 pub fn reclaim_buffer_quarantine() -> usize {
-    let drained = drain_buffer_quarantine();
+    if quarantined_buffer_count() == 0 {
+        return 0;
+    }
+    let (drained, _) = drain_buffer_quarantine_inner();
+    // Dropping the drained buffers recycles their vectors into the
+    // thread-local `Buffer` pool.
     let count = drained.len();
     drop(drained);
     count
@@ -202,6 +248,7 @@ pub fn reclaim_buffer_quarantine() -> usize {
 
 /// Adds a descriptor to the shard-local quarantine pool without token binding.
 pub fn quarantine_descriptor(fd: Arc<OwnedFd>) {
+    DESCRIPTOR_QUARANTINE_NON_EMPTY.set(true);
     SHARD_DESCRIPTOR_QUARANTINE.with(|q| {
         q.borrow_mut().push(QuarantinedDescriptorEntry {
             fd,
@@ -213,6 +260,7 @@ pub fn quarantine_descriptor(fd: Arc<OwnedFd>) {
 
 /// Adds a descriptor to the shard-local quarantine pool bound to `token`.
 pub fn quarantine_descriptor_with_token(fd: Arc<OwnedFd>, token: IoToken) {
+    DESCRIPTOR_QUARANTINE_NON_EMPTY.set(true);
     SHARD_DESCRIPTOR_QUARANTINE.with(|q| {
         q.borrow_mut().push(QuarantinedDescriptorEntry {
             fd,
@@ -232,8 +280,26 @@ pub fn quarantined_descriptor_count() -> usize {
 /// Unconfirmed entries remain in quarantine. If unconfirmed entries exist,
 /// premature reclaim counter is incremented.
 pub fn drain_descriptor_quarantine() -> Vec<Arc<OwnedFd>> {
+    let (drained, unconfirmed) = drain_descriptor_quarantine_inner();
+    if unconfirmed > 0 {
+        PREMATURE_RECLAIM_ATTEMPTS.with(|c| c.set(c.get() + 1));
+    }
+    drained
+}
+
+/// Shared drain core for descriptors; see [`drain_buffer_quarantine_inner`].
+fn drain_descriptor_quarantine_inner() -> (Vec<Arc<OwnedFd>>, usize) {
     SHARD_DESCRIPTOR_QUARANTINE.with(|q| {
         let mut list = q.borrow_mut();
+        // Fast exit: same rationale as the buffer pool — an unconfirmed
+        // resident must not cost a drain-and-rebuild per event-loop pass.
+        if !list.iter().any(|entry| entry.terminal_confirmed) {
+            if list.is_empty() {
+                DESCRIPTOR_QUARANTINE_NON_EMPTY.set(false);
+            }
+            let unconfirmed_count = list.len();
+            return (Vec::new(), unconfirmed_count);
+        }
         let mut unconfirmed = Vec::new();
         let mut drained = Vec::new();
         for entry in list.drain(..) {
@@ -243,19 +309,26 @@ pub fn drain_descriptor_quarantine() -> Vec<Arc<OwnedFd>> {
                 unconfirmed.push(entry);
             }
         }
-        if !unconfirmed.is_empty() {
-            PREMATURE_RECLAIM_ATTEMPTS.with(|c| c.set(c.get() + 1));
-        }
+        let unconfirmed_count = unconfirmed.len();
         *list = unconfirmed;
-        drained
+        if list.is_empty() {
+            DESCRIPTOR_QUARANTINE_NON_EMPTY.set(false);
+        }
+        (drained, unconfirmed_count)
     })
 }
 
 /// Reclaims quarantined descriptors on this shard whose operations have reached terminal completion by dropping them.
 ///
+/// Called on event-loop boundaries; a no-op when the quarantine is empty.
 /// Returns the number of descriptors reclaimed. Unconfirmed descriptors stay open.
 pub fn reclaim_descriptor_quarantine() -> usize {
-    let drained = drain_descriptor_quarantine();
+    if quarantined_descriptor_count() == 0 {
+        return 0;
+    }
+    let (drained, _) = drain_descriptor_quarantine_inner();
+    // Dropping the drained `Arc<OwnedFd>`s closes descriptors that have no
+    // other reference.
     let count = drained.len();
     drop(drained);
     count
@@ -790,6 +863,10 @@ impl DescriptorLease<DescriptorOpen> {
 
     /// Transfer the descriptor to a raw-fd caller. If an in-flight lease is active,
     /// returns a duplicated descriptor so the original stays valid until completion.
+    ///
+    /// On `dup` failure the lease keeps its reference (the error is returned
+    /// with ownership unchanged), so a failed transfer can never close or
+    /// orphan the underlying descriptor.
     pub fn into_raw_fd(mut self) -> std::io::Result<RawFd> {
         if let Some(fd_arc) = self.fd.take() {
             match Arc::try_unwrap(fd_arc) {
@@ -799,9 +876,15 @@ impl DescriptorLease<DescriptorOpen> {
                     Ok(owned.into_raw_fd())
                 }
                 Err(shared) => {
-                    // SAFETY: dup creates a new descriptor owned by caller.
+                    // SAFETY: dup creates a new descriptor owned by caller on
+                    // success; on failure nothing is transferred.
                     let duplicate = unsafe { libc::dup(shared.as_raw_fd()) };
                     if duplicate < 0 {
+                        // `try_unwrap` failed, so at least one other reference
+                        // holds the descriptor open; restoring our reference
+                        // keeps the lease coherent and the drop below is a
+                        // plain refcount decrement.
+                        self.fd = Some(shared);
                         Err(std::io::Error::last_os_error())
                     } else {
                         Ok(duplicate)
@@ -1125,6 +1208,51 @@ mod tests {
         // Terminal recycle directly reclaims to buffer pool
         let returned = quarantined.terminal_recycle();
         assert!(returned.is_completed());
+        assert_eq!(quarantined_buffer_count(), 0);
+    }
+
+    #[test]
+    fn runtime_release_path_confirms_and_reclaims_quarantined_lease() {
+        purge_quarantine_for_test();
+
+        let buf = Buffer::from_slice(b"abandoned by a dropped future");
+        let lease = RentLease::new(buf);
+        let submitted = lease.submit_with_token(IoToken::from_id(0xABCD));
+        // Dropped while submitted -> shard quarantine.
+        drop(submitted);
+        assert_eq!(quarantined_buffer_count(), 1);
+
+        // Before the runtime confirms the token, routine reclaim must not
+        // release the buffer: the kernel may still hold a pointer into it.
+        assert_eq!(reclaim_buffer_quarantine(), 0);
+        assert_eq!(quarantined_buffer_count(), 1);
+
+        // The runtime release path (clear_slot / take_discarded / synchronous
+        // cancel retire) confirms the token on terminal completion.
+        confirm_terminal_token(IoToken::from_id(0xABCD));
+        assert_eq!(reclaim_buffer_quarantine(), 1);
+        assert_eq!(quarantined_buffer_count(), 0);
+        // Routine reclaim does not count as a premature attempt.
+        assert_eq!(premature_reclaims_detected(), 0);
+    }
+
+    #[test]
+    fn tokenless_submitted_lease_stays_quarantined_until_shutdown_drain() {
+        purge_quarantine_for_test();
+
+        let submitted = RentLease::new(Buffer::from_slice(b"no token bound")).submit();
+        drop(submitted);
+        assert_eq!(quarantined_buffer_count(), 1);
+
+        // No token to confirm: routine reclaim cannot release it (the kernel
+        // may still write into it), so it stays quarantined — this is the
+        // documented cost of abandoning a lease without binding a token.
+        assert_eq!(reclaim_buffer_quarantine(), 0);
+        assert_eq!(quarantined_buffer_count(), 1);
+
+        // Only the driver shutdown drain (confirm_all_terminal) releases it.
+        confirm_all_terminal();
+        assert_eq!(reclaim_buffer_quarantine(), 1);
         assert_eq!(quarantined_buffer_count(), 0);
     }
 

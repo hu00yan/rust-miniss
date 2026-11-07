@@ -294,3 +294,72 @@ ccaf11b → 3 条命令（docs-audit、check-backends、test-regular）；脚本
 **推翻条件：**
 - 若未来适配不支持线性所有权消费的非 Rust 生态绑定（如 C FFI），需额外提供包装适配层。
 
+
+## 2026-11-07 租约收尾：描述符租约全覆盖、读边界统一与隔离区接入
+
+**选择了什么：**
+1. **描述符租约全覆盖（Scheme C 收尾）**：`AsyncFile` 与 `AsyncTcpListener` 改持
+   `RegisteredDescriptor`（与 TCP/UDP 流同构），全部 op 走
+   `submit_with_descriptor`。uring 后端 provided lease 直接入 slab——socket/
+   文件/listener 全部零 per-op `dup`/`close`。**mio 后端维持 correctness-first
+   per-op `dup`（初版曾覆写 `submit_with_descriptor` 直通 provided lease，
+   已回退）**：readiness 注册在 epoll/kqueue 上是每 fd 一条注册项，注册项只在
+   被注册的（dup）fd 于槽回收时 close 才由内核自动移除；让所有 op 注册
+   资源的原始 fd 会使第二次注册 EEXIST 并滞留第一条 interest
+   （integration_multicore UDP 交换确定性复现）。per-op dup 在 readiness
+   后端是结构性成本，不是可优化项。
+2. **读边界统一**：`Buffer::read_window()` 成为唯一跨后端读长度契约——内核
+   填充长度（net 快路径、uring Recv/ReadFile/RecvMsg/Readv 的 iovec）与完成
+   发布（`publish_read_len`）共用。修复三处漂移：uring 按 capacity 读而 mio 按
+   `max_publish_len`；mio 对清空缓冲（max==0）读出 0 字节假 EOF；uring 文件读
+   可越过 `max_publish_len` 发布（池化超配场景）。
+3. **隔离区接入**：slot 释放点（`clear_slot`/`take_discarded`/`cancel_and_discard`
+   三个立即回收分支）调用 `confirm_terminal_token`；工作循环在每个 completion
+   边界调用 `reclaim_*_quarantine`（空隔离区时零开销）。无 token 的被弃租约按
+   文档只在 shutdown drain（`confirm_all_terminal`）释放。reclaim 与观测 drain
+   语义分离：例程回收不计 premature 计数。
+4. **所有权转移修复**：`DescriptorLease::into_raw_fd` dup 失败时归还 fd 引用
+   （try_unwrap 失败证明存在其他引用，归还后 drop 是纯引用计数递减）；
+   `AsyncUdpSocket` 的 `IntoRawFd` 去掉返回无主 fd 号的 fallback，与
+   `AsyncTcpStream` 的 expect 语义对齐。
+5. **acquire 收口**：`audit_architecture.sh` 新增 `DescriptorLease::acquire`
+   调用点白名单检查（lease.rs 定义、io/mod.rs 管道助手、两后端 submit
+   fallback 之外出现即 HARD FAIL），防止 per-op dup 静默回潮。
+6. **登记与文档**：EX-004..007 标记废除（`ShardLocal` 取代全部 unsafe impl，
+   grpc.rs 现零 unsafe），新增 EX-008 登记 grpc 启动便利构造；`AsyncUdpSocket`
+   无 owner-local marker 的理由（运行时无状态、租约随 op 进入使用方 shard）
+   落档；mio 池完成 O(n²) 排水登记为架构备忘技术债 #4；`fs.rs::write_rent_at`
+   文档与代码对齐（两个后端都归还原分配；单次 pwrite，短写由调用方重试）。
+
+**拒绝了什么：**
+- 拒绝为无生产者的 `Op::Close` 增加 Close type-state API（Speculative
+  Generality）——设计已记录（close 仅当 `Arc::try_unwrap` 成功即无在途克隆），
+  触发条件：出现真实 Close 生产者。
+- 拒绝触碰 send 路径（`SendZc` 姊妹分支并行开发中，避免冲突面；其 mio 落地
+  WIP 在工作树中保持原样，缺 SAFETY 注释一事移交其作者）。
+- 拒绝把 buffer 侧 `RentLease` 接入生产热路径（独立轴，另行立项评估）。
+
+**证据：**
+- `cargo check --all-targets` 0 error；`cargo test --lib` 200/200（新增
+  read_window 语义 ×3、quarantine 确认/回收闭环 ×2）；
+- **措辞澄清（2026-11-07 review 后）**："每 op 省 2 次 syscall" 是结构性算术
+  （uring 上 provided lease 通路不再执行 `DescriptorLease::acquire` 的
+  dup/close，可由代码与 strace 直接验证），**不是 benchmark 实测**；对 IOPS/
+  吞吐的收益幅度待同机 baseline 的 `bench-smoke` 确认后方可引用；
+- `scripts/audit_architecture.sh` 含新收口段通过（本轮两处新 unsafe 的 SAFETY
+  注释按 3 行窗口归位）；
+- 架构审计：本变更未新增共享状态、锁、原子、运行时创建、阻塞调用或跨核流量；
+  confirm 为线程本地空 Vec 扫描；
+- mio 直通回退的发现过程有确定性复现支撑：UDP 跨 shard 交换测试 4/4 失败
+  （override 下）→ 3/3 通过（回退后）；
+- 已知偶发：`accepted_descriptor_closes_when_completion_is_dropped` 在并行
+  测试下出现过一次断言失败（fcntl 检查窗口内其他测试复用了同号 fd 的竞态），
+  单独运行与连续 3 轮全量均绿——属测试形状问题，非本变更引入。
+
+**推翻条件：**
+- ~~若 mio `submit_core` 重构在混沌测试中暴露 ledger 不平衡，回退为"仅
+  文件/listener 走 provided lease、socket 维持 per-op dup"~~——已触发并执行
+  （EEXIST 根因见选择 1，回退为 mio 全量 per-op dup）；
+- 若深并发下隔离区边界回收成为可测开销（当前空转 O(0)），把 reclaim 移到
+  更低频边界；
+- 若 Phase 4 合并隔离区平行账本落地，本条的 confirm/reclaim 接线一并拆除。

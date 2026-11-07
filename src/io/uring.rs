@@ -1441,7 +1441,7 @@ impl UringBackend {
                     offset,
                     mut buffer,
                 } => {
-                    let read_len = buffer.capacity().min(u32::MAX as usize) as u32;
+                    let read_len = buffer.read_window().min(u32::MAX as usize) as u32;
                     let entry =
                         opcode::Read::new(types::Fd(leased_fd(fd)), buffer.as_mut_ptr(), read_len)
                             .offset(offset)
@@ -1451,7 +1451,7 @@ impl UringBackend {
                 Op::UdpRecv { fd, mut buffer } => {
                     let mut iov = Box::new(iovec {
                         iov_base: buffer.as_mut_ptr() as *mut _,
-                        iov_len: buffer.capacity(),
+                        iov_len: buffer.read_window(),
                     });
                     let mut addr_storage =
                         // SAFETY: sockaddr_storage is plain C storage used as an
@@ -1576,7 +1576,7 @@ impl UringBackend {
                         .iter_mut()
                         .map(|buf| iovec {
                             iov_base: buf.as_mut_ptr() as *mut _,
-                            iov_len: buf.capacity(),
+                            iov_len: buf.read_window(),
                         })
                         .collect();
                     let entry = opcode::Readv::new(
@@ -1656,11 +1656,13 @@ impl UringBackend {
                     // ReadRent is the socket-facing rented-buffer API used by
                     // AsyncTcpStream. Use RECV so the kernel follows the
                     // native socket completion path; file reads continue to
-                    // use the separate Read operation below.
+                    // use the separate Read operation below. The kernel is
+                    // given the read window, not the raw capacity, matching
+                    // the readiness backend's read length for the same buffer.
                     let entry = opcode::Recv::new(
                         types::Fd(leased_fd(fd)),
                         buf.as_mut_ptr(),
-                        buf.capacity() as u32,
+                        buf.read_window() as u32,
                     )
                     .flags(0)
                     .build();
@@ -1918,10 +1920,14 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 let bytes_read = result as usize;
-                // SAFETY: buffer has enough capacity for the kernel
-                // write, and result bytes were just reported by CQE.
-                unsafe {
-                    buf.set_len(bytes_read);
+                // The SQE was sized to the buffer's read window, so the
+                // kernel cannot report more; the bounded publish keeps the
+                // cross-backend contract (io/mod.rs read_window) honest even
+                // if that invariant ever regresses.
+                if !buf.publish_read_len(bytes_read) {
+                    return Err(IoError::Other(
+                        "kernel reported more bytes than the buffer's read window".into(),
+                    ));
                 }
                 match &op {
                     Op::ReadRent { .. } => Ok(CompletionKind::ReadRent { buffer: buf }),
@@ -1977,10 +1983,13 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 let bytes_read = result as usize;
-                // SAFETY: buffer has enough capacity for the kernel
-                // write, and result bytes were just reported by CQE.
-                unsafe {
-                    buf.set_len(bytes_read);
+                // The SQE was sized to the buffer's read window; the bounded
+                // publish enforces the same cross-backend contract as the
+                // readiness backend's `publish_read_len` path.
+                if !buf.publish_read_len(bytes_read) {
+                    return Err(IoError::Other(
+                        "kernel reported more bytes than the buffer's read window".into(),
+                    ));
                 }
                 Ok(CompletionKind::ReadFile {
                     bytes_read,
@@ -2008,10 +2017,12 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 let bytes_read = result as usize;
-                // SAFETY: buffer has enough capacity for the kernel
-                // write, and result bytes were just reported by CQE.
-                unsafe {
-                    buffer.set_len(bytes_read);
+                // The recvmsg iovec was sized to the buffer's read window;
+                // the bounded publish mirrors the readiness backend.
+                if !buffer.publish_read_len(bytes_read) {
+                    return Err(IoError::Other(
+                        "kernel reported more bytes than the buffer's read window".into(),
+                    ));
                 }
                 let socket_addr = {
                     let storage: *const libc::sockaddr_storage = &*addr_storage as *const _;
@@ -2097,9 +2108,11 @@ unsafe fn reconstruct_completion(
                 let bytes_read = result as usize;
                 let mut remaining = bytes_read;
                 for buf in buffers.iter_mut() {
-                    let can_read = std::cmp::min(remaining, buf.capacity());
-                    // SAFETY: buffer slots are bounded by the
-                    // kernel-reported read length.
+                    // Same window bound the iovecs were sized with at prep.
+                    let can_read = std::cmp::min(remaining, buf.read_window());
+                    // SAFETY: buffer slots are bounded by the kernel-reported
+                    // read length, capped here to the buffer's read window
+                    // (never above capacity).
                     unsafe {
                         buf.set_len(can_read);
                     }

@@ -494,11 +494,15 @@ impl CpuIoState {
                 slot.completed = None;
                 slot.pending_task = None;
                 slot.discarded = false;
+                // Terminal without a future CQE: release quarantined leases
+                // bound to this token now (see `clear_slot`).
+                crate::lease::confirm_terminal_token(token);
                 self.io_backend.recycle_io_slot(token);
                 return;
             }
         } else if has_terminal {
             self.io_backend.discard_multishot_recv_queue(token);
+            crate::lease::confirm_terminal_token(token);
             self.io_backend.recycle_io_slot(token);
             return;
         }
@@ -521,6 +525,9 @@ impl CpuIoState {
                 slot.pending_task = None;
                 slot.discarded = false;
             }
+            // Readiness backend retired the op synchronously: no terminal
+            // CQE will arrive, so quarantined leases are releasable now.
+            crate::lease::confirm_terminal_token(token);
             self.io_backend.recycle_io_slot(token);
             return;
         }
@@ -563,6 +570,10 @@ impl CpuIoState {
         slot.completed = None;
         slot.pending_task = None;
         slot.discarded = false;
+        // Terminal completion consumed for an abandoned op: release any
+        // quarantined lease bound to this token (same thread-local scan
+        // rationale as `clear_slot`).
+        crate::lease::confirm_terminal_token(token);
         // SAFETY: owning thread per this method's contract.
         self.io_backend.recycle_io_slot(token);
         true
@@ -590,6 +601,12 @@ impl CpuIoState {
         slot.completed = None;
         slot.pending_task = None;
         slot.discarded = false;
+        // The token reached terminal completion and its slot is released:
+        // any lease quarantined under this token (abandoned while submitted)
+        // becomes reclaimable at the next event-loop boundary. Two
+        // thread-local scans over an empty quarantine in the common case —
+        // no locks, atomics, or cross-core traffic (architecture audit).
+        crate::lease::confirm_terminal_token(token);
         // SAFETY: owning thread per this method's contract.
         self.io_backend.recycle_io_slot(token);
     }

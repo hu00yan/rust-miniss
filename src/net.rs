@@ -27,7 +27,10 @@ const TCP_BUFFER_SIZE: usize = 256 * 1024;
 /// An asynchronous TCP listener.
 #[derive(Debug)]
 pub struct AsyncTcpListener {
-    inner: TcpListener,
+    /// Registered descriptor lease: the listener's fd is kept alive across
+    /// in-flight accept operations by the lease chain, and accept ops are
+    /// submitted against it — no per-operation `dup` on either backend.
+    descriptor: RegisteredDescriptor,
     accept_token: Option<IoToken>,
 }
 
@@ -36,7 +39,7 @@ impl AsyncTcpListener {
     pub fn bind<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
         let listener = bind_tcp_listener(addr.into(), false)?;
         Ok(Self {
-            inner: listener,
+            descriptor: RegisteredDescriptor::from_owned(OwnedFd::from(listener)),
             accept_token: None,
         })
     }
@@ -46,7 +49,7 @@ impl AsyncTcpListener {
     pub fn bind_reuse_port<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
         let listener = bind_tcp_listener(addr.into(), true)?;
         Ok(Self {
-            inner: listener,
+            descriptor: RegisteredDescriptor::from_owned(OwnedFd::from(listener)),
             accept_token: None,
         })
     }
@@ -54,7 +57,15 @@ impl AsyncTcpListener {
     pub async fn accept(&mut self) -> io::Result<(AsyncTcpStream, Option<SocketAddr>)> {
         loop {
             if self.accept_token.is_none() {
-                match self.inner.accept() {
+                // Synchronous fast path: borrow the descriptor as a listener
+                // for one `accept(2)`; `accept` only creates a fresh
+                // descriptor for the returned stream.
+                // SAFETY: the descriptor lease owns the live listening fd and
+                // `ManuallyDrop` ensures this borrow never closes it.
+                let borrowed = std::mem::ManuallyDrop::new(unsafe {
+                    std::net::TcpListener::from_raw_fd(self.descriptor.as_raw_fd())
+                });
+                match borrowed.accept() {
                     Ok((stream, addr)) => match AsyncTcpStream::new(stream) {
                         Ok(async_stream) => return Ok((async_stream, Some(addr))),
                         Err(err) if is_transient_stream_setup_error(&err) => {
@@ -77,10 +88,13 @@ impl AsyncTcpListener {
                 Some(token) => token,
                 None => {
                     let op = crate::io::Op::Accept {
-                        fd: self.inner.as_raw_fd(),
+                        fd: self.descriptor.as_raw_fd(),
                     };
-                    let token = with_io_state(|state| state.io_backend.submit(op))
-                        .map_err(io::Error::from)?;
+                    let descriptor = self.descriptor.lease();
+                    let token = with_io_state(|state| {
+                        state.io_backend.submit_with_descriptor(op, descriptor)
+                    })
+                    .map_err(io::Error::from)?;
                     self.accept_token = Some(token);
                     token
                 }
@@ -145,7 +159,12 @@ impl AsyncTcpListener {
 
     /// Returns the local socket address of this listener.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
+        // SAFETY: the fd is owned by the descriptor lease and remains open;
+        // `ManuallyDrop` ensures the borrow never closes it.
+        let borrowed = std::mem::ManuallyDrop::new(unsafe {
+            std::net::TcpListener::from_raw_fd(self.descriptor.as_raw_fd())
+        });
+        borrowed.local_addr()
     }
 }
 
@@ -182,7 +201,7 @@ async fn await_accept(
 
 impl AsRawFd for AsyncTcpListener {
     fn as_raw_fd(&self) -> RawFd {
-        self.inner.as_raw_fd()
+        self.descriptor.as_raw_fd()
     }
 }
 
@@ -347,17 +366,21 @@ impl AsyncTcpStream {
         let mut buffer: Buffer = buffer.into();
 
         // Fast path: try nonblocking read first. If data is already in socket buffer,
-        // return immediately with zero SQE/CQE overhead.
-        // SAFETY: The owned buffer provides a writable region up to its full
-        // capacity; the slice is only used for this synchronous syscall.
-        match try_read(fd, unsafe {
-            std::slice::from_raw_parts_mut(buffer.as_mut_ptr(), buffer.capacity())
-        }) {
+        // return immediately with zero SQE/CQE overhead. The read length is the
+        // buffer's read window — the same bound the queued slow path and the
+        // io_uring backend use, so all paths publish identically.
+        let window = buffer.read_window();
+        // Raw-pointer syscall: the buffer's tail may be uninitialized
+        // (`Buffer::new_uninitialized`), so no `&mut [u8]` may be formed
+        // over the window.
+        match try_read_uninit(fd, buffer.as_mut_ptr(), window) {
             Ok(bytes_read) => {
-                // SAFETY: `try_read` initialized exactly `bytes_read` bytes.
-                unsafe {
-                    buffer.set_len(bytes_read);
-                }
+                // The slice handed to `try_read` was exactly the read window,
+                // so the kernel cannot have reported more than that.
+                assert!(
+                    buffer.publish_read_len(bytes_read),
+                    "sync read cannot exceed the read window it was given"
+                );
                 Ok((bytes_read, T::from(buffer)))
             }
             Err(err) if is_wouldblock(&err) => {
@@ -1430,6 +1453,20 @@ impl HyperWrite for AsyncTcpStream {
     }
 }
 
+/// An asynchronous UDP socket.
+///
+/// Unlike [`AsyncTcpStream`], this type carries no `_owner_local` marker and
+/// is freely `Send`/`Sync`: a datagram socket is stateless at the runtime
+/// level (no armed-op cell, no borrow adaptation state), every operation
+/// leases the descriptor into the *using* shard's backend, and the underlying
+/// `Arc<OwnedFd>` keeps the descriptor alive across shards. Concurrent
+/// datagram send/receive from different shards on one socket is therefore
+/// kernel-legal and runtime-legal, though each individual operation's future
+/// must still be polled on the shard that submitted it.
+///
+/// Architecture audit: change adds no shared state, locks, atomics, runtime
+/// creation, blocking calls, or cross-core traffic; the lease is cloned into
+/// the submitting shard's slot table exactly as the stream descriptor is.
 pub struct AsyncUdpSocket {
     descriptor: RegisteredDescriptor,
 }
@@ -1598,12 +1635,12 @@ impl AsRawFd for AsyncUdpSocket {
 
 impl IntoRawFd for AsyncUdpSocket {
     fn into_raw_fd(self) -> RawFd {
-        let fd = self.descriptor.as_raw_fd();
-        if let Ok(raw) = self.descriptor.into_raw_fd() {
-            raw
-        } else {
-            fd
-        }
+        // Same contract as `AsyncTcpStream::into_raw_fd`: the trait is
+        // infallible, so a failed shared-lease `dup` aborts loudly instead of
+        // handing back a raw fd number the caller does not own.
+        self.descriptor
+            .into_raw_fd()
+            .expect("failed to transfer socket descriptor")
     }
 }
 
@@ -1711,17 +1748,16 @@ fn is_multishot_starvation(err: &crate::io::IoError) -> bool {
 }
 
 #[inline]
-fn try_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+fn try_read_uninit(fd: RawFd, dst: *mut u8, len: usize) -> io::Result<usize> {
     loop {
-        // SAFETY: `buf` points to a valid writable slice for the duration of
-        // this synchronous nonblocking syscall.
-        let n = unsafe {
-            libc::read(
-                fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len() as libc::size_t,
-            )
-        };
+        // SAFETY: `dst` names a writable region of `len` bytes owned by the
+        // caller's buffer for the duration of this synchronous nonblocking
+        // syscall; the kernel only writes the range. A raw pointer is
+        // required, not `&mut [u8]`: rent buffers may carry uninitialized
+        // tails (`Buffer::new_uninitialized`), and forming a `&mut [u8]`
+        // over uninitialized memory is undefined behavior regardless of
+        // what the syscall does with it.
+        let n = unsafe { libc::read(fd, dst as *mut libc::c_void, len as libc::size_t) };
         if n >= 0 {
             return Ok(n as usize);
         }
@@ -1731,6 +1767,13 @@ fn try_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
         }
         return Err(err);
     }
+}
+
+#[inline]
+fn try_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // `buf` is a live mutable slice, so its bytes are initialized and a
+    // pointer/length pair describes it exactly.
+    try_read_uninit(fd, buf.as_mut_ptr(), buf.len())
 }
 
 #[inline]

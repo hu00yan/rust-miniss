@@ -627,6 +627,12 @@ impl MioBackend {
 impl IoProvider for MioBackend {
     type Completion = (IoToken, Result<CompletionKind, IoError>);
 
+    // mio keeps the correctness-first per-op `dup`: readiness registration is
+    // one-entry-per-fd on epoll/kqueue, and the entry disappears only when
+    // the registered (dup) fd closes at slot recycle. Routing every op
+    // against the resource's original fd makes the second registration fail
+    // with EEXIST and strands the first interest (found 2026-11-07,
+    // integration_multicore UDP exchange). Provided leases stay uring-only.
     fn submit(&self, op: Op) -> Result<IoToken, IoError> {
         // Acquire the lease before allocating a slot. File operations retain it
         // there until their worker completion is drained by the owner thread.
@@ -1316,10 +1322,14 @@ impl IoProvider for MioBackend {
                         // it; the completion variant consumes the buffer only
                         // after the requeue decision has been made.
                         let bytes = loop {
-                            let max_read = buffer.max_publish_len().min(buffer.capacity());
-                            // SAFETY: `as_mut_ptr` + `capacity()` describe exactly
-                            // the allocation. libc::read writes at most that many
-                            // bytes and never reads them.
+                            // Same window contract as the io_uring backend: the
+                            // kernel fills exactly `read_window()` bytes and
+                            // completion publishes through `publish_read_len`.
+                            let max_read = buffer.read_window();
+                            // SAFETY: `as_mut_ptr` + `read_window()` describe
+                            // exactly the writable region of the allocation.
+                            // libc::read writes at most that many bytes and
+                            // never reads them.
                             let ret = unsafe {
                                 libc::read(
                                     effective_fd,

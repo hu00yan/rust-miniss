@@ -1535,6 +1535,16 @@ impl CpuCore {
             // 2. Process I/O completions — may wake tasks into ready_queue.
             work_done |= self.process_io_completions(false);
 
+            // 2b. Reclaim leases quarantined by abandoned (dropped-while-
+            //     submitted) operations whose terminal completion was just
+            //     confirmed at the slot release above. No-op while the
+            //     quarantine is empty; unconfirmed entries stay quarantined
+            //     until their token is confirmed or shutdown drains them.
+            //     Architecture audit: thread-local, owner-thread-only, zero
+            //     shared state, locks, atomics, or cross-core traffic.
+            crate::lease::reclaim_buffer_quarantine();
+            crate::lease::reclaim_descriptor_quarantine();
+
             // 3. Execute ready tasks — may submit new SQEs.
             work_done |= self.tick_tasks();
 

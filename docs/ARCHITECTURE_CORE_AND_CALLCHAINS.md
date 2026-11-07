@@ -194,6 +194,15 @@ flowchart TD
   - 实际上，不管是 `io_uring` 还是 `mio`，驱动内部的 `pending_ops: Slab` 表在 CQE/任务完成前**本来就持有该 Buffer 的内存所有权**；
   - Future 丢弃时，驱动只需将该 Slot 标记为 `Discarded`，待内核完成时直接将 Buffer 退回 `BUFFER_POOL` 即可；
   - 外置一套平行隔离区池（还带 `confirm_terminal_token` 等未打通代码），属于抽象割裂，增加了双重簿记开销。
+* **2026-11-07 更新（接入完成，割裂仍在）**：
+  - “未打通”已解决：slot 释放点（`clear_slot`/`take_discarded`/`cancel_and_discard`
+    的三个立即回收分支）调用 `confirm_terminal_token`，工作循环在每个 completion
+    边界调用 `reclaim_*_quarantine`（空隔离区时零开销）；无 token 的被弃租约按
+    文档约定只在 shutdown drain（`confirm_all_terminal`）释放。公开 API 用户
+    在途丢弃 `RentLease`/带 token 的 `DescriptorLease` 不再永久泄漏。
+  - “平行账本”批评依然成立：生产热路径的 Buffer 所有权走
+    `Op → Slab → CompletionKind`，隔离区只服务公开 API 的 RentLease 纪律层。
+    Phase 4 的合并提案保持不变——届时本条确认/回收接线应一并拆除。
 
 ### 3. 多层世代（Generational Token）的真正边界在哪里？
 * **现状**：
@@ -201,6 +210,18 @@ flowchart TD
 * **商榷理由**：
   - 如果一个资源在物理上**“只要内核没返回完成就不允许回收 Slot”**，那么只要驱动严格执行该契约，该 Slot 就不可能在在途期间被分配给他人；
   - 只有在“外部持有过期 Token、延后发来 Waker/Cancel”时，世代校验才有防守价值。当前的部分实现层层设防，带来了不必要的比较指令开销。
+
+### 4. mio 池完成的 O(n²) 排水（2026-11-07 登记）
+* **现状**：
+  `MioBackend::drain_pool_completions` 对每个线程池完成项做
+  `descriptor_lease_tokens.iter().position(...)` 线性扫描（`src/io/mio_poll.rs`），
+  n 个在途文件/flush 操作时排水为 O(n²)。
+* **影响面**：
+  仅 readiness fallback 后端（macOS/kqueue、无 io_uring 的 Linux）；数据面主路径
+  （io_uring）不受影响。文件 I/O 深队列场景（QD 数百）下可观测。
+* **收敛方向**：
+  维护一张 shard-local `token_id → slot` 映射（与既有 `active_mio_slots` 同型），
+  submit 时插入、recycle 时移除；或给 flush/file 轮次的 token 建立直接索引。
 
 ---
 
@@ -212,5 +233,5 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Phase 1 (Done)** | 顺序 I/O 修复、UDP 描述符防 ABA 加固、消灭 `*_lease` 双轨 API，落地 Scheme C | 保持所有权安全，消除形式主义合规，全套门禁与混沌测试 100% 绿灯 | **已完成（`feat/scheme-c-rent-unification`）** |
 | **Phase 2 (Next)** | 主线合并与版本封锁 | 将当前验证稳固的 Scheme C 分支变基合入 `main`，固化基线，不再做即兴修改 | **准备就绪** |
-| **Phase 3** | Tokio 生态兼容层（Tonic / Tower 支持） | 引入适配层，使 Miniss 的无锁 thread-per-core 运行时能够无缝承载标准 Tonic gRPC 与 Tower 中间件生态 | **待启动** |
+| **Phase 3** | Tokio 生态兼容层（Tonic / Tower 支持） | 引入适配层，使 Miniss 的无锁 thread-per-core 运行时能够无缝承载标准 Tonic gRPC 与 Tower 中间件生态 | **已落地（`src/grpc.rs`，零 unsafe impl，ShardLocal 桥接）** |
 | **Phase 4 (Future)** | 架构减负（Slab Detention 纯单核真理模型） | 在独立分支推演，消除独立隔离池平行账本，简化 `TaskKey` 布局与多余版本号 | **留待后续** |

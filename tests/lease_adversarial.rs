@@ -118,9 +118,17 @@ fn quarantined_buffer_is_reclaimed_and_rehanded_without_any_terminal_cqe() {
         1,
         "buffer stays safely in quarantine"
     );
+    // The observability drain registers the premature attempt (routine
+    // event-loop reclamation keeps unconfirmed entries silently —
+    // 2026-11-07 wiring, see DECISION_LOG).
+    assert_eq!(
+        drain_buffer_quarantine().len(),
+        0,
+        "drain probe releases nothing while unconfirmed"
+    );
     assert!(
         premature_reclaims_detected() > 0,
-        "premature attempt was detected"
+        "premature attempt was detected by the drain probe"
     );
 
     // The allocation is NOT re-handed while unconfirmed:
@@ -263,8 +271,12 @@ fn quarantine_reclaim_has_no_premature_reclaim_detection() {
     drop(lease);
     assert_eq!(quarantined_buffer_count(), 1);
 
-    // Attempting premature reclaim increments detection counter:
+    // Attempting premature reclaim keeps the entry quarantined; the
+    // observability drain increments the detection counter. Routine reclaim
+    // is silent by design since the 2026-11-07 event-loop wiring (see
+    // DECISION_LOG 2026-11-07).
     assert_eq!(reclaim_buffer_quarantine(), 0);
+    assert_eq!(drain_buffer_quarantine().len(), 0);
     assert_eq!(premature_reclaims_detected(), 1);
 
     confirm_all_terminal();

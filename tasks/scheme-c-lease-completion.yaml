@@ -1,0 +1,84 @@
+id: scheme-c-lease-completion
+title: 描述符租约全覆盖、读边界统一、quarantine 接入与 review 收尾
+branch: feat/scheme-c-rent-unification
+status: in-progress
+
+## 目标
+
+1. **C1 读边界统一**：内核填充长度与完成发布长度统一为
+   `read_window() = max_publish_len.min(capacity)`（max==0 时为 capacity），
+   消除 io_uring（按 capacity）与 mio（按 max_publish_len）的差分语义。
+2. **C2 所有权转移修复**：`DescriptorLease::into_raw_fd` dup 失败时归还 fd
+   引用；`AsyncUdpSocket` 的 `IntoRawFd` 去掉返回无主 fd 号的 fallback，
+   与 `AsyncTcpStream` 的 expect 语义对齐。
+3. **C3 文档失实**：`AsyncFile::write_rent_at` 文档改为与现状一致
+   （两个后端都归还原分配；单次 pwrite，短写由调用方重试）。
+4. **T4 描述符租约全覆盖**：`AsyncFile` 与 `AsyncTcpListener` 改持
+   `RegisteredDescriptor`，全部 op 走 `submit_with_descriptor`；
+   `MioBackend` 覆写 `submit_with_descriptor`（submit_core 重构），
+   provided lease 直接入 slot，消灭 mio 上 TCP/UDP/文件的每 op dup/close。
+5. **P1 quarantine 接入**：slot 释放点 confirm、事件循环边界 reclaim，
+   让 lease.rs 的 quarantine 契约从测试玩具变成机制。
+6. **A2/A4/A5**：例外登记表更新（EX-004..007 已被 ShardLocal 取代；
+   登记 grpc.rs 启动便利路径）；UDP 无 owner-local marker 的理由落档；
+   mio 池完成线性扫描记入技术债。
+7. **acquire 收口**：arch-audit 增加 `DescriptorLease::acquire` 调用点
+   白名单检查，防止 per-op dup 静默回潮。
+
+## 非目标
+
+- 不触碰 send 路径（`WriteRent`/`WriteFile`/`UdpSend*`/`SendZc`/
+  `socket_send_entry`）——Send ZC 在姊妹分支并行开发，避免冲突面。
+- 不把 buffer 侧 `RentLease` 接入生产热路径（独立轴，另立卡）。
+- 不加无生产者的 Close type-state API（Speculative Generality）；
+  设计记录在 DECISION_LOG，触发条件：出现 Op::Close 的真实生产者。
+
+## 测试后果
+
+- buffer.rs 纯 CPU 单测：read_window 语义（清空缓冲、池化超配）、
+  publish 边界。
+- lease.rs：into_raw_fd 失败路径保持 fd 存活。
+- quarantine：drop submitted lease → confirm → reclaim 闭环单测。
+
+## 推翻条件
+
+若 mio submit_core 重构导致 ledger 断言或混沌测试出现新的不平衡，
+回退为「仅文件/listener 走 provided lease、socket 维持 per-op dup」。
+
+## 实施记录
+
+- **推翻条件触发（mio）**：MioBackend 覆写 submit_with_descriptor 直通
+  provided lease 后，`integration_multicore::multicore_udp_owned_shards_exchange_and_close_cleanly`
+  确定性失败（4/4）。根因：readiness 注册（epoll/kqueue）每 fd 仅一条注册项，
+  注册项靠被注册的 dup fd 在槽回收时 close 由内核自动移除；所有 op 注册原始
+  fd 时第二次 register EEXIST，首条 interest 滞留。**mio 的 per-op dup 是
+  结构性成本**。已回退：mio 恢复单一 submit（per-op dup），submit_with_descriptor
+  由 trait 默认实现回落。provided-lease 零 dup 收益归 uring 独享。
+- premature 计数语义迁移：reclaim 例程化后不再计入 `premature_reclaims_detected`
+  （否则边界回收会让计数退化为"tick 计数器"）；计数归属显式观测 drain。
+  chaos_cancellation_storm（attack1）、chaos_fd_rst_attack（2C）、
+  lease_adversarial（×2）四处断言按同一原则迁移，保护性断言（拒绝回收、
+  条目保持隔离、drain 拒放未确认项）全部保留。
+- unsafe-audit 归因：HEAD 上 exit 0（基线覆盖既有站点）；工作树 exit 1 全部
+  来自 SendZc 姊妹 WIP 的未提交 mio 块（缺 SAFETY 注释），移交其作者。
+- 门禁：just fast GREEN（200 lib + 6 性质模型）；just check GREEN；
+  diff-audit GREEN；affected dry-run 11 条命令选择合理。
+
+allowed_files:
+  - src/lease.rs
+  - src/buffer.rs
+  - src/fs.rs
+  - src/net.rs
+  - src/cpu.rs
+  - src/multicore.rs
+  - src/io/mod.rs
+  - src/io/mio_poll.rs
+  - src/io/uring.rs
+  - scripts/audit_architecture.sh
+  - docs/ARCHITECTURE_EXCEPTIONS.md
+  - docs/DECISION_LOG.md
+  - docs/ARCHITECTURE_CORE_AND_CALLCHAINS.md
+  - tests/lease_adversarial.rs
+  - tests/chaos_cancellation_storm.rs
+  - tests/chaos_fd_rst_attack.rs
+  - tasks/scheme-c-lease-completion.yaml
