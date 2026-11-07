@@ -32,15 +32,23 @@ fn parse_cores() -> usize {
     cores
 }
 
+const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\nHello from rust-miniss";
+
 async fn handle_client(mut stream: TcpStream, requests: Option<Arc<AtomicU64>>) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: stream is an open valid socket file descriptor.
+    unsafe {
+        let opt: libc::c_int = 1;
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            &opt as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&opt) as libc::socklen_t,
+        );
+    }
     let mut buf = vec![0u8; 4096];
     let mut framer = RequestFramer::new();
-    let body = b"Hello from rust-miniss";
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-        body.len()
-    );
-    let response = [header.as_bytes(), body].concat();
 
     loop {
         let read_result = stream.read(buf).await;
@@ -56,7 +64,7 @@ async fn handle_client(mut stream: TcpStream, requests: Option<Arc<AtomicU64>>) 
                     if let Some(counter) = &requests {
                         counter.fetch_add(1, Ordering::Relaxed);
                     }
-                    if stream.write_all(response.clone()).await.is_err() {
+                    if stream.write_all(RESPONSE).await.is_err() {
                         return;
                     }
                 }

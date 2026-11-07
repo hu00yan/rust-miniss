@@ -31,18 +31,13 @@ fn parse_cores() -> usize {
     cores
 }
 
+const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\nHello from rust-miniss";
+
 async fn handle_client(stream: TcpStream, requests: Option<Arc<AtomicU64>>) {
     let mut stream = stream;
     let _ = stream.set_nodelay(true);
     let mut buf = vec![0u8; 4096];
     let mut framer = RequestFramer::new();
-
-    let body = b"Hello from rust-miniss";
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-        body.len()
-    );
-    let response = [header.as_bytes(), body].concat();
 
     loop {
         let (result, buf2) = stream.read(buf).await;
@@ -58,7 +53,7 @@ async fn handle_client(stream: TcpStream, requests: Option<Arc<AtomicU64>>) {
                     if let Some(counter) = &requests {
                         counter.fetch_add(1, Ordering::Relaxed);
                     }
-                    if stream.write_all(response.clone()).await.0.is_err() {
+                    if stream.write_all(RESPONSE).await.0.is_err() {
                         return;
                     }
                 }

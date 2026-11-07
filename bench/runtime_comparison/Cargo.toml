@@ -97,6 +97,7 @@ rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+compio = { version = "0.12", features = ["event", "runtime", "io", "time", "io-uring"] }
 monoio = { version = "0.2", default-features = true, features = ["sync", "macros"], optional = true }
 glommio = { version = "0.9", optional = true }
 tokio-uring = { version = "0.5", optional = true }
