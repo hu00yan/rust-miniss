@@ -621,3 +621,37 @@ SIGSTOP 冻结单线程不可行（进程级），采用 busy-spin 原语替代�
 **推翻条件：** 若 ptrace SEIZE 单线程冻结在 CI 可稳定运行，替换 busy-spin
 原语以覆盖"线程真死"而非"事件循环阻塞"两类冻结；BPF LSM 注入器落地后，
 netem 网络损伤保留（职责不同：网络 vs syscall）。
+
+## 2026-11-08 退役跨核任务投递：两层边界定形（代码保留，禁止新增使用）
+
+**选择了什么（业主裁定）：**
+1. **退役集**（代码保留、禁止新增调用方）：`spawn`/`spawn_on`（非 owner
+   调用）、`spawn_wait`/`spawn_on_wait`、`cancel_task`/`cancel_task_outcome`、
+   `ping_all`、`block_on_cpu`。实证基础：全部零生产调用方（cancel/wait 族
+   仅测试、ping_all/block_on_cpu 全死）；src 内唯一跨核投递点是 grpc 启动
+   （`grpc.rs:627`——supervised-lease 批次迁移为 per-core 工厂指令）。
+2. **白名单**（合同认可的跨核模式）：(a) shard 私有写/全局读遥测
+   （`CoreMetricsSlot` 固定槽位——业主点名的无竞争模式，命名为本仓标准形状）；
+   (b) bounded 清理路由（隔离区/放弃消息——!Send 化落地前资源仍可能死于
+   非 owner 线程）；(c) 控制面命令（启动工厂/有界关停/快照）。
+3. **方向定形**："别移动 future，发送构造配方"——startup 邮寄工厂、
+   核上自建；supervised-lease 批次迁移 grpc 启动 + quinn/hyper 适配器后
+   删除退役代码。
+
+**关于 executor::Runtime 的澄清（业主问"这是干什么的"）：** 它是最早的
+单核运行时实现，现在生产路径零调用，只作为测试驱动（grpc/uring/集成测试的
+`block_on` 驱动器）存活。单一上下文模型下它的定位待 Handle 批次裁决：
+CPU-only 测试工具，或并入 MultiCoreRuntime 单核形态。
+
+**拒绝了什么：** 直接删除退役代码（迁移未完成，删除即断测试与 grpc 启动）；
+`#[deprecated]` 属性（内部调用方会撞 deny(warnings)——迁移完成后加）；
+硬性 arch-audit grep 规则（同因，随迁移落地）。
+
+**证据：** 退役集零生产调用方审计；grpc.rs:627 为唯一跨核投递点；本会话
+全部生命周期缺陷都位于协调对象上（admission ack/关停编排/cancel 路由/done
+通道），monoio/Seastar 无协调者故无此类缺陷——两层边界收敛于同形状。
+
+**推翻条件：** 若出现合法的动态跨核放置需求（长连接重均衡），以
+"fd 经 bounded mailbox 显式交接"实现（不放行 future 邮寄复活）；若
+supervised-lease 的工厂指令模型在启动路径上有不可接受的复杂度，重新评估
+"控制面保留有限投递能力"的折中。

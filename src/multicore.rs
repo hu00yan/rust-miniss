@@ -2899,6 +2899,13 @@ impl MultiCoreRuntime {
     /// is full the scan continues, and if every inbox is full the call fails.
     /// Use `spawn_local` from within a worker task when the new task should
     /// stay on the same shard as its parent.
+    /// **RETIRED (2026-11-08 contract, owner directive: 别移动 future，发送
+    /// 构造配方).** Cross-core task shipping from a non-owner thread must not
+    /// gain new callers. Startup ships construction recipes (per-core
+    /// factories); on-core work uses [`MultiCoreRuntime::spawn_local`]; the
+    /// adapter seam ([`MultiCoreRuntime::spawn_detached`]) migrates to
+    /// factories in the supervised-lease batch. Kept compiling until then —
+    /// existing callers: the gRPC startup path only.
     pub fn spawn<F>(&self, future: F) -> Result<TaskId>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -2980,7 +2987,13 @@ impl MultiCoreRuntime {
         }
     }
 
-    /// Spawn task on a specific core
+    /// Spawn task on a specific core.
+    ///
+    /// **RETIRED (2026-11-08 contract)** for non-owner callers — same
+    /// rationale as [`MultiCoreRuntime::spawn`]: cross-core task shipping is
+    /// superseded by shipping construction recipes. On-core callers
+    /// (affinity-preserving) continue to use this — it routes to
+    /// [`MultiCoreRuntime::spawn_local`] there.
     ///
     /// This preserves explicit affinity but may still cross a core boundary if
     /// called from a different worker or from a control thread.
@@ -3017,6 +3030,9 @@ impl MultiCoreRuntime {
     /// Unlike `spawn`, this method does not fail immediately when the selected
     /// shard inbox is full. It retries with timer-based backpressure until the
     /// message is accepted or `timeout` expires.
+    /// **RETIRED (2026-11-08 contract)** — cross-core admission-wait variant
+    /// of [`MultiCoreRuntime::spawn`]; no production callers. See the
+    /// retirement note there.
     pub async fn spawn_wait<F>(&self, future: F, timeout: Duration) -> Result<TaskId>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -3037,6 +3053,9 @@ impl MultiCoreRuntime {
     ///
     /// This is the backpressure-aware variant of `spawn_on`; it preserves the
     /// caller's explicit shard choice and never falls back to an unbounded queue.
+    /// **RETIRED (2026-11-08 contract)** — cross-core admission-wait variant
+    /// of [`MultiCoreRuntime::spawn_on`]; no production callers. See the
+    /// retirement note there.
     pub async fn spawn_on_wait<F>(
         &self,
         core_id: usize,
@@ -3492,6 +3511,10 @@ impl MultiCoreRuntime {
     }
 
     /// Cancel a task
+    /// **RETIRED (2026-11-08 contract)** — cross-core task cancellation has
+    /// no production callers; task lifecycle is managed by the owning shard
+    /// (and, once shipped, the supervised-lease layer). Kept for tests until
+    /// the retirement migration.
     pub fn cancel_task(&self, task_id: TaskId) -> Result<()> {
         match self.cancel_task_outcome(task_id)? {
             CancelOutcome::Accepted => Ok(()),
@@ -3540,6 +3563,9 @@ impl MultiCoreRuntime {
     }
 
     /// Send ping messages between all CPU cores
+    /// **RETIRED (2026-11-08 contract)** — demo API with no production
+    /// callers; cross-core ping does not exist in the two-layer boundary
+    /// model (cores are self-governing).
     pub fn ping_all(&self) -> Result<()> {
         // Send ping messages between all pairs of cores
         for (from_core, sender) in self.core_senders.iter().enumerate() {
@@ -3792,6 +3818,10 @@ impl MultiCoreRuntime {
     }
 
     /// Block on a future on a specific CPU core
+    /// **RETIRED (2026-11-08 contract)** — declared unavailable since its
+    /// inception (EX-002's convergence target); superseded by the
+    /// single-context model: control planes deliver construction recipes
+    /// instead of dispatching futures.
     pub fn block_on_cpu<F>(&self, core_id: usize, future: F) -> Result<F::Output>
     where
         F: Future,
