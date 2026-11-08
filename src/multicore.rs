@@ -474,21 +474,26 @@ fn drain_wakeup_eventfd(fd: RawFd) {
 
 /// Message types for inter-core communication
 pub enum CoreMessage {
-    /// Execute a task on this core
+    /// Execute a task on this core.
+    ///
+    /// Delivery is the whole contract: `try_send` success means the task is
+    /// the owner shard's responsibility; admission into the arena happens
+    /// asynchronously on the owner (a defensive slot-collision reject is
+    /// reported via `tracing`, never via a blocking acknowledgement — the
+    /// invented 1s admission-ack deadline was removed; see the
+    /// spawn-delivery semantics mapping and `tests/spawn_delivery_probe.rs`).
     Task {
         id: TaskId,
         future: Pin<Box<dyn Future<Output = ()> + Send>>,
-        reply: Option<std::sync::mpsc::Sender<TaskAdmissionOutcome>>,
     },
     /// Ping from another core (load balancing)
     Ping { from_core: usize },
     /// Shutdown signal
     Shutdown,
-    /// Cancel a task
-    CancelTask {
-        task_id: TaskId,
-        reply: std::sync::mpsc::Sender<CancelOutcome>,
-    },
+    /// Cancel a task on the shard that owns it. Delivery-only: the owner
+    /// performs the cancellation asynchronously; no acknowledgement channel
+    /// exists (the invented 1s ack wait was removed with it).
+    CancelTask { task_id: TaskId },
     /// Retire an I/O token on the shard that owns it.
     ///
     /// Posted by the owner of the underlying resource when that owner is
@@ -524,13 +529,6 @@ fn build_timer_cancel_outbox(
         }
         wakeup.notify();
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskAdmissionOutcome {
-    Accepted,
-    Rejected,
-    RuntimeStopping,
 }
 
 /// Owner acknowledgement for a cancellation request.
@@ -2059,7 +2057,7 @@ impl CpuCore {
                 continue;
             }
             match self.message_inbox.try_recv() {
-                Ok(CoreMessage::Task { id, future, reply }) => {
+                Ok(CoreMessage::Task { id, future }) => {
                     tracing::debug!(
                         "Core {} got task {:?}, {} ready",
                         self.id,
@@ -2068,16 +2066,12 @@ impl CpuCore {
                     );
                     let task = Task::from_pinned(id, future);
                     if !self.task_queue.insert_external(id.key(), task) {
-                        if let Some(reply) = reply {
-                            let _ = reply.send(TaskAdmissionOutcome::Rejected);
-                        } else {
-                            tracing::error!(
-                                "Core {} rejected detached task {:?}: slot occupied",
-                                self.id,
-                                id
-                            );
-                        }
-                        tracing::warn!("Core {} rejected task {:?}: slot occupied", self.id, id);
+                        tracing::error!(
+                            "Core {} rejected task {:?}: slot occupied (admission is \
+                             asynchronous since delivery became the spawn contract)",
+                            self.id,
+                            id
+                        );
                         processed += 1;
                         continue;
                     }
@@ -2092,9 +2086,6 @@ impl CpuCore {
                         self.metrics.max_ready_queue_len.max(self.ready_queue.len());
                     self.local_task_count += 1;
                     self.metrics.tasks_spawned += 1;
-                    if let Some(reply) = reply {
-                        let _ = reply.send(TaskAdmissionOutcome::Accepted);
-                    }
                     processed += 1;
                 }
                 Ok(CoreMessage::Ping { from_core }) => {
@@ -2106,8 +2097,10 @@ impl CpuCore {
                     self.draining = true;
                     processed += 1;
                 }
-                Ok(CoreMessage::CancelTask { task_id, reply }) => {
-                    // Remove task from queue if it exists
+                Ok(CoreMessage::CancelTask { task_id }) => {
+                    // Remove task from queue if it exists. Delivery-only: the
+                    // requesting thread already got its definitive outcome at
+                    // `try_send` time; this shard just performs the cancel.
                     let outcome = if self
                         .task_queue
                         .get(task_id.key())
@@ -2122,8 +2115,7 @@ impl CpuCore {
                     } else {
                         CancelOutcome::NotFound
                     };
-                    let _ = reply.send(outcome);
-                    tracing::trace!("Cancelled task {:?}", task_id);
+                    tracing::trace!("Task {:?} cancel outcome: {outcome:?}", task_id);
                     processed += 1;
                 }
                 Ok(CoreMessage::CancelIoToken { token }) => {
@@ -2924,12 +2916,13 @@ impl MultiCoreRuntime {
     }
 
     /// Enqueue a cross-thread task without synchronously waiting for the
-    /// owner shard to acknowledge admission. This is for foreign runtimes
-    /// whose `spawn` contract cannot return an admission result (for example,
-    /// Quinn's runtime trait). The bounded inbox still provides backpressure;
-    /// this only avoids blocking the caller while a parked shard is waking.
-    /// The owner reports an impossible slot collision through tracing because
-    /// the foreign trait has no acknowledgement channel.
+    /// owner shard to acknowledge admission.
+    ///
+    /// Since delivery became the spawn contract (the invented 1s
+    /// admission-ack deadline was removed), this is the same shape as
+    /// [`MultiCoreRuntime::spawn`] on the foreign path; it remains a separate
+    /// entry point so foreign-runtime adapters (Quinn, hyper) read as
+    /// deliberate fire-and-forget callers.
     pub fn spawn_detached<F>(&self, future: F) -> Result<TaskId>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -2956,7 +2949,6 @@ impl MultiCoreRuntime {
             let message = CoreMessage::Task {
                 id: task_id,
                 future,
-                reply: None,
             };
             match self.core_senders[core_id].try_send(message) {
                 Ok(()) => {
@@ -3185,24 +3177,21 @@ impl MultiCoreRuntime {
             .saturating_add(self.core_senders[core_id].len())
     }
 
-    /// Internal helper to spawn a task on a specific core
+    /// Internal helper to spawn a task on a specific core.
+    ///
+    /// Delivery is the whole contract: a successful `try_send` returns the
+    /// task id immediately — no invented admission-ack deadline blocks the
+    /// caller (owner verdict: "那个一秒写死超时肯定是错的"). The bounded
+    /// inbox provides the real backpressure via `Full`.
     fn spawn_on_core<F>(&self, core_id: usize, task_id: TaskId, future: F) -> Result<TaskId>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         let _admission = self.begin_admission()?;
-        let is_worker = current_core_id().is_some();
-        let (reply_tx, reply_rx) = if is_worker {
-            (None, None)
-        } else {
-            let (tx, rx) = std::sync::mpsc::channel();
-            (Some(tx), Some(rx))
-        };
         // Send task to selected core
         let message = CoreMessage::Task {
             id: task_id,
             future: Box::pin(DetachedTaskFuture::new(future)),
-            reply: reply_tx,
         };
 
         match self.core_senders[core_id].try_send(message) {
@@ -3220,25 +3209,7 @@ impl MultiCoreRuntime {
         }
 
         tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
-        if let Some(reply_rx) = reply_rx {
-            self.await_task_admission(reply_rx)?;
-        }
         Ok(task_id)
-    }
-
-    fn await_task_admission(
-        &self,
-        reply_rx: std::sync::mpsc::Receiver<TaskAdmissionOutcome>,
-    ) -> Result<()> {
-        match reply_rx
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap_or(TaskAdmissionOutcome::RuntimeStopping)
-        {
-            TaskAdmissionOutcome::Accepted => Ok(()),
-            outcome => Err(RuntimeError::TaskFailed(format!(
-                "task admission outcome: {outcome:?}"
-            ))),
-        }
     }
 
     fn spawn_on_any_core(
@@ -3247,7 +3218,6 @@ impl MultiCoreRuntime {
         future: Pin<Box<dyn Future<Output = ()> + Send>>,
     ) -> Result<TaskId> {
         let _admission = self.begin_admission()?;
-        let is_worker = current_core_id().is_some();
         let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
             Box::pin(DetachedTaskFuture::new(future));
         let mut disconnected = 0usize;
@@ -3266,23 +3236,13 @@ impl MultiCoreRuntime {
                 }
             }
             let task_id = self.next_task_id_for_core(core_id)?;
-            let (reply_tx, reply_rx) = if is_worker {
-                (None, None)
-            } else {
-                let (tx, rx) = std::sync::mpsc::channel();
-                (Some(tx), Some(rx))
-            };
             let message = CoreMessage::Task {
                 id: task_id,
                 future,
-                reply: reply_tx,
             };
             match self.core_senders[core_id].try_send(message) {
                 Ok(()) => {
                     self.notify_core(core_id);
-                    if let Some(reply_rx) = reply_rx {
-                        self.await_task_admission(reply_rx)?;
-                    }
                     return Ok(task_id);
                 }
                 Err(TrySendError::Full(CoreMessage::Task {
@@ -3322,7 +3282,6 @@ impl MultiCoreRuntime {
         timeout: Duration,
     ) -> Result<TaskId> {
         let _admission = self.begin_admission()?;
-        let is_worker = current_core_id().is_some();
         let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
             Box::pin(DetachedTaskFuture::new(future));
         let deadline = Instant::now() + timeout;
@@ -3331,23 +3290,13 @@ impl MultiCoreRuntime {
             for offset in 0..self.num_cores {
                 let core_id = (start_core + offset) % self.num_cores;
                 let task_id = self.next_task_id_for_core(core_id)?;
-                let (reply_tx, reply_rx) = if is_worker {
-                    (None, None)
-                } else {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    (Some(tx), Some(rx))
-                };
                 let message = CoreMessage::Task {
                     id: task_id,
                     future,
-                    reply: reply_tx,
                 };
                 match self.core_senders[core_id].try_send(message) {
                     Ok(()) => {
                         self.notify_core(core_id);
-                        if let Some(reply_rx) = reply_rx {
-                            self.await_task_admission(reply_rx)?;
-                        }
                         tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
                         return Ok(task_id);
                     }
@@ -3387,29 +3336,18 @@ impl MultiCoreRuntime {
         timeout: Duration,
     ) -> Result<TaskId> {
         let _admission = self.begin_admission()?;
-        let is_worker = current_core_id().is_some();
         let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
             Box::pin(DetachedTaskFuture::new(future));
         let deadline = Instant::now() + timeout;
 
         loop {
-            let (reply_tx, reply_rx) = if is_worker {
-                (None, None)
-            } else {
-                let (tx, rx) = std::sync::mpsc::channel();
-                (Some(tx), Some(rx))
-            };
             let message = CoreMessage::Task {
                 id: task_id,
                 future,
-                reply: reply_tx,
             };
             match self.core_senders[core_id].try_send(message) {
                 Ok(()) => {
                     self.notify_core(core_id);
-                    if let Some(reply_rx) = reply_rx {
-                        self.await_task_admission(reply_rx)?;
-                    }
                     tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
                     return Ok(task_id);
                 }
@@ -3563,7 +3501,19 @@ impl MultiCoreRuntime {
         }
     }
 
-    /// Request cancellation and wait for the owner shard's acknowledgement.
+    /// Request cancellation and return the **delivery** outcome immediately.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10): the old implementation blocked
+    /// the caller for up to an invented 1s deadline waiting for the owner
+    /// shard's acknowledgement, misreporting that timeout as
+    /// `RuntimeStopping`. Now every outcome is definitive at call time:
+    /// - `Accepted`: the cancel request was delivered to the owner shard's
+    ///   bounded inbox — the owner performs the cancellation asynchronously.
+    ///   A task that no longer exists is not reported here; delivering a
+    ///   cancel for it is a harmless no-op on the owner.
+    /// - `NotFound`: the owner shard does not exist (out-of-range id).
+    /// - `Backpressured`: the owner inbox is full — retry or treat as shed.
+    /// - `RuntimeStopping`: the runtime is shutting down or the shard exited.
     pub fn cancel_task_outcome(&self, task_id: TaskId) -> Result<CancelOutcome> {
         // Check if runtime is running
         let state = self.state.load(Ordering::Acquire);
@@ -3579,20 +3529,14 @@ impl MultiCoreRuntime {
         let Some(sender) = self.core_senders.get(core_id) else {
             return Ok(CancelOutcome::NotFound);
         };
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        if let Err(error) = sender.try_send(CoreMessage::CancelTask {
-            task_id,
-            reply: reply_tx,
-        }) {
-            return Ok(match error {
-                TrySendError::Full(_) => CancelOutcome::Backpressured,
-                TrySendError::Disconnected(_) => CancelOutcome::RuntimeStopping,
-            });
+        match sender.try_send(CoreMessage::CancelTask { task_id }) {
+            Ok(()) => {
+                self.notify_core(core_id);
+                Ok(CancelOutcome::Accepted)
+            }
+            Err(TrySendError::Full(_)) => Ok(CancelOutcome::Backpressured),
+            Err(TrySendError::Disconnected(_)) => Ok(CancelOutcome::RuntimeStopping),
         }
-        self.notify_core(core_id);
-        Ok(reply_rx
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap_or(CancelOutcome::RuntimeStopping))
     }
 
     /// Send ping messages between all CPU cores

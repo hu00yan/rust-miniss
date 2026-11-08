@@ -1057,12 +1057,31 @@ fn admission_rejects_spawn_after_shutdown_cutoff() {
 }
 
 #[test]
-fn cancel_routes_to_owner_and_rejects_missing_shard() {
+fn cancel_delivery_outcomes_route_by_owner_shard() {
+    use rust_miniss::multicore::CancelOutcome;
     let _test_lock = runtime_test_lock();
     let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-    let foreign =
-        rust_miniss::waker::TaskId::from_key(rust_miniss::waker::TaskKey::new(1, 7, 0, 1));
-    assert!(runtime.cancel_task(foreign).is_err());
+
+    // Out-of-range owner shard: definitive NotFound at delivery time.
+    // TaskKey::new(runtime_generation, shard, slot, generation).
+    let unknown_shard =
+        rust_miniss::waker::TaskId::from_key(rust_miniss::waker::TaskKey::new(1, 9, 0, 1));
+    assert_eq!(
+        runtime.cancel_task_outcome(unknown_shard).unwrap(),
+        CancelOutcome::NotFound
+    );
+    assert!(runtime.cancel_task(unknown_shard).is_err());
+
+    // In-range shard without a matching task: delivery still succeeds — the
+    // cancel is a harmless no-op on the owner (delivery semantics since the
+    // invented 1s acknowledgement deadline was removed).
+    let in_range_missing =
+        rust_miniss::waker::TaskId::from_key(rust_miniss::waker::TaskKey::new(1, 1, 0, 1));
+    assert_eq!(
+        runtime.cancel_task_outcome(in_range_missing).unwrap(),
+        CancelOutcome::Accepted
+    );
+
     runtime.shutdown().unwrap();
     match Arc::try_unwrap(runtime) {
         Ok(rt) => rt.join().unwrap(),
@@ -1071,7 +1090,7 @@ fn cancel_routes_to_owner_and_rejects_missing_shard() {
 }
 
 #[test]
-fn cancel_reports_owner_acknowledgement() {
+fn cancel_delivers_to_owner_shard() {
     use rust_miniss::multicore::CancelOutcome;
     let _test_lock = runtime_test_lock();
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();

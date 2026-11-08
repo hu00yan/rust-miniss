@@ -549,3 +549,32 @@ timer_residual_probe.rs`）；S6/P6 的五个不一致实例；变异实验存�
   记账开销可观，child 追踪退化为 opt-in 层。
 - 若 typestate 在新资源上被证明有编译期收益（误序成为真实 bug 类），按
   descriptor 先例逐类引入。
+
+## 2026-11-07 删除发明常数 deadline：spawn/cancel 确定性交付语义
+
+**选择了什么：** 同步 spawn 族与 cancel 族不再阻塞等待 owner shard 的
+acknowledgement——`CoreMessage::Task`/`CancelTask` 的 reply 通道整体拆除
+（含 `TaskAdmissionOutcome` enum 与 `await_task_admission`），每个结果在
+调用时刻即确定。语义映射表（AGENTS.md MUST #10）：
+
+| API | 旧语义 | 新语义 |
+|---|---|---|
+| `spawn`/`spawn_on`（非 worker） | Ok=已准入（阻塞 ≤1s；超时谎报 RuntimeStopping） | Ok=已投递 owner bounded inbox（确定性 try_send）；Full→Err、Disconnected→Err；准入在 owner 异步完成，防御性 slot 冲突走 tracing |
+| `spawn_wait`/`spawn_on_wait` | 用户超时管容量 + 1s 常数管准入（async fn 内隐藏阻塞） | 用户超时只管容量（其文档契约），投递即返回 |
+| `cancel_task`/`cancel_task_outcome` | Accepted=owner 确认已取消（阻塞 ≤1s；超时谎报） | Accepted=取消请求已投递（owner 异步执行；对不存在任务是 no-op）；NotFound 仅限 owner shard 越界；Full→Backpressured |
+| worker 线程调用 | 本就无等待（reply None） | 不变 |
+
+**拒绝了什么：** 无上限阻塞等真回执（wedged shard 挂死调用方）；为"真取消
+确认"新增 async 变体（无生产调用方——`cancel_task` 仅测试使用，YAGNI）；
+保留 reply 字段但无人消费（CancelIoToken 式半成品模式复发）。
+
+**证据：** `tests/spawn_delivery_probe.rs` 双探针——busy-spin 占住 shard
+单次 poll 300ms，修复前 spawn/cancel 各阻塞 270ms（RED，单次确定性）；修复
+后 <100ms 返回（GREEN）。全矩阵 68 目标 GREEN；`just fast` GREEN（203+6）；
+clippy -D warnings GREEN。quic_shutdown_props 间歇失败经 stash 对照在干净
+main 同频率复现（5/6 过），与本报无因果（finding #49 既有）。
+
+**推翻条件：** 若出现需要同步准入确认的真实调用方，提供显式 async 变体
+（`spawn_admitted().await`），永不恢复发明常数；若 cancel 需要"真取消确认"，
+同路数。`spawn` 与 `spawn_detached` 在外部线程语义现已重合，保留两个名字
+作为意图标注，合并留待 supervised-lease 批次。
