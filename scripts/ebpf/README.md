@@ -7,13 +7,19 @@ eBPF 观测的是**真实运行中内核半边的行为**（提交/完成延迟�
 
 ## 运行环境
 
-OrbStack Ubuntu VM（`orb run -m ubuntu`），内核 7.x，仓库经 `/mnt/mac` 挂载。
-bpftrace 需 root（VM 内 `sudo` 免密）。安装：`sudo apt-get install -y bpftrace`。
+OrbStack Ubuntu VM（`orb run -m ubuntu`，`scripts/lib/vm.sh` 统一封装路径与
+执行），内核 7.x，仓库经 `/mnt/mac` 挂载。bpftrace 需 root（VM 内 `sudo`
+免密）。缺前置时入口脚本会给出对应安装提示（如 `sudo apt-get install -y
+bpftrace`）。
 
 ```bash
-just obs-ebpf                        # 列出可用 io_uring tracepoint（环境自检）
-just obs-ebpf io_uring_enter.bt 10   # 跑指定脚本 10 秒
+just obs-ebpf                        # 环境自检：orb/VM/bpftrace/sudo 前置 + 可用 io_uring tracepoint 列表
+just obs-ebpf io_uring_enter.bt 10   # 在 VM 内 sudo 跑指定脚本 10 秒（timeout 到点收尾）
+./scripts/ebpf/run.sh io_uring_enter.bt 10   # 等价直接调用（just 配方是一行转发）
 ```
+
+脚本名按裸名解析到 `scripts/ebpf/` 下；也可传仓库相对或绝对路径。入口逻辑
+（前置检查、路径解析、执行）在 `scripts/ebpf/run.sh`。
 
 ## 脚本与用途
 

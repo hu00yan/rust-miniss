@@ -131,46 +131,25 @@ bench-smoke baseline="":
 
 # ─── eBPF 观测（Linux/io_uring 优先；OrbStack VM） ──────────────
 
-# 无参数：环境自检（VM 内核可用的 io_uring tracepoint 列表）。
-# 带 script：`just obs-ebpf io_uring_enter.bt 15` 在 VM 内 sudo 跑该脚本。
-# 脚本与分工见 scripts/ebpf/README.md（Rust 探针 vs eBPF 的边界）。
+# 无参数：环境自检（orb/VM/bpftrace/sudo 前置 + VM 内核可用的 io_uring
+# tracepoint 列表）。带 script：`just obs-ebpf io_uring_enter.bt 15` 在 VM
+# 内 sudo 跑该脚本。逻辑在 scripts/ebpf/run.sh；脚本与分工见
+# scripts/ebpf/README.md（Rust 探针 vs eBPF 的边界）。
 obs-ebpf script="" duration="15":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-    VMROOT="/mnt/mac${ROOT}"
-    if [ -z "{{script}}" ]; then
-        orb run -m ubuntu bash -lc \
-          "sudo bpftrace -l 'tracepoint:io_uring:*'; echo '---'; bpftrace --version"
-    else
-        orb run -m ubuntu bash -lc \
-          "cd $VMROOT && timeout {{duration}} sudo bpftrace scripts/ebpf/{{script}}"
-    fi
+    ./scripts/ebpf/run.sh '{{script}}' '{{duration}}'
 
 # ─── 混沌（Linux/io_uring 腿；oracle = 最终完成 + 账本清零） ────
 
 # 真实网络损伤下的 QUIC 生命周期腿。oracle 原则见 scripts/chaos/README.md：
 # 混沌腿不用固定 bound 断言；固定 bound 失败且事件不完成才是缺陷。
+# netem 生命周期（trap 保证 qdisc 清理）与前置检查在 scripts/chaos/netem.sh。
 chaos-netem delay="10ms" loss="1%":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-    VMROOT="/mnt/mac${ROOT}"
-    orb run -m ubuntu bash -lc \
-      "cd $VMROOT && export CARGO_TARGET_DIR=\$HOME/lt-target && \
-       sudo tc qdisc add dev lo root netem delay {{delay}} loss {{loss}} && \
-       cargo test --test quic_shutdown_props --test quic_lifecycle_props -- --test-threads=1; rc=\$?; \
-       sudo tc qdisc del dev lo root; exit \$rc"
+    ./scripts/chaos/netem.sh '{{delay}}' '{{loss}}'
 
-# 5 秒 shard 冻结混沌探针（交付语义 / 有界关停 / join 缺口观察 / 账本清零）。
+# 5 秒 shard 冻结混沌探针（交付语义 / 有界关停 / #53 修复 pin / 账本清零）。
+# 逻辑在 scripts/chaos/run_freeze.sh。
 chaos-freeze:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-    VMROOT="/mnt/mac${ROOT}"
-    orb run -m ubuntu bash -lc \
-      "cd $VMROOT && export CARGO_TARGET_DIR=\$HOME/lt-target && \
-       cargo test --test chaos_shard_freeze -- --test-threads=1"
+    ./scripts/chaos/run_freeze.sh
 
 # ─── Review ─────────────────────────────────────────────────────
 

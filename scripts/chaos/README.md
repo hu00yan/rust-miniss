@@ -28,9 +28,17 @@
 ## 运行
 
 ```bash
-just chaos-netem            # netem 10ms±5ms + 1% loss 下的 QUIC 关停/生命周期腿
+just chaos-netem            # netem 10ms + 1% loss 下的 QUIC 关停/生命周期腿
+just chaos-netem 1ms 0%     # 自定义损伤参数（delay loss）
 just chaos-freeze           # 5s shard 冻结探针（交付语义 + 有界关停 + 账本清零）
+
+# 等价直接调用（just 配方是一行转发）：
+./scripts/chaos/netem.sh 10ms 1% [测试名过滤词...]   # netem 生命周期在此脚本；qdisc 由 trap 保证清理（测试失败/Ctrl-C 也会移除）
+./scripts/chaos/run_freeze.sh
 ```
+
+前置（VM 运行、VM 内 tc/sudo 免密）由 `scripts/lib/vm.sh` 统一检查，缺失时
+给出可执行的修复提示；VM 路径映射与 cargo 调度也在该文件，不在配方里内联。
 
 ## 已发现的混沌产出
 
