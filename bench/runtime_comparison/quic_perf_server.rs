@@ -140,7 +140,7 @@ fn run_miniss(
         let key = key.clone_key();
 
         runtime
-            .spawn_on(core_id, async move {
+            .start_on(core_id, move || async move {
                 let udp_sock = match bind_quic_socket(addr) {
                     Ok(s) => s,
                     Err(e) => {

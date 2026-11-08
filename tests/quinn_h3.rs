@@ -441,9 +441,9 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
     let client_runtime = io_runtime.clone();
 
     io_runtime
-        .spawn_on(0, {
+        .start_on(0, {
             let quic_runtime = quic_runtime.clone();
-            async move {
+            move || async move {
                 let result = async {
                     let socket = UdpSocket::bind("127.0.0.1:0")?;
                     let endpoint = quinn::Endpoint::new(
@@ -524,7 +524,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
         .unwrap();
 
     io_runtime
-        .spawn_on(1, async move {
+        .start_on(1, move || async move {
             let result = async {
                 let server_addr = addr_rx.await.map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "address sender")

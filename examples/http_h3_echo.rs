@@ -191,7 +191,7 @@ fn main() -> io::Result<()> {
         let server_config = server_config.clone();
         let endpoint_ready_tx = endpoint_ready_tx.clone();
         runtime
-            .spawn_on(core_id, async move {
+            .start_on(core_id, move || async move {
                 // Bind and construct the endpoint ON this shard so quinn's
                 // driver task is spawn_local'd here and stays here.
                 let socket = match bind_reuse_port_udp(addr) {
@@ -281,7 +281,7 @@ fn main() -> io::Result<()> {
         // "QUIC socket owned by shard X, polled from shard Y".
         let (result_tx, result_rx) = futures::channel::oneshot::channel();
         runtime
-            .spawn_on(0, async move {
+            .start_on(0, move || async move {
                 let result = async {
                     let socket = UdpSocket::bind("127.0.0.1:0")
                         .map_err(|e| format!("client udp bind: {e}"))?;

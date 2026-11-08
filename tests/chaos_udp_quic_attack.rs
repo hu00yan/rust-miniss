@@ -522,13 +522,13 @@ fn test_quic_malformed_packet_flood() {
             let (accepted_conn_tx, accepted_conn_rx) = futures::channel::oneshot::channel();
 
             runtime
-                .spawn_on(0, {
+                .start_on(0, {
                     let endpoint = guard.endpoint().clone();
                     let limits = Arc::new(QuicLimits {
                         max_connections: 100,
                         use_retry: false,
                     });
-                    async move {
+                    move || async move {
                         let mut acceptor = QuicAcceptor::new(endpoint, limits);
                         let _ = ready_tx.send(());
 
@@ -714,13 +714,13 @@ fn test_quic_handshake_abort_storm() {
             let (counters_tx, counters_rx) = futures::channel::oneshot::channel();
 
             runtime
-                .spawn_on(0, {
+                .start_on(0, {
                     let endpoint = guard.endpoint().clone();
                     let limits = Arc::new(QuicLimits {
                         max_connections: 100,
                         use_retry: false,
                     });
-                    async move {
+                    move || async move {
                         let mut acceptor = QuicAcceptor::new(endpoint, limits);
                         // Acceptor runs until endpoint is drained/closed.
                         while acceptor.next_connection().await.is_some() {}

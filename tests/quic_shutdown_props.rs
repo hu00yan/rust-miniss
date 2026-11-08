@@ -123,9 +123,9 @@ fn guard_drains_bounded_and_visible() {
         // drain ends the endpoint.
         let (accepted_tx, accepted_rx) = futures::channel::oneshot::channel();
         runtime
-            .spawn_on(0, {
+            .start_on(0, {
                 let endpoint = guard.endpoint().clone();
-                async move {
+                move || async move {
                     let mut acceptor = QuicAcceptor::new(
                         endpoint,
                         Arc::new(rust_miniss::quic::QuicLimits::default()),
@@ -201,9 +201,9 @@ fn guard_drop_reports_drain_outcome() {
         // guard's background drain has reported.
         let (hold_tx, hold_rx) = futures::channel::oneshot::channel::<()>();
         runtime
-            .spawn_on(0, {
+            .start_on(0, {
                 let endpoint = guard.endpoint().clone();
-                async move {
+                move || async move {
                     let mut acceptor = QuicAcceptor::new(
                         endpoint,
                         Arc::new(rust_miniss::quic::QuicLimits::default()),
@@ -276,9 +276,9 @@ fn driver_loss_is_bounded_visible() {
 
         // Acceptor on the endpoint's shard: take the connection and hold it.
         runtime
-            .spawn_on(0, {
+            .start_on(0, {
                 let endpoint = guard.endpoint().clone();
-                async move {
+                move || async move {
                     let mut acceptor = QuicAcceptor::new(
                         endpoint,
                         Arc::new(rust_miniss::quic::QuicLimits::default()),

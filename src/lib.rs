@@ -13,8 +13,8 @@
 //!
 //! let runtime = MultiCoreRuntime::new(Some(4)).unwrap();
 //!
-//! // Spawn tasks on core threads
-//! runtime.spawn(async {
+//! // Start a task on core 0: ship a factory to the owning shard
+//! runtime.start_on(0, || async {
 //!     println!("Running on a core thread");
 //! }).unwrap();
 //!

@@ -127,7 +127,7 @@ fn aggregation_is_the_arithmetic_fold_of_every_shard() {
         for _ in 0..on_this_shard {
             let tx = tx.clone();
             runtime
-                .spawn_on(core_id, async move {
+                .start_on(core_id, move || async move {
                     tx.send(()).unwrap();
                 })
                 .unwrap();
@@ -232,7 +232,7 @@ fn publication_is_visible_without_any_sampler_pass() {
         for _ in 0..TASKS_PER_SHARD {
             let tx = tx.clone();
             runtime
-                .spawn_on(core_id, async move {
+                .start_on(core_id, move || async move {
                     tx.send(()).unwrap();
                 })
                 .unwrap();
@@ -303,7 +303,7 @@ fn final_publication_fires_regardless_of_the_publication_interval() {
     for _ in 0..TASKS {
         let tx = tx.clone();
         runtime
-            .spawn(async move {
+            .start_on(0, move || async move {
                 tx.send(()).unwrap();
             })
             .unwrap();
@@ -362,7 +362,7 @@ fn scrapes_during_shutdown_leave_no_control_state_behind() {
         for core_id in 0..2 {
             let tx = tx.clone();
             runtime
-                .spawn_on(core_id, async move {
+                .start_on(core_id, move || async move {
                     tx.send(()).ok();
                 })
                 .unwrap();
@@ -548,7 +548,7 @@ fn concurrent_scrapes_during_worker_activity_stay_consistent() {
         let core_id = index % SHARDS;
         let tx = tx.clone();
         runtime
-            .spawn_on(core_id, async move {
+            .start_on(core_id, move || async move {
                 tx.send(()).unwrap();
             })
             .unwrap();

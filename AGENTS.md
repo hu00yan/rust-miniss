@@ -31,7 +31,7 @@
 | 8 | If a compile error seems to require `Arc<Mutex<T>>`, **stop and propose a shard-local design instead**. | This is a signal that state ownership is wrong, not that a lock is needed. |
 | 9 | No resolving flakes by re-running ("rerun until green"). A flaky finding must be converted: isolate the mechanism → write a single-run deterministic mechanism probe → fix → keep the probe as a permanent regression pin. | Nondeterministic evidence hides deterministic bugs (findings #50 failed 9/9 yet was filed as load-sensitive). |
 | 10 | No unplanned emergent concepts in a diff without registration. Every new type, channel, sentinel constant, or protocol introduced by a change that the task did not plan must be flagged in review with a necessity argument — absorbed into an existing abstraction, deepened into a design item, or removed. | Unregistered emergent mechanisms accrete into parallel half-built systems (e.g. `CancelIoToken` shipped with a consumer and no producer; three coexisting lifecycle channels). |
-| 11 | **Cross-core task shipping is retired (code kept, no new use).** `MultiCoreRuntime::spawn`/`spawn_on` (from non-owner threads), `spawn_wait`/`spawn_on_wait`, `cancel_task`/`cancel_task_outcome`, `ping_all`, `block_on_cpu` must not gain new callers. Startup ships construction recipes (per-core factories — "别移动 future，发送构造配方"); on-core work uses `spawn_local`; the adapter seams (`spawn_detached`) migrate to factories in the supervised-lease batch, after which the retired code is deleted. Whitelisted cross-core patterns: (a) **shard-private-write / global-read telemetry** (fixed per-core slots like `CoreMetricsSlot` — owner writes, everyone reads, no coordination); (b) bounded cleanup routes (quarantine/abandon messages — needed while resources can die off-owner); (c) control-plane commands (startup factories, bounded shutdown, snapshots). | The coordination object is where every lifecycle defect of 2026-11 lived (admission ack, shutdown choreography, cancel routing, done channels). monoio/Seastar avoid the class by not having a coordinator; the two-layer boundary converges us to the same shape without giving up cross-core cleanup. |
+| 11 | **Cross-core task shipping is retired (code deleted 2026-11-08).** The former `spawn`/`spawn_on`/`spawn_wait`/`spawn_on_wait`/`cancel_task`/`cancel_task_outcome`/`ping_all`/`block_on_cpu` API family was deleted outright (owner ruling 2026-11-08: skip the two-phase keep-then-delete, delete directly). The only remaining cross-core shapes are (a) **`CoreMessage::StartTask` construction-recipe delivery** (control plane → core over the bounded inbox — factories are `Send`, futures are built and polled only on the owner shard and may hold `!Send` state; "别移动 future，发送构造配方") and (b) **SPMR monitoring slots** (shard-private-write / global-read, fixed per-core slots like `CoreMetricsSlot` — owner writes, everyone reads, no coordination). On-core work uses `spawn_local`; the foreign-runtime adapter seam is `spawn_detached`; bounded owner-routed cleanup and control-plane commands (bounded shutdown, snapshots) remain bounded messages. | The coordination object is where every lifecycle defect of 2026-11 lived (admission ack, shutdown choreography, cancel routing, done channels). monoio/Seastar avoid the class by not having a coordinator; deleting the coordinator outright converges us to the same shape without giving up cross-core cleanup. |
 
 ---
 
@@ -217,12 +217,13 @@ cargo-mutants，`--file src/quic.rs --file src/multicore.rs`，`--timeout 60`
    有必要回头深看设计，没必要就干掉"。
 5. **MUST NOT #11（跨核任务投递退役，2026-11-08）**：`spawn`/`spawn_on`
    （非 owner 调用）、`spawn_wait`/`spawn_on_wait`、`cancel_task` 族、
-   `ping_all`、`block_on_cpu` 保留代码但不得新增调用方；启动改为邮寄构造配方
-   （per-core 工厂），核上工作用 `spawn_local`，适配器 seam 由 supervised-lease
-   批次迁移后删除退役代码。白名单跨核模式：(a) shard 私有写/全局读遥测
-   （`CoreMetricsSlot` 形状的固定槽位）；(b) bounded 清理路由；(c) 控制面命令
-   （启动/有界关停/快照）。业主裁定原话："先把现在的这些跨核的能力全部退移掉，
-   就是不要使用，先不删除代码"。
+   `ping_all`、`block_on_cpu` 已于 2026-11-08 整体退役并直接删除代码（业主裁定
+   跳过两阶段保留，直接删除；原两阶段裁定"先把现在的这些跨核的能力全部退移掉，
+   就是不要使用，先不删除代码"不再适用）。现行唯一跨核形状：`CoreMessage::StartTask`
+   构造配方投递（控制面→核的有界 inbox；工厂 `Send`，future 只在 owner shard 上
+   构造与 poll，可持 `!Send` 状态）与 SPMR 监控槽位（shard 私写/全局只读）。
+   核上工作用 `spawn_local`，外部运行时适配 seam 为 `spawn_detached`；bounded
+   owner 路由清理与控制面命令（有界关停、快照）保持有界消息。
 5. 遗留审计清单（由本批涌现审计产生，后续批次处置）：`CoreMessage::CancelIoToken`
    （消费端无发送点的半成品——由统一机制替代或接线）、`IoRetirementMailbox`
    （与 core inbox 平行的第二通道——并入统一 OwnerMailbox 后由账本数据决定去留）、

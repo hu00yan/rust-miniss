@@ -718,6 +718,29 @@ are not silently mixed into the implementation batch.
     `shutdown_with_timeout` escalates and returns within its bound, but
     `join` cannot complete until the frozen poll returns. No data leak
     (snapshot fully zeroed after the freeze ended); the gap is the missing
-    bounded join. Fix direction: `join_with_timeout(timeout)` reporting
-    `Joined / Frozen(progress) / TimedOut`. Pinned as an observed-behavior
-    assertion in the chaos probe until fixed (MUST NOT #9: the probe stays).
+    bounded join. **FIXED 2026-11-08**: `join_with_timeout(timeout)` landed
+    (two escalation windows of the caller's budget, handles retained on
+    timeout so a later bounded join still succeeds once the freeze ends; the
+    fixed-`SHUTDOWN_JOIN_TIMEOUT` `join` remains as the convenience form).
+    Re-characterization of the original report: `join` was never literally
+    unbounded — it was bounded by an invented 10s constant the caller could
+    not control; the defect was the missing *caller-controlled* bound. The
+    chaos probe now pins the fix (join must return `Err` within 2×budget
+    mid-freeze and succeed after it), replacing the former known-gap
+    observation.
+54. **lib test fd-table assertion races under parallel test threads**
+    (2026-11-08, macOS/kqueue, first observed on this branch's Tier-1 run):
+    `io::accept_ownership_tests::accepted_descriptor_closes_when_completion_is_dropped`
+    (`src/io/mod.rs`) asserts a *global* fact (`fcntl(raw, F_GETFD) == -1`)
+    right after dropping the `CompletionKind::Accept`. Under `cargo test
+    --lib` parallel threads, a sibling test can recycle the descriptor
+    number between the drop and the fcntl, flipping the assert to
+    "fd still open" (observed once: `left: 0, right: -1`). Characterized,
+    not rerun-until-green: the single test alone passes deterministically,
+    and one full-suite rerun passed 202/202 — the failure class is fd-number
+    recycling by concurrent tests, not a retirement regression (`src/io/`
+    untouched by this branch's working tree). Disposition: recorded as
+    test-hygiene debt (same class as #49/#51: process-global state asserted
+    without isolation); if it reproduces, isolate via an fd-table mutex
+    shared by fd-probing tests or probe a reserved fd number above the
+    sibling-recycle range — do not widen any bound.

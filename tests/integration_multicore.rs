@@ -13,11 +13,12 @@ fn multicore_task_distribution() {
         AtomicUsize::new(0),
     ]);
 
+    let cores = runtime.cpu_count();
     runtime.block_on(async {
         for i in 0..4 {
             let counters = counters.clone();
             runtime
-                .spawn(async move {
+                .start_on(i % cores, move || async move {
                     for _j in 0..250 {
                         counters[i].fetch_add(1, Ordering::Relaxed);
                     }
@@ -61,7 +62,7 @@ fn multicore_sustained_cross_core_wake_pressure_drains_cleanly() {
         let completed = completed.clone();
         let completed_tx = completed_tx.clone();
         runtime
-            .spawn_on((index % (shard_count - 1)) + 1, async move {
+            .start_on((index % (shard_count - 1)) + 1, move || async move {
                 completed.fetch_add(1, Ordering::Relaxed);
                 completed_tx
                     .send(())
@@ -98,7 +99,7 @@ fn multicore_udp_owned_shards_exchange_and_close_cleanly() {
     const MESSAGES: usize = 128;
 
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             let socket = rust_miniss::net::AsyncUdpSocket::bind(
                 "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
             )
@@ -152,7 +153,7 @@ fn multicore_udp_owned_shards_exchange_and_close_cleanly() {
         .expect("admit server shard task");
 
     runtime
-        .spawn_on(1, async move {
+        .start_on(1, move || async move {
             let server_addr = addr_rx.await.expect("server shard remains live");
             let mut completions = Vec::with_capacity(MESSAGES);
             for index in 0..MESSAGES {

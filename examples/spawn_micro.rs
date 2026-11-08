@@ -14,7 +14,7 @@ fn main() {
     for _ in 0..iterations {
         let c = counter.clone();
         runtime
-            .spawn(async move {
+            .start_on(0, || async move {
                 c.fetch_add(1, Ordering::Relaxed);
             })
             .ok();

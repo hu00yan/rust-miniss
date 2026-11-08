@@ -31,7 +31,7 @@ fn sleep_registered_on_shard_dropped_on_foreign_thread_leaves_no_residual() {
     let (tx, rx) = std::sync::mpsc::channel::<SleepFuture>();
 
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             let sleep = registered_sleep(Duration::from_secs(60)).await;
             // Hand the registered future to the test thread, which drops it
             // off the owning shard: `SleepFuture::drop`'s cancel can only
@@ -66,7 +66,7 @@ fn sleep_registered_and_dropped_on_owner_shard_is_clean() {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
 
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             let sleep = registered_sleep(Duration::from_secs(60)).await;
             // Dropped exactly where it was registered: the direct
             // `cancel_timer_waker` path must clean it up.
@@ -95,7 +95,7 @@ fn naturally_expired_timer_leaves_no_residual() {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
 
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             rust_miniss::timer::sleep(Duration::from_millis(50)).await;
             tx.send(()).expect("test channel");
         })

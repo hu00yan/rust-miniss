@@ -244,7 +244,7 @@ fn tcp_multishot_accept_shutdown_drains_pending_listener() {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let task_runtime = runtime.clone();
     task_runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             let mut listener = AsyncTcpListener::bind(
                 "127.0.0.1:0"
                     .parse::<SocketAddr>()
@@ -296,7 +296,7 @@ fn tcp_multishot_accept_reclaims_multiple_overflow_bursts_on_listener_drop() {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let (armed_tx, armed_rx) = std::sync::mpsc::channel();
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             let mut listener = AsyncTcpListener::bind(
                 "127.0.0.1:0"
                     .parse::<SocketAddr>()
@@ -385,7 +385,7 @@ fn multicore_spawned_timer_future_completes() {
 
     guard
         .runtime()
-        .spawn(async move {
+        .start_on(0, move || async move {
             rust_miniss::sleep(Duration::from_millis(5)).await;
             tx.send(()).expect("send completion");
         })
@@ -419,7 +419,7 @@ fn multicore_spawned_async_file_future_completes() {
 
     guard
         .runtime()
-        .spawn(async move {
+        .start_on(0, move || async move {
             let file = AsyncFile::create(&task_path).expect("create");
             file.write_at(0, b"multicore io").await.expect("write");
             file.sync_all().await.expect("sync");
@@ -448,11 +448,12 @@ fn multicore_loaded_timer_shutdown_publishes_zero_termination_snapshot() {
     let guard = RuntimeGuard::new(MultiCoreRuntime::new(None).expect("runtime"));
     let (tx, rx) = std::sync::mpsc::channel();
 
+    let cores = guard.runtime().cpu_count();
     for task_number in 0..TASKS {
         let tx = tx.clone();
         guard
             .runtime()
-            .spawn(async move {
+            .start_on(task_number % cores, move || async move {
                 rust_miniss::sleep(Duration::from_millis((task_number % 4 + 1) as u64)).await;
                 tx.send(task_number)
                     .expect("completion receiver remains live");
@@ -957,27 +958,27 @@ fn multicore_worker_cross_core_spawn_does_not_deadlock() {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let rt = Arc::clone(&runtime);
 
-    // Core 0 spawns task on Core 1, which spawns task on Core 2, which spawns task on Core 0.
+    // Core 0 starts a task on Core 1, which starts a task on Core 2, which starts a task on Core 0.
     // Worker-to-worker dispatches must be non-blocking and never circular-deadlock.
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             let rt1 = Arc::clone(&rt);
-            rt.spawn_on(1, async move {
+            rt.start_on(1, move || async move {
                 let rt2 = Arc::clone(&rt1);
-                rt1.spawn_on(2, async move {
-                    rt2.spawn_on(0, async move {
+                rt1.start_on(2, move || async move {
+                    rt2.start_on(0, move || async move {
                         let _ = done_tx.send(());
                     })
-                    .expect("spawn on 0");
+                    .expect("start on 0");
                 })
-                .expect("spawn on 2");
+                .expect("start on 2");
             })
-            .expect("spawn on 1");
+            .expect("start on 1");
         })
-        .expect("spawn on 0");
+        .expect("start on 0");
 
     let received = done_rx.recv_timeout(Duration::from_millis(500));
-    assert!(received.is_ok(), "circular cross-core spawn deadlocked");
+    assert!(received.is_ok(), "circular cross-core start_on deadlocked");
 
     guard.finish();
 }

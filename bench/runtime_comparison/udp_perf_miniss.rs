@@ -63,7 +63,7 @@ fn main() -> io::Result<()> {
     for core_id in 0..cores {
         let ready_tx = ready_tx.clone();
         runtime
-            .spawn_on(core_id, async move {
+            .start_on(core_id, move || async move {
                 let socket = match AsyncUdpSocket::bind_reuse_port(addr) {
                     Ok(s) => {
                         let _ = ready_tx.send(Ok(core_id));

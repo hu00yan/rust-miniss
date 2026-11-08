@@ -22,7 +22,7 @@
 | 2026-10-15 | Aggregator owned by the runtime, not by a process-global registry | Each `MultiCoreRuntime` starts exactly one plain control-plane sampler thread inside `MultiCoreRuntime::new`, which owns the merged view as a plain local and answers scrape requests over a bounded `std::sync::mpsc` channel. Prometheus text rendering is hand-written in `src/metrics.rs`. | A process-global recorder behind `static mut`/`lazy_static`/`once_cell::sync::`/`std::sync::LazyLock` as the `metrics` + `metrics-exporter-prometheus` crates do; `Arc<Mutex<AggregatedMetrics>>` polled from the data plane; per-request atomic counters; a per-worker HTTP exporter thread. | AGENTS.md MUST NOT #4 forbids all four global spellings and the audit hard-fails them, so the global design is unimplementable here and also wrong: two runtimes in one process would merge into one series set. `./scripts/audit_architecture.sh` reports `RESULT: CLEAN`; `tests/metrics_aggregation.rs` asserts the merged total equals the fold of per-shard series for all 33 exported metrics. | Revisit if two runtimes in one process must be scraped as one series set, or if a lock-free versioned-snapshot publication is needed for scrape latency. — Fired 2026-10-31 (see the 2026-10-31 row): that branch is an *optional improvement*, and this row's pull design is deliberately retained as the fallback if the owner discards it. |
 | 2026-10-31 | Metrics control plane becomes loop-boundary single-writer push slots (extends the 2026-10-15 aggregator row; its revisit condition "lock-free versioned-snapshot publication" fired — as an optional improvement branch, not a rejection of the pull design) | Each worker publishes its already-maintained shard-local `CoreMetrics` fields into its own `CachePadded` single-writer slot at the existing event-loop boundary (the same place as `publish_ready_hint`, same cache-padding precedent), as a seqlock-style versioned snapshot: writer stores seq odd (`Relaxed`) then the 33 fields (`Relaxed`) then seq even (`Release`); reader Acquire-loads seq, Relaxed-loads fields, issues an Acquire fence, re-loads seq, retries up to 8 times, then falls back to individually-true values (every field is an aligned atomic, so even fallback values are real observations). Scrapes (`metrics_view`/`metrics_refresh`/`metrics_snapshot`) read the slots directly on the calling thread and the merged total is the fold of the per-shard slot values. Deleted entirely: the `miniss-metrics` aggregator thread, the periodic 1 Hz pass, the `CollectMetrics` message and its per-pass mpsc replies, and the sampler's admission-ticket sharing with spawn; the example's env-gated logger thread remains (embedder-side cadence) and now reads the same slots. | **Nothing** — recorded explicitly: the 2026-10-15 PULL + dedicated-thread design is *not* rejected; the probe already showed default-cadence interference below measurement resolution, so it stays the fallback if the owner discards this branch. Also skipped: the scrape-only intermediate form (probe option 1, which merely halves the periodic traffic) in favour of the full push form, and CPU pinning (probe option 3, rejected as theft-localization, not a fix). | Mechanism: `docs/review/metrics-interference-2026-10-31.md` (default-cadence sampler CPU 0 ticks on both threads, three-config rps median spread 0.6%, B-gear back-derivation of 0.37-0.45 ms control-plane CPU per pass) plus the owner's structural standard: every control-thread-initiated wakeup costs a context switch plus branch-predictor/cache pollution per worker per pass, while the push form rides wakeups that were already happening, so under load it adds zero extra switches. This branch's own measurements (orb 7 vCPU, 7 workers, ka32 `-t2 -c32 -d10s`, `MINISS_METRICS_INTERVAL_MS=1000`, io_uring, order-interleaved): steady-state thread inventory 10 → 9 with the env logger set (7 workers + example logger + main; without the env var exactly 8), verified per-thread from `/proc/<pid>/task/*/comm`; 6-round rps medians before 328,044 vs after 319,980 (−2.4%, per-round paired diffs −10.4%…+8.5% with unfixed sign, far inside this host's noise band; several rounds on both sides had multi-ms p99 outliers — no dose response); worker nonvoluntary context switches statistically unresolvable today (round medians ≈21k/10s on both sides, spread 4k–90k; one clean warm pair measured 53,874 → 34,551, direction down, one pair is not a verdict); sampler-thread CPU 0.00% on both sides. `cargo test --lib` under io_uring: before 180 passed / 3 failed vs after 182 passed / 3 failed — identical failure set (the pre-existing `io::uring::multishot_recv_tests` defects at base 4f3caef, not this branch's domain). New tests: concurrent scrape-under-load consistency (fold == total, per-shard counter monotonicity, spawned ≥ completed at a turn boundary), steady-state thread inventory (runtime thread registry exact, Linux `/proc` name cross-check cfg-gated), and seqlock coherence / torn-fallback / concurrent-writer unit tests; `tests/metrics_aggregation.rs` keeps the 33-metric fold invariant green. Architecture audit: no new locks, no SeqCst, no unsafe, no runtime creation after startup; publication is a plain copy of counters between loop turns — outside the request path (AGENTS.md MUST #6), aggregation entirely on the scraping thread. Follow-up amendment (same branch, owner directive "把限额加上……可以拉到10s或者更长"): loop-boundary publication is rate-limited by `MINISS_METRICS_PUBLISH_MIN_MS` (default 10000 ms, 0 = every turn, invalid → default) — safe because every published snapshot carries cumulative monotonic counters since process start, so staleness costs freshness, never truth, and the worker's final publication at shutdown always runs regardless of the interval. | Overturn: the owner discards this branch → revert to the 2026-10-15 pull + dedicated-thread form, which the probe shows already meets the owner's bar. Also revisit if a shard's publication stalls: a frozen slot reports the last published values without any error, so liveness detection must never be derived from slot freshness. |
 | 2026-10-15 | Shard-local group commit for file flushes | `Op::Fsync`/`Op::Fdatasync` join a per-shard `FlushGroup` keyed by `(st_dev, st_ino)`; groups close at the owner-thread event-loop boundary (`drain`/`park`) and cost one pool syscall. Each waiter receives its own completion kind after that syscall returns. | Grouping by descriptor number (fd reuse would hand a caller durability for a foreign file); a global flush table or a cross-core coordinator; inline `fsync` on the runtime thread; issuing the syscall in `submit` (nothing could ever join). | Six backend-level tests count the issued syscalls (`same_file_flushes_in_one_shard_cost_one_syscall`: 16 requests, 1 syscall) with no timing dependency; mixed-strength, late-join, different-file and same-inode-two-fd cases covered; `cargo test --tests --examples` (46 binaries), strict clippy, arch audit and unsafe-safety audit pass on macOS/kqueue. No shared state, lock, atomic or cross-core traffic added: `flush_groups` is an `UnsafeCell<Vec<_>>` owned by the shard's `MioBackend`, counters are `Cell<u64>`. | Revisit if a file's write path can bypass the thread pool (then the "flush happens after the write" argument needs its own proof), or if shutdown must wait for in-flight pool flushes, which it does not today. |
-| 2026-10-15 | Owner-published ready depth as the spawn-selection signal | Each worker stores its ready-queue depth once per event-loop turn into a single-writer `AtomicUsize`; `select_spawn_core` sums that with the live inbox depth and keeps the round-robin cursor as the tie-break. It is advisory only — admission, shutdown, and ownership never read it. | A shared load table behind a lock, `Arc<Mutex<Vec<usize>>>`, `Arc-swap` broadcast, sampling the ready queue from the submitting thread, or routing new work through a global queue. | Exact-count regression: pinning 32 self-re-arming tasks to shard 0 then bursting 8 spawns gives `[0, 8]`; the same test gives `[4, 4]` once the published depth is removed from the score. Single-shard and `spawn_on` pinning unchanged. `cargo test --tests --examples`: 246 passed, 0 failed; audit, clippy, and unsafe-safety gates CLEAN. No throughput or latency claim: no same-host baseline exists in `bench/results`. | Revisit if spawn bursts still pile onto one shard, if the per-turn publication shows up in a profile, or if shards exceed the ~16 the O(num_cores) scan is tuned for. |
+| 2026-10-15 | Owner-published ready depth as the spawn-selection signal | Each worker stores its ready-queue depth once per event-loop turn into a single-writer `AtomicUsize`; `select_spawn_core` sums that with the live inbox depth and keeps the round-robin cursor as the tie-break. It is advisory only — admission, shutdown, and ownership never read it. | A shared load table behind a lock, `Arc<Mutex<Vec<usize>>>`, `Arc-swap` broadcast, sampling the ready queue from the submitting thread, or routing new work through a global queue. | Exact-count regression: pinning 32 self-re-arming tasks to shard 0 then bursting 8 spawns gives `[0, 8]`; the same test gives `[4, 4]` once the published depth is removed from the score. Single-shard and `spawn_on` pinning unchanged. `cargo test --tests --examples`: 246 passed, 0 failed; audit, clippy, and unsafe-safety gates CLEAN. No throughput or latency claim: no same-host baseline exists in `bench/results`. | Revisit if spawn bursts still pile onto one shard, if the per-turn publication shows up in a profile, or if shards exceed the ~16 the O(num_cores) scan is tuned for. — Evidence note 2026-11-08: the exact-count regression (`spawn_routes_around_the_shard_that_already_holds_runnable_work`) went with the cross-core task-shipping retirement; `select_spawn_core` now serves only `spawn_detached` and its live hint-routing surface is covered by pure-function tests only (`least_loaded_core_*`). |
 | 2026-10-16 | Borrowed write path is readiness-driven (arm POLLOUT), not copy-and-queue | `poll_write` / `poll_write_vectored` arm POLLOUT on EAGAIN and retry the synchronous `write(2)` / `writev(2)` on wakeup, mirroring `poll_read` / `poll_read_vectored`; delete `Op::Write` and `AsyncTcpStream::write_token`, which each lose their only constructor/user, and collapse `PendingOp::Write{op,data}` to `PendingOp::WriteRent{data}`. Keep `write_buffers` / `Op::WriteVectored` for symmetry with `Op::ReadVectored`, which is likewise production-dead and retained as a tested backend primitive. | Copying the caller's slice into an owned `Buffer` and queueing `Op::Write` / `Op::WriteVectored` (`Buffer::from_slice` on every blocked write); a size-dependent branch that copies below a crossover; and deleting `write_buffers` + `Op::WriteVectored` + the write-side iovec machinery in this same change. | `poll_read` (`src/net.rs:557-560`) and `poll_read_vectored` were **already** arm and give the same reason — a queued op can outlive the caller's buffer — so only the write side was the straggler; `src/http.rs:382` sends **every** HTTP response through `write_all_slices`, so both entry points matter; measured crossover 8–9 KB (`Buffer::from_slice` reaches ~130 ns, one syscall, at N≈8–9 KB; unbounded loss above); new deterministic test `linux_uring_poll_write_blocks_on_readiness_until_the_peer_drains` (4 KiB `SO_SNDBUF`/`SO_RCVBUF`, 64 KiB payload) asserts Pending, then still-Pending before the drain (no spin), then full delivery, and `linux_uring_delayed_submit_writev_survives_relocation_pressure` still passes; Linux `just check` 264 passed / 0 failed plus strict clippy (`--all-targets --all-features`), arch-audit and unsafe-safety CLEAN, macOS the same. **Recorded cost:** io_uring's `Op::WriteVectored` (queued writev SQE + boxed-iovec relocation) now has no test coverage, because the writev regression no longer constructs it and `UringBackend` is not exported for a direct-submit test; its only constructor `write_buffers` has 0 callers repo-wide and is slated for deletion. | Revert to a size-dependent shape if a real workload is dominated by blocking borrowed writes of >8 KB per connection and the retried `write(2)` costs more than `Buffer::from_slice`. |
 | 2026-10-16 | UDP gets a symmetric rent send, and mio stops deep-copying the datagram | Add `AsyncUdpSocket::send_to_rent<T: RentBuffer>(data, target) -> io::Result<(usize, T)>` as the send-side mirror of `recv_from_rent`; `send_to` becomes its thin wrapper (one path, one place to be correct). In the mio backend, `Op::UdpSend` completion moves the buffer into `CompletionKind::UdpSend` instead of `data.clone()`. | Leaving `send_to` as the only UDP send (UDP recv had both `recv_from` and `recv_from_rent`, so the two directions disagreed); tolerating a full payload deep copy on every mio UDP send; folding an inline `sendto(2)` fast path, or a rent variant of the blocking file write, into this change. | UDP recv already had `recv_from` + `recv_from_rent` while send had only `send_to`. `Buffer::clone` deep-copies the payload (`src/buffer.rs:229-235`), and mio cloned on completion (`src/io/mio_poll.rs:1222`) although the buffer is **owned** on that execute path — only the submit path borrows it, via `*fd` — while io_uring already moved it (`PendingOp::UdpSend { data, .. }`). The same protocol therefore behaved differently per backend. Evidence: new `tests/udp_async_tests.rs::test_udp_send_to_rent_returns_the_same_allocation` asserts pointer identity, **fails on the un-fixed mio backend** (two allocations 16 bytes apart) and passes after; `udp_async_tests` 7/7 on macOS/kqueue and on Linux/io_uring; clippy `-D warnings` and arch/unsafe audits clean on both. Bench-smoke did **not** pass against the recorded same-host `main` c4f46a4 baseline: 1 pass in 7 attempts. That gate is a single 5-second sample and this host is bimodal — the *unchanged* baseline binary measures 275k–397k rps across runs, and one candidate sample reported `p99_ratio` 16.9. Matched 30-second interleaved A/B (2 rounds, same host and boot) shows no regression: baseline 378.2k vs candidate 405.1k rps, p99 108/99 µs vs 99/93 µs. Independently, the diff is unreachable from the bench binary on this host: `src/io/mio_poll.rs` is not compiled under `io_uring` (the kernel selects it), and `send_to_rent`'s only callers are `send_to` (UDP) and its test, while `examples/http_echo.rs` has no UDP at all. Known semantics, unchanged from the other rent ops: a queued op that completes with an error drops the buffer with the op. | Overturn if UDP send hits EAGAIN often enough under load that dropping the buffer on error becomes a real cost; then the error path must carry the buffer back, which needs a new completion shape. |
 | 2026-10-16 | Off-shard I/O ownership is repaired by handing the cancellation back to the owning shard, and drain selection follows the backend, not the OS | `MinissUdpSocket` / `MinissUdpPoller` capture the owning shard's inbox handle (`CoreHandle`, installed in TLS by the worker) when they claim ownership, and when the last reference is dropped from another thread they post `CoreMessage::CancelIoToken` to that shard instead of silently skipping the cancel. Separately, `process_io_completions` selects the fused CQE path by `io_backend = "io_uring"` rather than `target_os = "linux"`, and the portable path recognises the runtime's own parking poll (mirroring `src/io/uring.rs:429-436`) so `clear_wakeup_poll` also runs on the mio backend. | Leaving the owner check as `current_core_id() == Some(owner_core)` and accepting a leaked op; drain-side dead-fd detection with one `fcntl(F_GETFD)` per live op per drain (rejected: hot-path syscall cost grows with in-flight ops); gating the wakeup-poll machinery off on epoll (rejected: the Linux sleep gate parks expecting the eventfd registration to wake it); a process-global runtime lookup instead of a per-shard handle (`GLOBAL_RUNTIME` is only set by `init_runtime`, not by `MultiCoreRuntime::new`). | The mio backend implements neither `drain_completions_fused` nor `drain_completions_into`, so on Linux the `target_os = "linux"` fused path's trait default `(0, false, 0)` meant **no completion was ever consumed** on epoll — the direct cause of the whole epoll lib suite hanging in 4-5 of 6 runs. After the change the epoll suite completes: 2/8 clean `124 passed`, 6/8 `123 passed; 1 failed`, and the target test goes from 0/20-with-hangs to 3/20 pass with 0 hangs; io_uring is unchanged (4/5 clean `125 passed`, the 1 rc=124 being the separate multicore spawn stall). The single remaining failure is a pre-existing race in the test body: the untouched baseline `c4f46a4` also fails it 0/20 when run standalone on macOS, recorded in `docs/review/runtime-safety-findings.md` #41 with no timeout raised and no test skipped. No shared state, lock, atomic or cross-core traffic is added to the data plane: `CoreHandle` is a bounded-inbox sender plus a thread handle held by I/O resources that are already `Send`, and the new message is handled in `process_messages`. | Overturn if a per-shard cancellation mailbox consumed by the drain proves cheaper than the message round-trip and is required to make off-shard retirement observable inside a busy task loop, or if a backend changes its parking-poll completion contract, in which case the `io_backend`-keyed selection needs re-deriving. |
@@ -655,3 +655,105 @@ CPU-only 测试工具，或并入 MultiCoreRuntime 单核形态。
 "fd 经 bounded mailbox 显式交接"实现（不放行 future 邮寄复活）；若
 supervised-lease 的工厂指令模型在启动路径上有不可接受的复杂度，重新评估
 "控制面保留有限投递能力"的折中。
+
+## 2026-11-08 退役执行设计：删除跨核任务投递，落地方言为"构造配方"
+
+（业主裁定：跳过两阶段保留，直接删除；多工人并行；执行后对抗性 review。）
+
+**删除集（连同 API、消息形状与专用测试一并删除）：**
+`MultiCoreRuntime::spawn`、`spawn_on`（非 owner 跨核形态）、`spawn_wait`/
+`spawn_on_wait`、`cancel_task`/`cancel_task_outcome`、`ping_all`、
+`block_on_cpu`、`CancelOutcome`、`CoreMessage::Task`（Send future 邮寄
+形状）。调用图已全量核实（详见退役审计）。
+
+**替代设计：**
+1. `CoreMessage::StartTask { id, factory: Box<dyn FnOnce() -> Pin<Box<dyn
+   Future<Output = ()>>> + Send> }` —— 所有跨线程任务投递统一为**配方**；
+   工厂 Send、产出 future **无 Send 约束**（Task::from_pinned 本就不要求
+   Send——!Send 化第一步无需动 Task/arena/waker，核上 future 可立即持有
+   `Rc<RefCell>`）。
+2. `start_on(core_id, factory)` —— 启动拓扑 API（gRPC per-core accept
+   loop、examples 迁移目标）。
+3. `spawn_detached` 保留为**唯一适配器 seam**（quinn Runtime trait / hyper
+   Executor trait 归我们改不了）；内部实现改为把 future 装箱成返回自身的
+   工厂，与 start_on 共用 StartTask 形状。
+4. 核上工作 `spawn_local` 不变；控制面三动词（构造/观测/命令）不变。
+
+**迁移清单：** grpc.rs:627→start_on；examples（hello_world/http_echo_rent/
+http_echo/metrics_export/http_h3_echo）→start_on 或 spawn_detached；tests
+（tonic_grpc/quic_*/engine_matrix/stress/integration_multicore/multicore_tests/
+chaos_shard_freeze）→start_on；spawn_wait/cancel 专用测试删除。
+
+**保留集（白名单）：** spawn_local、spawn_detached（适配器 seam）、
+SPMR 遥测（CoreMetricsSlot）、bounded 清理路由（StartTask/CancelTimer/
+CancelIoToken 消息）、控制面命令（有界关停/快照/join）。
+
+**顺带：** finding #53 修复 `join_with_timeout`（Chaos B 已 pin 缺口）。
+
+**推翻条件：** 若工厂指令在 quinn 适配器上产生不可接受的开销（每连接
+装箱），适配器 seam 允许保留直发 future 形状并显式标注；若 !Send future
+进 arena 后 waker 路径暴露 Send 隐含假设（clippy/loom 抓到），回退为
+StartTask 产出 future 加 Send 约束并延后 Task 类型手术。
+
+## 2026-11-08 退役执行完成：删除落地 + 对抗性 review 收口
+
+（接上条执行设计。业主裁定直接删除；四迁移工人 + 两 review 镜头工人并行。）
+
+**选择了什么（执行结果）：**
+
+1. **删除集全部落地**：`spawn`/`spawn_on`/`spawn_on_any_core`/`spawn_on_core`/
+   `spawn_wait`/`spawn_on_wait`/`cancel_task`/`cancel_task_outcome`/`ping_all`/
+   `block_on_cpu`/`CancelOutcome`/`TaskAdmissionOutcome`/`await_task_admission`/
+   `cancel_deferred_local_spawn`/`CoreMessage::{Task, Ping, CancelTask}`/模块级
+   `pub fn spawn`/`CoreHandle::post` 的唯一退役形态测试（Ping 灌注）。核对了
+   `CoreHandle::post`/`io_retirement_counts` 双双保留（新覆盖测试为它们重新
+   建立了真实消费者，`#[allow(dead_code)]` 摘除）；`core_ready_hint` pub 访问器
+   孤儿删除（内部 `core_ready_hints` 数据结构保留，`select_spawn_core` 仍消费）。
+2. **迁移统计**：QUIC 簇 16 处 + 1 个退役前提测试删除；多核测试簇 ~37 处
+   （含裸 `spawn` 清扫）；examples 11 文件 + lib.rs Quick-Start doc；bench 簇
+   11 处；grpc.rs:627；手工收尾 3 漏网（scheduling_throughput/
+   shutdown_quiescence/global_runtime_join——裸 spawn 不在最初 grep 模式里的
+   教训：模式必须含 `.spawn(`）。
+3. **随删测试的账目（删测试即删其依赖面）**：
+   - `cross_shard_socket_drop_retires_under_full_inbox_pressure`（Ping 灌注
+     形态随 Ping 退役）→ **同轮重建**为
+     `cross_shard_socket_drop_retires_while_owner_inbox_is_saturated_with_
+     recipes`：StartTask 惰性配方灌满 inbox（严禁 CancelIoToken 伪造），
+     oracle 比原版更强（strong_count==1 前置断言 + mid-flight (1,1) 证明走
+     mailbox 而非饱和 inbox + 终态 (0,0) 账本清零）；
+   - `spawn_routes_around_the_shard_that_already_holds_runnable_work`
+     （2026-10-15 行证据测试）→ 未重建，已在对应行登记证据缺口；
+   - `deferred_local_spawn_can_be_cancelled_before_arena_installation`
+     （cancel 前提退役）；
+   - chaos_cross_core_stress：Attack 1B 改写为投递语义 pin、Attack 3 的
+     cancel 分支删除、Attack 4A 的 spawn_detached 分支并入单一 start_on。
+4. **review 收口修复**：src 文案 8 处（multicore.rs 六处仍推荐已删 API 含
+   block_on 的 panic 文案、hyper_rt.rs 两处 1s admission-ack 陈旧理由、
+   grpc.rs 一处"up to 1s each"）；start_on 跨核路径统一 DetachedTaskFuture
+   每-poll panic 隔离（owner 臂包装，三条投递路径同形状）；DESIGN.md API 表
+   重写 + AGENTS.md MUST NOT #11 改为完成时态（代码已删）+ EX-002 收敛目标
+   改写 + findings #53 重定性（join 从非真无界，缺的是调用者可控 bound）。
+
+**拒绝了什么：** 伪造迁移（cross_cpu_latency 测量对象=被退役能力本身，删除
+而非改名续命）；用 CancelIoToken 填 inbox（unsafe 所有权路由消息不可伪造）；
+给 spawn_micro/spawn_latency 保留旧测名（测的是 start_on 投递吞吐，名字必须
+诚实——bench 基线作废重采）；保留 start_on 双路径的 panic 行为不对称
+（executor 兜底虽存在，但同 API 两形状是隐性契约分叉）。
+
+**证据：** `just fast` 202/202（一次 fd-recycle 干扰 flake，定性为 #54，
+单测与复跑均过，非本批回归）；`just check` 全绿（exit 0）；clippy
+`--all-targets --all-features -D warnings` 干净；quic_tests 3/3、
+tonic_grpc+grpc_engine_matrix 13/13（串行单轮）；spawn_admission_storm bench
+运行退出（0.605µs/task，无残留进程）；对抗性 review 双镜头 0 P0——删除
+彻底性（全仓退役名仅剩 0 处代码残留）与回归风险（40+ 迁移点语义保真：所有
+I/O 构造本就在 async block 体内，副作用执行位置从未改变）。
+
+**基准重置（bench-smoke 纪律）：** `scheduling_throughput::spawn_complete_*`
+→ `start_on_complete_*`；`spawn_micro`/`spawn_latency` 测量对象从
+least-loaded 分发变为 start_on(0) 确定性投递。旧 summary.csv 全部不可比，
+下次 gate 需重采同机 baseline。
+
+**推翻条件（增量）：** 覆盖重建测试若在满 inbox 下 flake（配方 admission
+与退休竞争），先查 StartTask owner 臂的 insert_external 拒绝路径，不得放宽
+bound；若 spawn_detached 的 placement hint 出现真实回归而纯函数测试抓不到，
+补活体验证测试而不是回退退役。

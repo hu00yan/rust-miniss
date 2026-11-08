@@ -137,11 +137,6 @@ path = "bench/internal/timer_benchmarks.rs"
 harness = false
 
 [[bench]]
-name = "cross_cpu_latency"
-path = "bench/internal/cross_cpu_latency.rs"
-harness = false
-
-[[bench]]
 name = "scheduling_throughput"
 path = "bench/internal/scheduling_throughput.rs"
 harness = false

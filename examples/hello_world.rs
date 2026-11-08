@@ -40,8 +40,8 @@ fn main() {
     // Example 3: Using task spawning (modern approach)
     println!("\n--- Example 3: Task Spawning ---");
     runtime.block_on(async {
-        // Spawn a task and await its result
-        let handle = runtime.spawn(async {
+        // Start a task on core 0 and check its delivery result
+        let handle = runtime.start_on(0, || async {
             println!("Task is running...");
         });
 

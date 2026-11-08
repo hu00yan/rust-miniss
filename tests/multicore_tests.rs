@@ -43,11 +43,12 @@ fn test_timer_schedule_across_cpus() {
     let cpus_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let (tx, rx) = std::sync::mpsc::channel();
-    for _ in 0..4 {
+    let cores = runtime.cpu_count();
+    for core_id in 0..4 {
         let cpus_completed_clone = cpus_completed.clone();
         let tx_clone = tx.clone();
         runtime
-            .spawn(async move {
+            .start_on(core_id % cores, move || async move {
                 // Simulate timer scheduling work on this CPU
                 cpus_completed_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tx_clone.send(()).unwrap();
@@ -77,7 +78,7 @@ fn test_graceful_shutdown_no_leaks() {
 
     // Spawn a task to ensure there are active tasks when we drop the runtime
     runtime
-        .spawn(async {
+        .start_on(0, || async {
             // Just a simple task that completes quickly
             std::thread::yield_now();
         })
@@ -137,7 +138,7 @@ fn test_multicore_basic_functionality() {
 
     let (tx, rx) = mpsc::channel();
     runtime
-        .spawn(async move {
+        .start_on(0, move || async move {
             counter_clone.fetch_add(1, Ordering::Relaxed);
             tx.send(()).unwrap();
         })
@@ -171,7 +172,7 @@ fn test_spawn_local_runs_from_worker_core() {
 
     let rt = runtime.clone();
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             let tx_inner = tx.clone();
             rt.spawn_local(async move {
                 tx_inner.send(()).unwrap();
@@ -192,7 +193,7 @@ fn test_spawn_local_accepts_non_send_future() {
     let (tx, rx) = mpsc::channel();
     let rt = runtime.clone();
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             // Rc makes this future !Send; it must remain on the accepting
             // shard and never enter the cross-core message queue.
             let local = std::rc::Rc::new(7_u32);
@@ -205,38 +206,6 @@ fn test_spawn_local_accepts_non_send_future() {
         .unwrap();
 
     assert_eq!(rx.recv_timeout(Duration::from_millis(200)).unwrap(), 7);
-    runtime.shutdown().unwrap();
-}
-
-#[test]
-fn test_spawn_wait_runs_task() {
-    let _test_lock = runtime_test_lock();
-    init_tracing();
-    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-    let (tx, rx) = mpsc::channel();
-
-    runtime
-        .block_on(runtime.spawn_wait(
-            async move {
-                tx.send(()).unwrap();
-            },
-            Duration::from_millis(200),
-        ))
-        .unwrap();
-
-    rx.recv_timeout(Duration::from_millis(200)).unwrap();
-    runtime.shutdown().unwrap();
-}
-
-#[test]
-fn test_spawn_on_wait_rejects_invalid_core() {
-    let _test_lock = runtime_test_lock();
-    init_tracing();
-    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-
-    let result = runtime.block_on(runtime.spawn_on_wait(2, async {}, Duration::from_millis(200)));
-    assert!(result.is_err());
-
     runtime.shutdown().unwrap();
 }
 
@@ -264,10 +233,11 @@ fn test_multicore_cross_cpu_communication() {
     let runtime = MultiCoreRuntime::new(None).unwrap();
 
     let (tx, rx) = mpsc::channel();
-    for _ in 0..4 {
+    let cores = runtime.cpu_count();
+    for core_id in 0..4 {
         let tx_clone = tx.clone();
         runtime
-            .spawn(async move {
+            .start_on(core_id % cores, move || async move {
                 // Simulate some work
                 std::thread::yield_now();
                 tx_clone.send(1usize).unwrap();
@@ -294,11 +264,12 @@ fn test_multicore_round_robin_distribution() {
     let task_counter = Arc::new(AtomicU32::new(0));
 
     let (tx, rx) = mpsc::channel();
-    for _ in 0..15 {
+    let cores = runtime.cpu_count();
+    for core_id in 0..15 {
         let counter = task_counter.clone();
         let tx_clone = tx.clone();
         runtime
-            .spawn(async move {
+            .start_on(core_id % cores, move || async move {
                 counter.fetch_add(1, Ordering::Relaxed);
                 tx_clone.send(()).unwrap();
             })
@@ -372,15 +343,16 @@ fn test_multicore_concurrent_spawning() {
     let mut handles = Vec::new();
 
     // Spawn multiple threads that each spawn tasks
+    let cores = runtime.cpu_count();
     for _ in 0..4 {
         let runtime_clone = runtime.clone();
         let counter_clone = counter.clone();
 
         let handle = std::thread::spawn(move || {
-            for _ in 0..10 {
+            for task_index in 0..10 {
                 let counter_inner = counter_clone.clone();
                 runtime_clone
-                    .spawn(async move {
+                    .start_on(task_index % cores, move || async move {
                         counter_inner.fetch_add(1, Ordering::Relaxed);
                     })
                     .unwrap();
@@ -445,7 +417,7 @@ fn test_multicore_task_isolation() {
     let cpu0_clone = cpu0_data.clone();
     let tx_clone = tx.clone();
     runtime
-        .spawn(async move {
+        .start_on(0, move || async move {
             for _ in 0..100 {
                 cpu0_clone.fetch_add(1, Ordering::Relaxed);
             }
@@ -456,7 +428,7 @@ fn test_multicore_task_isolation() {
     let cpu1_clone = cpu1_data.clone();
     let tx_clone = tx.clone();
     runtime
-        .spawn(async move {
+        .start_on(1, move || async move {
             for _ in 0..50 {
                 cpu1_clone.fetch_add(2, Ordering::Relaxed);
             }
@@ -483,11 +455,12 @@ fn test_multicore_graceful_shutdown() {
     let running_tasks = Arc::new(AtomicU32::new(0));
 
     let (tx, rx) = mpsc::channel();
-    for _ in 0..5 {
+    let cores = runtime.cpu_count();
+    for core_id in 0..5 {
         let counter = running_tasks.clone();
         let tx_clone = tx.clone();
         runtime
-            .spawn(async move {
+            .start_on(core_id % cores, move || async move {
                 counter.fetch_add(1, Ordering::Relaxed);
                 // Simulate some work
                 std::thread::yield_now();
@@ -517,7 +490,7 @@ fn test_shutdown_drains_running_timer_task() {
     let (tx, rx) = mpsc::channel();
 
     runtime
-        .spawn(async move {
+        .start_on(0, move || async move {
             rust_miniss::timer::sleep(Duration::from_millis(20)).await;
             tx.send(()).unwrap();
         })
@@ -537,7 +510,7 @@ fn test_shutdown_deadline_escalates_permanently_pending_task() {
     let _test_lock = runtime_test_lock();
     let runtime = rust_miniss::multicore::MultiCoreRuntime::new(Some(1)).unwrap();
     runtime
-        .spawn(async {
+        .start_on(0, || async {
             std::future::pending::<()>().await;
         })
         .unwrap();
@@ -580,19 +553,6 @@ impl Drop for RuntimeGuard {
     }
 }
 
-/// Block until `condition` holds, so the test synchronises on the owner's
-/// published signal instead of sleeping for a guessed duration.
-fn wait_until(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed() < deadline {
-        if condition() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    condition()
-}
-
 /// A task that re-arms its own waker on every poll.
 ///
 /// The signal measures *runnable* work, and a task that reschedules itself
@@ -612,57 +572,7 @@ async fn run_until(release: Arc<AtomicBool>) {
 }
 
 #[test]
-fn spawn_routes_around_the_shard_that_already_holds_runnable_work() {
-    let _test_lock = runtime_test_lock();
-    init_tracing();
-    const PINNED: usize = 32;
-    const BURST: usize = 8;
-    let guard = RuntimeGuard::new(2);
-    let runtime = guard.runtime();
-
-    // Pin tasks that keep re-arming themselves on shard 0, so its published
-    // depth never returns to zero while the test runs.
-    let release = Arc::new(AtomicBool::new(false));
-    for _ in 0..PINNED {
-        runtime
-            .spawn_on(0, run_until(release.clone()))
-            .expect("pin task to shard 0");
-    }
-
-    // Shard 1 owns nothing, so its hint stays exactly 0 for the whole test.
-    assert_eq!(runtime.core_ready_hint(1), Some(0));
-
-    // Wait for shard 0 to publish the depth it actually holds.
-    assert!(
-        wait_until(Duration::from_secs(5), || runtime
-            .core_ready_hint(0)
-            .is_some_and(|depth| depth >= PINNED)),
-        "shard 0 never published its ready depth; hint {:?}",
-        runtime.core_ready_hint(0)
-    );
-
-    let mut counts = [0_usize; 2];
-    for _ in 0..BURST {
-        let task_id = runtime.spawn(async {}).expect("burst task admitted");
-        counts[task_id.cpu_id()] += 1;
-    }
-
-    // Exact counts, not "approximately balanced": every burst task must land on
-    // the shard that published zero, and none on the shard still holding PINNED
-    // runnable tasks. Shard 0's hint can only rise while those tasks are armed,
-    // so this holds regardless of how stale the other shards' reads are.
-    assert_eq!(
-        counts,
-        [0, BURST],
-        "burst did not spread off the loaded shard"
-    );
-
-    // Let the pinned tasks finish so shutdown drains instead of escalating.
-    release.store(true, Ordering::Release);
-}
-
-#[test]
-fn single_shard_runtime_pins_every_spawn_to_shard_zero() {
+fn single_shard_runtime_pins_every_start_to_shard_zero() {
     let _test_lock = runtime_test_lock();
     init_tracing();
     const TASKS: usize = 32;
@@ -671,7 +581,9 @@ fn single_shard_runtime_pins_every_spawn_to_shard_zero() {
 
     let mut counts = [0_usize; 1];
     for _ in 0..TASKS {
-        let task_id = runtime.spawn(async {}).expect("spawn on single shard");
+        let task_id = runtime
+            .start_on(0, || async {})
+            .expect("start on single shard");
         assert_eq!(task_id.cpu_id(), 0, "single-shard runtime must not reroute");
         counts[task_id.cpu_id()] += 1;
     }
@@ -679,7 +591,7 @@ fn single_shard_runtime_pins_every_spawn_to_shard_zero() {
 }
 
 #[test]
-fn spawn_on_ignores_the_ready_hint_and_pins_exactly() {
+fn start_on_ignores_the_ready_hint_and_pins_exactly() {
     let _test_lock = runtime_test_lock();
     init_tracing();
     const PER_SHARD: usize = 16;
@@ -690,16 +602,17 @@ fn spawn_on_ignores_the_ready_hint_and_pins_exactly() {
         .expect("read available shard count")
         .cores
         .len();
-    assert!(shard_count >= 2, "spawn_on pinning requires two shards");
+    assert!(shard_count >= 2, "start_on pinning requires two shards");
     let release = Arc::new(AtomicBool::new(false));
 
     // Pin an identical self-re-arming load to shards 0 and 1, so the hint
-    // cannot break the tie and `spawn_on` is the only thing keeping tasks where
+    // cannot break the tie and `start_on` is the only thing keeping tasks where
     // the caller asked.
     for core_id in [0_usize, 1] {
         for _ in 0..PER_SHARD {
+            let release = release.clone();
             runtime
-                .spawn_on(core_id, run_until(release.clone()))
+                .start_on(core_id, move || run_until(release.clone()))
                 .expect("pin task");
         }
     }
@@ -707,8 +620,8 @@ fn spawn_on_ignores_the_ready_hint_and_pins_exactly() {
     let mut counts = vec![0_usize; shard_count];
     for core_id in 0..shard_count {
         let task_id = runtime
-            .spawn_on(core_id, async {})
-            .expect("pinned spawn admitted");
+            .start_on(core_id, || async {})
+            .expect("pinned start admitted");
         counts[task_id.cpu_id()] += 1;
     }
     assert_eq!(counts, vec![1; shard_count]);
@@ -880,7 +793,7 @@ fn loaded_shutdown_helper_asserts_snapshot_and_fd_quiescence() {
     let guard = quiescent::QuiescenceGuard::start(Some(2));
     guard
         .runtime()
-        .spawn(async {
+        .start_on(0, || async {
             rust_miniss::timer::sleep(Duration::from_millis(5)).await;
         })
         .expect("helper probe task admitted");
@@ -925,7 +838,7 @@ fn test_task_execution() {
     let counter_clone = counter.clone();
 
     let _task_id = runtime
-        .spawn(async move {
+        .start_on(0, move || async move {
             counter_clone.fetch_add(1, Ordering::Release);
         })
         .unwrap();
@@ -952,7 +865,7 @@ fn spawn_local_above_poll_budget_uses_ready_queue_without_starvation() {
     let (completed_tx, completed_rx) = std::sync::mpsc::channel();
 
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             for task_number in 0..LOCAL_TASKS {
                 let local_only = std::rc::Rc::new(std::cell::Cell::new(false));
                 let completed_tx = completed_tx.clone();
@@ -1049,57 +962,7 @@ fn admission_rejects_spawn_after_shutdown_cutoff() {
     let _test_lock = runtime_test_lock();
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
     runtime.shutdown().unwrap();
-    assert!(runtime.spawn(async {}).is_err());
-    match Arc::try_unwrap(runtime) {
-        Ok(rt) => rt.join().unwrap(),
-        Err(_) => panic!("Failed to get unique ownership of runtime"),
-    }
-}
-
-#[test]
-fn cancel_delivery_outcomes_route_by_owner_shard() {
-    use rust_miniss::multicore::CancelOutcome;
-    let _test_lock = runtime_test_lock();
-    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
-
-    // Out-of-range owner shard: definitive NotFound at delivery time.
-    // TaskKey::new(runtime_generation, shard, slot, generation).
-    let unknown_shard =
-        rust_miniss::waker::TaskId::from_key(rust_miniss::waker::TaskKey::new(1, 9, 0, 1));
-    assert_eq!(
-        runtime.cancel_task_outcome(unknown_shard).unwrap(),
-        CancelOutcome::NotFound
-    );
-    assert!(runtime.cancel_task(unknown_shard).is_err());
-
-    // In-range shard without a matching task: delivery still succeeds — the
-    // cancel is a harmless no-op on the owner (delivery semantics since the
-    // invented 1s acknowledgement deadline was removed).
-    let in_range_missing =
-        rust_miniss::waker::TaskId::from_key(rust_miniss::waker::TaskKey::new(1, 1, 0, 1));
-    assert_eq!(
-        runtime.cancel_task_outcome(in_range_missing).unwrap(),
-        CancelOutcome::Accepted
-    );
-
-    runtime.shutdown().unwrap();
-    match Arc::try_unwrap(runtime) {
-        Ok(rt) => rt.join().unwrap(),
-        Err(_) => panic!("Failed to get unique ownership of runtime"),
-    }
-}
-
-#[test]
-fn cancel_delivers_to_owner_shard() {
-    use rust_miniss::multicore::CancelOutcome;
-    let _test_lock = runtime_test_lock();
-    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
-    let task = runtime
-        .spawn(async { std::future::pending::<()>().await })
-        .unwrap();
-    let outcome = runtime.cancel_task_outcome(task).unwrap();
-    assert_eq!(outcome, CancelOutcome::Accepted);
-    runtime.shutdown().unwrap();
+    assert!(runtime.start_on(0, || async {}).is_err());
     match Arc::try_unwrap(runtime) {
         Ok(rt) => rt.join().unwrap(),
         Err(_) => panic!("Failed to get unique ownership of runtime"),
@@ -1111,7 +974,7 @@ fn termination_snapshot_is_zero_after_join() {
     let _test_lock = runtime_test_lock();
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
     runtime
-        .spawn(async {
+        .start_on(0, || async {
             rust_miniss::timer::sleep(Duration::from_secs(60)).await;
         })
         .unwrap();
@@ -1145,7 +1008,7 @@ fn cross_core_spawn_wakes_a_parked_worker() {
 
     let (completed_tx, completed_rx) = std::sync::mpsc::channel();
     runtime
-        .spawn_on(1, async move {
+        .start_on(1, move || async move {
             completed_tx
                 .send(std::thread::current().name().map(str::to_owned))
                 .expect("completion receiver remains live");
@@ -1287,7 +1150,7 @@ fn cross_core_spawn_stress_keeps_bounded_admission_and_affinity() {
     for task_id in 0..TASKS {
         let completed_tx = completed_tx.clone();
         runtime
-            .spawn_on(1, async move {
+            .start_on(1, move || async move {
                 completed_tx
                     .send((task_id, std::thread::current().name().map(str::to_owned)))
                     .expect("completion receiver remains live");
@@ -1318,23 +1181,23 @@ fn cross_core_spawn_stress_keeps_bounded_admission_and_affinity() {
 }
 
 #[test]
-fn spawn_on_self_from_worker_task_does_not_deadlock() {
+fn start_on_self_from_worker_task_does_not_deadlock() {
     let runtime = MultiCoreRuntime::new(Some(2)).expect("runtime");
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let rt = Arc::clone(&runtime);
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             assert_eq!(std::thread::current().name(), Some("miniss-core-0"));
-            let res = rt.spawn_on(0, async move {
+            let res = rt.start_on(0, move || async move {
                 done_tx.send(true).unwrap();
             });
-            assert!(res.is_ok(), "spawn_on to current core must succeed");
+            assert!(res.is_ok(), "start_on to current core must succeed");
         })
-        .expect("initial spawn");
+        .expect("initial start");
 
     assert!(
         done_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
-        "task spawned on self must execute without deadlock"
+        "task started on self must execute without deadlock"
     );
     let _ = runtime.shutdown_with_timeout(Duration::from_secs(1));
     let _ = runtime.join();

@@ -62,7 +62,6 @@ type LocalSpawn = (TaskId, Pin<Box<dyn Future<Output = ()>>>);
 /// so every accepted retirement has guaranteed bounded queue capacity.
 const IO_RETIREMENT_QUEUE_CAPACITY: usize = crate::config::CROSS_CPU_CHANNEL_CAPACITY;
 const LOCAL_SPAWN_QUEUE_CAPACITY: usize = 65_536;
-const SPAWN_BACKPRESSURE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Bounded owner-thread reaping rounds used after asking the kernel to cancel
 /// an operation.
@@ -334,7 +333,6 @@ impl IoRetirementMailbox {
 impl CoreHandle {
     /// Queue an ordinary bounded message for the shard and wake it.
     #[doc(hidden)]
-    #[allow(dead_code)]
     pub fn post(&self, message: CoreMessage) -> bool {
         if self.sender.try_send(message).is_err() {
             return false;
@@ -345,7 +343,6 @@ impl CoreHandle {
     }
 
     #[doc(hidden)]
-    #[allow(dead_code)]
     pub fn io_retirement_counts(&self) -> (usize, usize) {
         (
             self.retirement.queue.len(),
@@ -422,18 +419,6 @@ fn push_local_spawn(task_id: TaskId, future: Pin<Box<dyn Future<Output = ()>>>) 
     true
 }
 
-fn cancel_deferred_local_spawn(task_id: TaskId) -> bool {
-    LOCAL_SPAWN_QUEUE.with(|queue| {
-        let mut queue = queue.borrow_mut();
-        let Some(index) = queue.iter().position(|(id, _)| *id == task_id) else {
-            return false;
-        };
-        let _cancelled = queue.swap_remove(index);
-        LOCAL_SPAWN_COUNT.with(|count| count.set(queue.len()));
-        true
-    })
-}
-
 #[cfg(target_os = "linux")]
 fn create_wakeup_eventfd() -> Result<OwnedFd> {
     // SAFETY: eventfd creates a fresh fd owned by this function; we wrap it
@@ -474,26 +459,17 @@ fn drain_wakeup_eventfd(fd: RawFd) {
 
 /// Message types for inter-core communication
 pub enum CoreMessage {
-    /// Execute a task on this core.
+    /// Start a task on this core by running its **construction recipe**.
     ///
-    /// Delivery is the whole contract: `try_send` success means the task is
-    /// the owner shard's responsibility; admission into the arena happens
-    /// asynchronously on the owner (a defensive slot-collision reject is
-    /// reported via `tracing`, never via a blocking acknowledgement — the
-    /// invented 1s admission-ack deadline was removed; see the
-    /// spawn-delivery semantics mapping and `tests/spawn_delivery_probe.rs`).
-    Task {
-        id: TaskId,
-        future: Pin<Box<dyn Future<Output = ()> + Send>>,
-    },
-    /// Ping from another core (load balancing)
-    Ping { from_core: usize },
+    /// The factory crosses threads (Send); the future it constructs does not
+    /// have to — it is built and polled on the owning shard, so it may hold
+    /// non-`Send` shard-local state (`Rc<RefCell<_>>`). Delivery is the whole
+    /// contract: `try_send` success means the task is the owner shard's
+    /// responsibility; a defensive slot-collision reject is reported via
+    /// `tracing`, never via a blocking acknowledgement.
+    StartTask { id: TaskId, factory: TaskRecipe },
     /// Shutdown signal
     Shutdown,
-    /// Cancel a task on the shard that owns it. Delivery-only: the owner
-    /// performs the cancellation asynchronously; no acknowledgement channel
-    /// exists (the invented 1s ack wait was removed with it).
-    CancelTask { task_id: TaskId },
     /// Retire an I/O token on the shard that owns it.
     ///
     /// Posted by the owner of the underlying resource when that owner is
@@ -509,6 +485,11 @@ pub enum CoreMessage {
     /// entry until it naturally fires (findings #50).
     CancelTimer { id: crate::timer::TimerId },
 }
+
+/// A construction recipe: called once on the owning shard, it builds the
+/// task's future there. `Send` applies to the recipe only — the produced
+/// future stays shard-local.
+pub type TaskRecipe = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
 
 /// Builds the cross-thread cancel route installed on a worker's TLS.
 ///
@@ -531,29 +512,11 @@ fn build_timer_cancel_outbox(
     })
 }
 
-/// Owner acknowledgement for a cancellation request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CancelOutcome {
-    Accepted,
-    NotFound,
-    AlreadyTerminal,
-    Backpressured,
-    RuntimeStopping,
-}
-
 impl std::fmt::Debug for CoreMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Task { id, .. } => f.debug_struct("Task").field("id", id).finish(),
-            Self::Ping { from_core } => f
-                .debug_struct("Ping")
-                .field("from_core", from_core)
-                .finish(),
+            Self::StartTask { id, .. } => f.debug_struct("StartTask").field("id", id).finish(),
             Self::Shutdown => write!(f, "Shutdown"),
-            Self::CancelTask { task_id, .. } => f
-                .debug_struct("CancelTask")
-                .field("task_id", task_id)
-                .finish(),
             Self::CancelIoToken { token } => f
                 .debug_struct("CancelIoToken")
                 .field("token", token)
@@ -2057,18 +2020,23 @@ impl CpuCore {
                 continue;
             }
             match self.message_inbox.try_recv() {
-                Ok(CoreMessage::Task { id, future }) => {
+                Ok(CoreMessage::StartTask { id, factory }) => {
                     tracing::debug!(
-                        "Core {} got task {:?}, {} ready",
+                        "Core {} got start recipe {:?}, {} ready",
                         self.id,
                         id,
                         self.ready_queue.len()
                     );
+                    // Construct ON this shard: the future may hold non-Send
+                    // shard-local state; it never crosses threads again. The
+                    // DetachedTaskFuture wrap gives this path the same
+                    // per-poll panic isolation as spawn_local/spawn_detached.
+                    let future = Box::pin(DetachedTaskFuture::new((factory)()));
                     let task = Task::from_pinned(id, future);
                     if !self.task_queue.insert_external(id.key(), task) {
                         tracing::error!(
                             "Core {} rejected task {:?}: slot occupied (admission is \
-                             asynchronous since delivery became the spawn contract)",
+                             asynchronous since delivery became the start contract)",
                             self.id,
                             id
                         );
@@ -2088,34 +2056,9 @@ impl CpuCore {
                     self.metrics.tasks_spawned += 1;
                     processed += 1;
                 }
-                Ok(CoreMessage::Ping { from_core }) => {
-                    tracing::trace!("Received ping from core {}", from_core);
-                    processed += 1;
-                }
                 Ok(CoreMessage::Shutdown) => {
                     self.shutdown.store(true, Ordering::Release);
                     self.draining = true;
-                    processed += 1;
-                }
-                Ok(CoreMessage::CancelTask { task_id }) => {
-                    // Remove task from queue if it exists. Delivery-only: the
-                    // requesting thread already got its definitive outcome at
-                    // `try_send` time; this shard just performs the cancel.
-                    let outcome = if self
-                        .task_queue
-                        .get(task_id.key())
-                        .is_some_and(|task| task.id() == task_id)
-                        && self.task_queue.remove(task_id.key()).is_some()
-                    {
-                        self.local_task_count = self.local_task_count.saturating_sub(1);
-                        self.metrics.tasks_completed += 1;
-                        CancelOutcome::Accepted
-                    } else if cancel_deferred_local_spawn(task_id) {
-                        CancelOutcome::Accepted
-                    } else {
-                        CancelOutcome::NotFound
-                    };
-                    tracing::trace!("Task {:?} cancel outcome: {outcome:?}", task_id);
                     processed += 1;
                 }
                 Ok(CoreMessage::CancelIoToken { token }) => {
@@ -2891,59 +2834,32 @@ impl MultiCoreRuntime {
         )))
     }
 
-    /// Spawn task on the least-loaded core.
+    /// Enqueue a cross-thread task **recipe** without synchronously waiting
+    /// for the owner shard to acknowledge admission.
     ///
-    /// This is a cross-core-capable API: the future is sent to a worker chosen
-    /// from owner-published runnable-work hints, with round-robin as the
-    /// tie-breaker. The choice is only a starting point — if that shard's inbox
-    /// is full the scan continues, and if every inbox is full the call fails.
-    /// Use `spawn_local` from within a worker task when the new task should
-    /// stay on the same shard as its parent.
-    /// **RETIRED (2026-11-08 contract, owner directive: 别移动 future，发送
-    /// 构造配方).** Cross-core task shipping from a non-owner thread must not
-    /// gain new callers. Startup ships construction recipes (per-core
-    /// factories); on-core work uses [`MultiCoreRuntime::spawn_local`]; the
-    /// adapter seam ([`MultiCoreRuntime::spawn_detached`]) migrates to
-    /// factories in the supervised-lease batch. Kept compiling until then —
-    /// existing callers: the gRPC startup path only.
-    pub fn spawn<F>(&self, future: F) -> Result<TaskId>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        // Check if runtime is running
-        let state = self.state.load(Ordering::Acquire);
-        if state != RuntimeState::Running as u8 {
-            return Err(RuntimeError::TaskFailed(
-                "Runtime is not running".to_string(),
-            ));
-        }
-
-        let start_core = self.select_spawn_core();
-        self.spawn_on_any_core(start_core, Box::pin(future))
-    }
-
-    /// Enqueue a cross-thread task without synchronously waiting for the
-    /// owner shard to acknowledge admission.
-    ///
-    /// Since delivery became the spawn contract (the invented 1s
-    /// admission-ack deadline was removed), this is the same shape as
-    /// [`MultiCoreRuntime::spawn`] on the foreign path; it remains a separate
-    /// entry point so foreign-runtime adapters (Quinn, hyper) read as
-    /// deliberate fire-and-forget callers.
+    /// This is the adapter seam for foreign runtimes whose spawn contract
+    /// hands us an already-built future (Quinn, hyper): the future is wrapped
+    /// in a construction recipe and delivered to the owner shard, where it is
+    /// built-and-polled. New startup code should prefer
+    /// [`MultiCoreRuntime::start_on`] (ship a factory, not a future).
     pub fn spawn_detached<F>(&self, future: F) -> Result<TaskId>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         let _admission = self.begin_admission()?;
         let start_core = self.select_spawn_core();
-        let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
-            Box::pin(DetachedTaskFuture::new(future));
+        // Send-future -> recipe: the closure captures the future and boxes it
+        // into the shard-local shape (auto-trait erasure is a valid coercion).
+        let mut recipe: TaskRecipe = Box::new(move || {
+            Box::pin(DetachedTaskFuture::new(future)) as Pin<Box<dyn Future<Output = ()>>>
+        });
         let mut disconnected = 0usize;
         for offset in 0..self.num_cores {
             let core_id = (start_core + offset) % self.num_cores;
             // If we are currently running on this worker core, dispatch locally to avoid cross-thread channel & wait
             if current_core_id() == Some(core_id) {
                 let task_id = self.next_task_id_for_core(core_id)?;
+                let future = (recipe)();
                 if push_local_spawn(task_id, future) {
                     return Ok(task_id);
                 } else {
@@ -2953,24 +2869,24 @@ impl MultiCoreRuntime {
                 }
             }
             let task_id = self.next_task_id_for_core(core_id)?;
-            let message = CoreMessage::Task {
+            let message = CoreMessage::StartTask {
                 id: task_id,
-                future,
+                factory: recipe,
             };
             match self.core_senders[core_id].try_send(message) {
                 Ok(()) => {
                     self.notify_core(core_id);
                     return Ok(task_id);
                 }
-                Err(TrySendError::Full(CoreMessage::Task {
-                    future: returned_future,
+                Err(TrySendError::Full(CoreMessage::StartTask {
+                    factory: returned_recipe,
                     ..
-                })) => future = returned_future,
-                Err(TrySendError::Disconnected(CoreMessage::Task {
-                    future: returned_future,
+                })) => recipe = returned_recipe,
+                Err(TrySendError::Disconnected(CoreMessage::StartTask {
+                    factory: returned_recipe,
                     ..
                 })) => {
-                    future = returned_future;
+                    recipe = returned_recipe;
                     disconnected += 1;
                 }
                 Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => unreachable!(),
@@ -2987,107 +2903,74 @@ impl MultiCoreRuntime {
         }
     }
 
-    /// Spawn task on a specific core.
+    /// Start a task on a specific core by shipping its **construction recipe**.
     ///
-    /// **RETIRED (2026-11-08 contract)** for non-owner callers — same
-    /// rationale as [`MultiCoreRuntime::spawn`]: cross-core task shipping is
-    /// superseded by shipping construction recipes. On-core callers
-    /// (affinity-preserving) continue to use this — it routes to
-    /// [`MultiCoreRuntime::spawn_local`] there.
+    /// The factory crosses threads (`Send`); the future it builds does not —
+    /// it is constructed and polled on the owning shard, so it may hold
+    /// non-`Send` shard-local state. This is the startup-topology API: gRPC
+    /// per-core accept loops, example servers, and one-shot control-plane
+    /// tasks all start here. On-core callers get local dispatch (the recipe
+    /// runs immediately into the local spawn queue).
     ///
-    /// This preserves explicit affinity but may still cross a core boundary if
-    /// called from a different worker or from a control thread.
-    pub fn spawn_on<F>(&self, core_id: usize, future: F) -> Result<TaskId>
+    /// Delivery is the whole contract: a successful `try_send` returns the
+    /// task id; `Full`/`Disconnected` are definitive errors. Admission happens
+    /// asynchronously on the owner.
+    pub fn start_on<F, Fut>(&self, core_id: usize, factory: F) -> Result<TaskId>
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + 'static,
     {
-        // Check if runtime is running
+        let _admission = self.begin_admission()?;
         let state = self.state.load(Ordering::Acquire);
         if state != RuntimeState::Running as u8 {
             return Err(RuntimeError::TaskFailed(
                 "Runtime is not running".to_string(),
             ));
         }
-
-        // Validate core ID
         if core_id >= self.num_cores {
             return Err(RuntimeError::TaskFailed(format!(
                 "Invalid core ID: {core_id}"
             )));
         }
 
-        // If called from the target core itself, bypass the cross-core channel and blocking wait
+        // On the owning core: build now, push to the local spawn queue.
         if current_core_id() == Some(core_id) {
-            return self.spawn_local(future);
+            let task_id = self.next_task_id_for_core(core_id)?;
+            let future = factory();
+            if !push_local_spawn(task_id, Box::pin(DetachedTaskFuture::new(future))) {
+                return Err(RuntimeError::TaskFailed(format!(
+                    "Core {core_id} local task admission queue capacity exhausted"
+                )));
+            }
+            return Ok(task_id);
         }
 
         let task_id = self.next_task_id_for_core(core_id)?;
-        self.spawn_on_core(core_id, task_id, future)
-    }
-
-    /// Spawn task on optimal core, waiting for bounded queue capacity.
-    ///
-    /// Unlike `spawn`, this method does not fail immediately when the selected
-    /// shard inbox is full. It retries with timer-based backpressure until the
-    /// message is accepted or `timeout` expires.
-    /// **RETIRED (2026-11-08 contract)** — cross-core admission-wait variant
-    /// of [`MultiCoreRuntime::spawn`]; no production callers. See the
-    /// retirement note there.
-    pub async fn spawn_wait<F>(&self, future: F, timeout: Duration) -> Result<TaskId>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let state = self.state.load(Ordering::Acquire);
-        if state != RuntimeState::Running as u8 {
-            return Err(RuntimeError::TaskFailed(
-                "Runtime is not running".to_string(),
-            ));
+        let message = CoreMessage::StartTask {
+            id: task_id,
+            factory: Box::new(move || Box::pin(factory())),
+        };
+        match self.core_senders[core_id].try_send(message) {
+            Ok(()) => {
+                self.notify_core(core_id);
+                Ok(task_id)
+            }
+            Err(TrySendError::Full(_)) => Err(RuntimeError::TaskFailed(format!(
+                "Core {core_id} message queue is full"
+            ))),
+            Err(TrySendError::Disconnected(_)) => Err(RuntimeError::TaskFailed(format!(
+                "Core {core_id} worker is not running"
+            ))),
         }
-
-        let start_core = self.select_spawn_core();
-        self.send_task_with_backpressure_any(start_core, Box::pin(future), timeout)
-            .await
-    }
-
-    /// Spawn task on a specific core, waiting for bounded queue capacity.
-    ///
-    /// This is the backpressure-aware variant of `spawn_on`; it preserves the
-    /// caller's explicit shard choice and never falls back to an unbounded queue.
-    /// **RETIRED (2026-11-08 contract)** — cross-core admission-wait variant
-    /// of [`MultiCoreRuntime::spawn_on`]; no production callers. See the
-    /// retirement note there.
-    pub async fn spawn_on_wait<F>(
-        &self,
-        core_id: usize,
-        future: F,
-        timeout: Duration,
-    ) -> Result<TaskId>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let state = self.state.load(Ordering::Acquire);
-        if state != RuntimeState::Running as u8 {
-            return Err(RuntimeError::TaskFailed(
-                "Runtime is not running".to_string(),
-            ));
-        }
-
-        if core_id >= self.num_cores {
-            return Err(RuntimeError::TaskFailed(format!(
-                "Invalid core ID: {core_id}"
-            )));
-        }
-
-        let task_id = self.next_task_id_for_core(core_id)?;
-        self.send_task_with_backpressure_on_core(core_id, task_id, Box::pin(future), timeout)
-            .await
     }
 
     /// Spawn a task on the worker core currently executing this code.
     ///
     /// This is the preferred API for connection handlers and child tasks that
     /// should keep shard affinity. It requires being called from a miniss
-    /// worker thread; outside the runtime use `spawn` or `spawn_on`.
+    /// worker thread; outside the runtime use [`MultiCoreRuntime::start_on`]
+    /// (startup topology) or [`MultiCoreRuntime::spawn_detached`] (adapter
+    /// seam for an already-built `Send` future).
     pub fn spawn_local<F>(&self, future: F) -> Result<TaskId>
     where
         F: Future<Output = ()> + 'static,
@@ -3168,14 +3051,10 @@ impl MultiCoreRuntime {
     /// Pick the least-loaded core as the starting point for cross-core spawn.
     ///
     /// This is a control-plane decision on the submission side and is only a
-    /// hint: every caller keeps scanning the remaining shards if the chosen one
-    /// rejects the message, and `spawn_on` bypasses it entirely. Inbox depth
-    /// alone cannot see a shard that has already drained its inbox into a deep
-    /// ready queue, so the owner-published ready depth is summed in as the
-    /// runnable-work term. That term is stale by up to one event-loop turn;
-    /// a stale reading can only send a spawn to an already-busy shard, which is
-    /// the behaviour this replaced. Nothing about admission, shutdown, or task
-    /// ownership is derived from either term.
+    /// hint: the sole consumer (`spawn_detached`, the adapter seam) keeps
+    /// scanning the remaining shards if the chosen one rejects the message,
+    /// while [`MultiCoreRuntime::start_on`] pins an explicit core and never
+    /// consults this hint. Inbox depth
     #[inline]
     fn select_spawn_core(&self) -> usize {
         if self.num_cores == 1 {
@@ -3194,207 +3073,6 @@ impl MultiCoreRuntime {
         self.core_ready_hints[core_id]
             .load(Ordering::Relaxed)
             .saturating_add(self.core_senders[core_id].len())
-    }
-
-    /// Internal helper to spawn a task on a specific core.
-    ///
-    /// Delivery is the whole contract: a successful `try_send` returns the
-    /// task id immediately — no invented admission-ack deadline blocks the
-    /// caller (owner verdict: "那个一秒写死超时肯定是错的"). The bounded
-    /// inbox provides the real backpressure via `Full`.
-    fn spawn_on_core<F>(&self, core_id: usize, task_id: TaskId, future: F) -> Result<TaskId>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let _admission = self.begin_admission()?;
-        // Send task to selected core
-        let message = CoreMessage::Task {
-            id: task_id,
-            future: Box::pin(DetachedTaskFuture::new(future)),
-        };
-
-        match self.core_senders[core_id].try_send(message) {
-            Ok(()) => self.notify_core(core_id),
-            Err(TrySendError::Full(_)) => {
-                return Err(RuntimeError::TaskFailed(format!(
-                    "Core {core_id} message queue is full"
-                )));
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(RuntimeError::TaskFailed(format!(
-                    "Core {core_id} worker is not running"
-                )));
-            }
-        }
-
-        tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
-        Ok(task_id)
-    }
-
-    fn spawn_on_any_core(
-        &self,
-        start_core: usize,
-        future: Pin<Box<dyn Future<Output = ()> + Send>>,
-    ) -> Result<TaskId> {
-        let _admission = self.begin_admission()?;
-        let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
-            Box::pin(DetachedTaskFuture::new(future));
-        let mut disconnected = 0usize;
-
-        for offset in 0..self.num_cores {
-            let core_id = (start_core + offset) % self.num_cores;
-            // If we are currently running on this worker core, dispatch locally to avoid cross-thread channel & wait
-            if current_core_id() == Some(core_id) {
-                let task_id = self.next_task_id_for_core(core_id)?;
-                if push_local_spawn(task_id, future) {
-                    return Ok(task_id);
-                } else {
-                    return Err(RuntimeError::TaskFailed(format!(
-                        "Core {core_id} local task admission queue capacity exhausted"
-                    )));
-                }
-            }
-            let task_id = self.next_task_id_for_core(core_id)?;
-            let message = CoreMessage::Task {
-                id: task_id,
-                future,
-            };
-            match self.core_senders[core_id].try_send(message) {
-                Ok(()) => {
-                    self.notify_core(core_id);
-                    return Ok(task_id);
-                }
-                Err(TrySendError::Full(CoreMessage::Task {
-                    future: returned_future,
-                    ..
-                })) => {
-                    future = returned_future;
-                }
-                Err(TrySendError::Disconnected(CoreMessage::Task {
-                    future: returned_future,
-                    ..
-                })) => {
-                    future = returned_future;
-                    disconnected += 1;
-                }
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                    unreachable!("spawn_on_any_core only sends task messages")
-                }
-            }
-        }
-
-        if disconnected == self.num_cores {
-            Err(RuntimeError::TaskFailed(
-                "All worker cores are disconnected".to_string(),
-            ))
-        } else {
-            Err(RuntimeError::TaskFailed(
-                "All worker cores are busy".to_string(),
-            ))
-        }
-    }
-
-    async fn send_task_with_backpressure_any(
-        &self,
-        start_core: usize,
-        future: Pin<Box<dyn Future<Output = ()> + Send>>,
-        timeout: Duration,
-    ) -> Result<TaskId> {
-        let _admission = self.begin_admission()?;
-        let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
-            Box::pin(DetachedTaskFuture::new(future));
-        let deadline = Instant::now() + timeout;
-
-        loop {
-            for offset in 0..self.num_cores {
-                let core_id = (start_core + offset) % self.num_cores;
-                let task_id = self.next_task_id_for_core(core_id)?;
-                let message = CoreMessage::Task {
-                    id: task_id,
-                    future,
-                };
-                match self.core_senders[core_id].try_send(message) {
-                    Ok(()) => {
-                        self.notify_core(core_id);
-                        tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
-                        return Ok(task_id);
-                    }
-                    Err(TrySendError::Full(CoreMessage::Task {
-                        future: returned_future,
-                        ..
-                    }))
-                    | Err(TrySendError::Disconnected(CoreMessage::Task {
-                        future: returned_future,
-                        ..
-                    })) => {
-                        future = returned_future;
-                    }
-                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                        unreachable!("send_task_with_backpressure_any only sends task messages")
-                    }
-                }
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(RuntimeError::TaskFailed(
-                    "Timed out waiting for worker core message queue capacity".to_string(),
-                ));
-            }
-
-            let remaining = deadline.saturating_duration_since(now);
-            crate::timer::sleep(remaining.min(SPAWN_BACKPRESSURE_RETRY_INTERVAL)).await;
-        }
-    }
-
-    async fn send_task_with_backpressure_on_core(
-        &self,
-        core_id: usize,
-        task_id: TaskId,
-        future: Pin<Box<dyn Future<Output = ()> + Send>>,
-        timeout: Duration,
-    ) -> Result<TaskId> {
-        let _admission = self.begin_admission()?;
-        let mut future: Pin<Box<dyn Future<Output = ()> + Send>> =
-            Box::pin(DetachedTaskFuture::new(future));
-        let deadline = Instant::now() + timeout;
-
-        loop {
-            let message = CoreMessage::Task {
-                id: task_id,
-                future,
-            };
-            match self.core_senders[core_id].try_send(message) {
-                Ok(()) => {
-                    self.notify_core(core_id);
-                    tracing::trace!("Task {:?} submitted to core {}", task_id, core_id);
-                    return Ok(task_id);
-                }
-                Err(TrySendError::Full(CoreMessage::Task {
-                    future: returned_future,
-                    ..
-                }))
-                | Err(TrySendError::Disconnected(CoreMessage::Task {
-                    future: returned_future,
-                    ..
-                })) => {
-                    future = returned_future;
-                }
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                    unreachable!("send_task_with_backpressure_on_core only sends task messages")
-                }
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(RuntimeError::TaskFailed(format!(
-                    "Timed out waiting for core {core_id} message queue capacity"
-                )));
-            }
-
-            let remaining = deadline.saturating_duration_since(now);
-            crate::timer::sleep(remaining.min(SPAWN_BACKPRESSURE_RETRY_INTERVAL)).await;
-        }
     }
 
     /// Install a signal handler that sends shutdown to all cores on SIGINT/SIGTERM.
@@ -3508,76 +3186,6 @@ impl MultiCoreRuntime {
             }
             thread::sleep((deadline - now).min(Duration::from_millis(1)));
         }
-    }
-
-    /// Cancel a task
-    /// **RETIRED (2026-11-08 contract)** — cross-core task cancellation has
-    /// no production callers; task lifecycle is managed by the owning shard
-    /// (and, once shipped, the supervised-lease layer). Kept for tests until
-    /// the retirement migration.
-    pub fn cancel_task(&self, task_id: TaskId) -> Result<()> {
-        match self.cancel_task_outcome(task_id)? {
-            CancelOutcome::Accepted => Ok(()),
-            outcome => Err(RuntimeError::TaskFailed(format!(
-                "task cancellation was not accepted: {outcome:?}"
-            ))),
-        }
-    }
-
-    /// Request cancellation and return the **delivery** outcome immediately.
-    ///
-    /// Semantics mapping (AGENTS.md MUST #10): the old implementation blocked
-    /// the caller for up to an invented 1s deadline waiting for the owner
-    /// shard's acknowledgement, misreporting that timeout as
-    /// `RuntimeStopping`. Now every outcome is definitive at call time:
-    /// - `Accepted`: the cancel request was delivered to the owner shard's
-    ///   bounded inbox — the owner performs the cancellation asynchronously.
-    ///   A task that no longer exists is not reported here; delivering a
-    ///   cancel for it is a harmless no-op on the owner.
-    /// - `NotFound`: the owner shard does not exist (out-of-range id).
-    /// - `Backpressured`: the owner inbox is full — retry or treat as shed.
-    /// - `RuntimeStopping`: the runtime is shutting down or the shard exited.
-    pub fn cancel_task_outcome(&self, task_id: TaskId) -> Result<CancelOutcome> {
-        // Check if runtime is running
-        let state = self.state.load(Ordering::Acquire);
-        if state != RuntimeState::Running as u8 {
-            return Ok(CancelOutcome::RuntimeStopping);
-        }
-
-        tracing::info!("Task cancellation requested for task {:?}", task_id);
-        // TaskKey carries authoritative owner shard.  Route one bounded
-        // message there; broadcasting by sequence let neighboring shards
-        // accidentally cancel unrelated tasks and hid queue backpressure.
-        let core_id = task_id.cpu_id();
-        let Some(sender) = self.core_senders.get(core_id) else {
-            return Ok(CancelOutcome::NotFound);
-        };
-        match sender.try_send(CoreMessage::CancelTask { task_id }) {
-            Ok(()) => {
-                self.notify_core(core_id);
-                Ok(CancelOutcome::Accepted)
-            }
-            Err(TrySendError::Full(_)) => Ok(CancelOutcome::Backpressured),
-            Err(TrySendError::Disconnected(_)) => Ok(CancelOutcome::RuntimeStopping),
-        }
-    }
-
-    /// Send ping messages between all CPU cores
-    /// **RETIRED (2026-11-08 contract)** — demo API with no production
-    /// callers; cross-core ping does not exist in the two-layer boundary
-    /// model (cores are self-governing).
-    pub fn ping_all(&self) -> Result<()> {
-        // Send ping messages between all pairs of cores
-        for (from_core, sender) in self.core_senders.iter().enumerate() {
-            for to_core in 0..self.num_cores {
-                if from_core != to_core {
-                    let _ = sender.try_send(CoreMessage::Ping { from_core });
-                }
-            }
-            self.notify_core(from_core);
-        }
-
-        Ok(())
     }
 
     /// Assemble a metrics view from the per-shard publication slots, inline on
@@ -3724,6 +3332,9 @@ impl MultiCoreRuntime {
     }
 
     /// Wait for all cores to complete
+    ///
+    /// Bounded by the fixed [`SHUTDOWN_JOIN_TIMEOUT`] constant; for a
+    /// caller-controlled bound use [`Self::join_with_timeout`].
     pub fn join(&self) -> Result<()> {
         tracing::info!("Waiting for all cores to complete");
 
@@ -3732,7 +3343,25 @@ impl MultiCoreRuntime {
         // on the same helper, so a runtime that is only dropped cannot hang the
         // process either.
         self.wait_for_core_exit(SHUTDOWN_JOIN_TIMEOUT)?;
+        self.drain_join_handles()
+    }
 
+    /// Bounded variant of [`Self::join`] (finding #53): the exit wait uses
+    /// the caller's `timeout` instead of the fixed constant, and if cores are
+    /// still alive after escalation the call returns `Err` immediately —
+    /// their handles stay retained for a later `join`/`join_with_timeout`, so
+    /// a frozen shard can never stretch the wait past the caller's budget
+    /// (the escalation loop may spend up to two windows; see
+    /// `wait_for_core_exit`).
+    pub fn join_with_timeout(&self, timeout: Duration) -> Result<()> {
+        self.wait_for_core_exit(timeout)?;
+        self.drain_join_handles()
+    }
+
+    /// Join every retained worker thread handle, collect failures, and mark
+    /// the runtime terminated. Only called once all cores have published
+    /// exit, so each `handle.join()` completes promptly.
+    fn drain_join_handles(&self) -> Result<()> {
         let mut failures = Vec::new();
         for (core_id, handle) in self.join_handles.lock().drain(..).enumerate() {
             match handle.join() {
@@ -3799,7 +3428,7 @@ impl MultiCoreRuntime {
     /// when called from a worker shard thread: blocking the shard event loop
     /// would stall every task on that shard, and any I/O-dependent future
     /// polled by `block_on` could then never complete (permanent deadlock).
-    /// Spawn shard work with [`MultiCoreRuntime::spawn_on`] / `spawn_local`
+    /// Ship shard work with [`MultiCoreRuntime::start_on`] / `spawn_local`
     /// instead and await its result from the control plane.
     pub fn block_on<F>(&self, future: F) -> F::Output
     where
@@ -3809,35 +3438,12 @@ impl MultiCoreRuntime {
             panic!(
                 "MultiCoreRuntime::block_on called from a worker shard thread; \
                  blocking the shard event loop deadlocks I/O-dependent futures. \
-                 Use spawn_local/spawn_on for shard tasks instead."
+                 Use spawn_local for shard tasks instead."
             );
         }
         // This compatibility helper must not construct a second runtime.
-        // Callers needing shard I/O should use spawn_on/spawn_local instead.
+        // Callers needing shard I/O should use start_on/spawn_local instead.
         futures::executor::block_on(future) // arch-audit: allow control-plane compatibility wrapper
-    }
-
-    /// Block on a future on a specific CPU core
-    /// **RETIRED (2026-11-08 contract)** — declared unavailable since its
-    /// inception (EX-002's convergence target); superseded by the
-    /// single-context model: control planes deliver construction recipes
-    /// instead of dispatching futures.
-    pub fn block_on_cpu<F>(&self, core_id: usize, future: F) -> Result<F::Output>
-    where
-        F: Future,
-    {
-        // Validate core ID
-        if core_id >= self.num_cores {
-            return Err(RuntimeError::TaskFailed(format!(
-                "Invalid core ID: {core_id}"
-            )));
-        }
-
-        drop(future);
-        Err(RuntimeError::TaskFailed(
-            "block_on_cpu dispatch is unavailable; use spawn_on or spawn_local on the target shard"
-                .to_string(),
-        ))
     }
 
     /// Get runtime statistics
@@ -3860,22 +3466,6 @@ impl MultiCoreRuntime {
     /// Get the number of CPU cores
     pub fn cpu_count(&self) -> usize {
         self.num_cores
-    }
-
-    /// Owner-published ready-queue depth for `core_id`.
-    ///
-    /// This is the same lock-free signal cross-core spawn selection reads, and
-    /// it is a *hint*: the owning worker refreshes it once per event-loop turn,
-    /// so a reader may see a stale depth. Use it for observability and
-    /// synchronisation in tests. Never use it to decide whether a shard is
-    /// alive, whether it is draining, or whether a task can be admitted —
-    /// those answers come from `spawn`/`spawn_on` and the shutdown phase.
-    ///
-    /// Returns `None` when `core_id` is not a shard of this runtime.
-    pub fn core_ready_hint(&self, core_id: usize) -> Option<usize> {
-        self.core_ready_hints
-            .get(core_id)
-            .map(|hint| hint.load(Ordering::Relaxed))
     }
 
     /// Test-visible thread registry: the names of every thread this runtime
@@ -3999,14 +3589,6 @@ pub fn global_runtime() -> Result<&'static Arc<MultiCoreRuntime>> {
     GLOBAL_RUNTIME.get().ok_or(RuntimeError::NotInitialized)
 }
 
-/// Spawn task on global runtime
-pub fn spawn<F>(future: F) -> Result<TaskId>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    global_runtime()?.spawn(future)
-}
-
 /// Shutdown global runtime
 pub fn shutdown() -> Result<()> {
     global_runtime()?.shutdown()
@@ -4124,20 +3706,6 @@ mod tests {
         // back to a generation the arena must reject.
         assert_eq!(task_id_generation(65_535 * 65_536), None);
         assert_eq!(task_id_generation(u64::MAX), None);
-    }
-
-    #[test]
-    fn deferred_local_spawn_can_be_cancelled_before_arena_installation() {
-        let task_id = TaskId::from_key(crate::waker::TaskKey::new(9, 0, 17, 1));
-        let local_only = std::rc::Rc::new(std::cell::Cell::new(false));
-        assert!(push_local_spawn(
-            task_id,
-            Box::pin(async move { local_only.set(true) }),
-        ));
-
-        assert!(cancel_deferred_local_spawn(task_id));
-        assert_eq!(LOCAL_SPAWN_COUNT.with(Cell::get), 0);
-        assert!(!cancel_deferred_local_spawn(task_id));
     }
 
     #[test]

@@ -130,15 +130,18 @@ fn test_multicore_sustained_admission_pressure() {
     let completed = Arc::new(AtomicUsize::new(0));
     let deadline = std::time::Instant::now() + Duration::from_millis(duration_ms);
 
+    let cores = runtime.cpu_count();
     runtime.block_on(async {
+        let mut task_index = 0usize;
         while std::time::Instant::now() < deadline {
             for _ in 0..64 {
                 let completed = completed.clone();
                 runtime
-                    .spawn(async move {
+                    .start_on(task_index % cores, move || async move {
                         completed.fetch_add(1, Ordering::Relaxed);
                     })
                     .expect("sustained admission pressure task");
+                task_index += 1;
             }
             rust_miniss::timer::sleep(Duration::from_millis(1)).await;
         }
@@ -171,10 +174,11 @@ fn test_multicore_loaded_shutdown_reclaims_all_state() {
         let runtime = MultiCoreRuntime::new(Some(4)).expect("create multicore runtime");
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        for _ in 0..64 {
+        let cores = runtime.cpu_count();
+        for task_index in 0..64 {
             let stop = stop.clone();
             runtime
-                .spawn(async move {
+                .start_on(task_index % cores, move || async move {
                     while !stop.load(Ordering::Acquire) {
                         rust_miniss::timer::sleep(Duration::from_millis(1)).await;
                     }
@@ -213,10 +217,10 @@ fn test_multicore_loaded_shutdown_worker_and_task_matrix() {
                 let runtime = MultiCoreRuntime::new(Some(workers)).expect("create matrix runtime");
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-                for _ in 0..tasks {
+                for task_index in 0..tasks {
                     let stop = stop.clone();
                     runtime
-                        .spawn(async move {
+                        .start_on(task_index % workers, move || async move {
                             if timer_tasks {
                                 while !stop.load(Ordering::Acquire) {
                                     rust_miniss::timer::sleep(Duration::from_millis(1)).await;
@@ -261,10 +265,10 @@ fn test_multicore_pending_udp_shutdown_reclaims_socket_leases() {
                     MultiCoreRuntime::new(Some(workers)).expect("create UDP matrix runtime");
                 let ready = Arc::new(AtomicUsize::new(0));
 
-                for _ in 0..sockets {
+                for socket_index in 0..sockets {
                     let ready = ready.clone();
                     runtime
-                        .spawn(async move {
+                        .start_on(socket_index % workers, move || async move {
                             let socket = AsyncUdpSocket::bind(
                                 "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
                             )
@@ -313,10 +317,11 @@ fn test_multicore_udp_receive_close_race_reclaims_state() {
 
     let runtime = MultiCoreRuntime::new(Some(4)).expect("create UDP close-race runtime");
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
-    for _ in 0..sockets {
+    let cores = runtime.cpu_count();
+    for socket_index in 0..sockets {
         let addr_tx = addr_tx.clone();
         runtime
-            .spawn(async move {
+            .start_on(socket_index % cores, move || async move {
                 let socket = AsyncUdpSocket::bind(
                     "127.0.0.1:0"
                         .parse::<std::net::SocketAddr>()
@@ -385,7 +390,7 @@ fn test_multicore_accepted_tcp_shutdown_reclaims_descriptor_leases() {
                 let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
                 let local_runtime = runtime.clone();
                 runtime
-                    .spawn_on(0, async move {
+                    .start_on(0, move || async move {
                         local_runtime
                             .spawn_local(async move {
                                 let mut listener = AsyncTcpListener::bind(

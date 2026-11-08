@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = std::sync::mpsc::channel();
     for core_id in 0..traffic {
         let tx = tx.clone();
-        runtime.spawn_on(core_id, async move {
+        runtime.start_on(core_id, || async move {
             tx.send(()).ok();
         })?;
     }

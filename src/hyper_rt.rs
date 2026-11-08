@@ -22,9 +22,8 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, fut: F) {
-        // Called from the shard that owns the connection. `spawn` would cross
-        // cores and then block this shard for up to 1s waiting for the
-        // admission ack.
+        // Called from the shard that owns the connection. Cross-core task
+        // shipping is retired: `spawn_local` keeps the future shard-affine.
         if crate::cpu::current_core_id().is_some() {
             if let Err(e) = self.runtime.spawn_local(fut) {
                 tracing::warn!(
@@ -35,15 +34,14 @@ where
             return;
         }
         // Not on a worker shard (hyper driven from `block_on` on the main
-        // thread, or from a foreign runtime such as Tokio): `spawn` would
-        // block the caller for up to 1s waiting for the admission ack —
-        // fatal on a foreign runtime thread. `spawn_detached` keeps the
+        // thread, or from a foreign runtime such as Tokio): shipping the
+        // already-built future is the adapter seam's whole job.
+        // `spawn_detached` wraps it in a construction recipe and keeps the
         // bounded-inbox backpressure (queue-full still sheds load) without
-        // the blocking wait.
+        // any blocking wait.
         //
         // Architecture audit: no shared state, locks, atomics, runtime
-        // creation, blocking calls, or unbounded queues added; this swaps a
-        // blocking cross-core dispatch for the existing non-blocking one.
+        // creation, blocking calls, or unbounded queues added.
         if let Err(e) = self.runtime.spawn_detached(fut) {
             tracing::warn!(
                 error = %e,

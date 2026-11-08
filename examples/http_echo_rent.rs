@@ -43,7 +43,7 @@ fn main() -> io::Result<()> {
 
     let rt = runtime.clone();
     runtime
-        .spawn(async move {
+        .start_on(0, move || async move {
             let mut listener = match AsyncTcpListener::bind(addr) {
                 Ok(l) => l,
                 Err(e) => {

@@ -588,11 +588,11 @@ fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
     // point; no shared state beyond the loop's locals).
     let (server_done_tx, server_done_rx) = futures::channel::oneshot::channel::<()>();
     runtime
-        .spawn_on(0, {
+        .start_on(0, {
             let server = server.clone();
             let schedule = schedule.clone();
             let recorder = Arc::clone(&recorder);
-            async move {
+            move || async move {
                 let mut retried: std::collections::BTreeSet<u16> =
                     std::collections::BTreeSet::new();
                 while let Ok(Some(incoming)) =

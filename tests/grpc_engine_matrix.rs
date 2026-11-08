@@ -290,7 +290,7 @@ fn block_on_from_worker_shard_panics_and_shard_survives() {
 
     let rt = runtime.clone();
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             // Must panic inside the task instead of blocking the shard loop.
             rt.block_on(async {});
         })
@@ -308,7 +308,7 @@ fn block_on_from_worker_shard_panics_and_shard_survives() {
     let alive = Arc::new(AtomicBool::new(false));
     let alive_in_task = alive.clone();
     runtime
-        .spawn_on(0, async move {
+        .start_on(0, move || async move {
             alive_in_task.store(true, Ordering::Relaxed);
         })
         .expect("spawn failed");

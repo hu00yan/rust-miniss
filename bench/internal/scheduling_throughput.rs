@@ -15,24 +15,25 @@ fn scheduling_throughput(c: &mut Criterion) {
     for &task_count in &[1_000usize, 5_000, 10_000] {
         group.throughput(Throughput::Elements(task_count as u64));
         group.bench_with_input(
-            format!("spawn_complete_{task_count}"),
+            format!("start_on_complete_{task_count}"),
             &task_count,
             |b, &n| {
                 b.iter_custom(|iters| {
                     init_tracing();
                     // Create a runtime per measurement to avoid interference
-                    let runtime = MultiCoreRuntime::with_cpus(4).expect("runtime with 4 cpus");
+                    const CORES: usize = 4;
+                    let runtime = MultiCoreRuntime::with_cpus(CORES).expect("runtime with 4 cpus");
 
                     // Warmup once
                     {
                         let (tx, rx) = sync_channel::<()>(n);
-                        for _ in 0..n {
+                        for i in 0..n {
                             let txc = tx.clone();
                             runtime
-                                .spawn(async move {
+                                .start_on(i % CORES, move || async move {
                                     let _ = txc.send(());
                                 })
-                                .expect("spawn");
+                                .expect("start_on");
                         }
                         for _ in 0..n {
                             rx.recv().unwrap();
@@ -42,13 +43,13 @@ fn scheduling_throughput(c: &mut Criterion) {
                     let start = Instant::now();
                     for _ in 0..iters {
                         let (tx, rx) = sync_channel::<()>(n);
-                        for _ in 0..n {
+                        for i in 0..n {
                             let txc = tx.clone();
                             runtime
-                                .spawn(async move {
+                                .start_on(i % CORES, move || async move {
                                     let _ = txc.send(());
                                 })
-                                .expect("spawn");
+                                .expect("start_on");
                         }
                         for _ in 0..n {
                             rx.recv().unwrap();

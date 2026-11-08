@@ -14,7 +14,7 @@
 
 **Work-stealing**：空闲 worker 可以从其他 worker 窃取可运行任务，有助于吸收负载不均，但任务跨 worker 调度时需要同步，并可能损失 cache locality。任务在本地队列上的每次 poll 并不必然需要跨线程同步。
 
-**Thread-per-core（本运行时的模式）**：任务被某个 shard 接收后始终由该 shard 执行；控制面可通过 `spawn()`/`spawn_on()` 显式选择目标 shard，worker 内可用 `spawn_local()`。这减少了隐式迁移并让可变状态保持 owner-local，但跨 shard admission/wakeup 仍有有界通信成本，且不提供 work-stealing 的自动负载均衡。
+**Thread-per-core（本运行时的模式）**：任务被某个 shard 接收后始终由该 shard 执行；控制面可通过 `start_on(core_id, factory)` 向指定 shard 投递构造配方（工厂 `Send`，future 在 owner shard 上构造），worker 内可用 `spawn_local()`。这减少了隐式迁移并让可变状态保持 owner-local，但跨 shard 投递与唤醒仍有有界通信成本，且不提供 work-stealing 的自动负载均衡。
 
 不均衡最典型地出现在：
 
@@ -125,7 +125,7 @@ CpuCore {
 ### io_uring 事件循环（backend-specific；mio 使用 readiness poll/drain）
 
 ```
-1. process_messages()    — drain 本 shard 的 bounded inbox（task、ping、shutdown、cancel、metrics、I/O retirement）
+1. process_messages()    — drain 本 shard 的 bounded inbox（StartTask 配方、shutdown、I/O token / timer 取消）
 2. poll_io()             — 收割所有可用 CQE
     2a. 先 drain completed_ops （错误/不支持操作的快路径）
     2b. 遍历 CQ，对每个 CQE：
@@ -180,20 +180,21 @@ TCP send/recv buffer 大小在 listener 创建时设置一次，不在 accepted 
 
 ### 跨核协作
 
-跨 shard 路径不是只有任务派发和 shutdown。当前实现用有界 `CoreMessage` inbox 处理 task admission、ping、shutdown、task cancellation、metrics snapshot 和 owner-side I/O token retirement；远端 waker 通过 shard 的有界 ready queue 和 worker notification 唤醒 owner。所有已接收任务仍留在其 owner shard：没有 work-stealing，也没有透明的任务迁移。
+跨 shard 路径不是只有任务派发和 shutdown。当前实现用有界 `CoreMessage` inbox 处理 `StartTask` 配方投递、shutdown 与 owner 路由的资源清理（`CancelIoToken`/`CancelTimer`）；监控指标走 SPMR 固定槽位（各 shard 私写、全局只读），不作为 inbox 消息采样。远端 waker 通过 shard 的有界 ready queue 和 worker notification 唤醒 owner。所有已接收任务仍留在其 owner shard：没有 work-stealing，也没有透明的任务迁移。
 
 新连接分发不是运行时自动完成的。应用可在每个 worker 上创建 `SO_REUSEPORT` listener，让内核在这些 listener 间分发连接；`examples/http_echo.rs` 展示了该用法。
 
 ### 任务亲和性与背压
 
-运行时提供三类 spawn API，边界必须保持清晰：
+运行时的任务启动入口边界必须保持清晰。跨核只投递构造配方（`TaskRecipe`：工厂 `Send`，
+future 在 owner shard 上构造与 poll，可持 `!Send` 状态），数据面核间零任务迁移：
 
 | API | 用途 | 失败/背压语义 |
 |-----|------|---------------|
-| `spawn()` | 控制面或无亲和性要求的任务，按已发布的 ready/inbox 深度选择 shard，以 round-robin 打破平局 | bounded inbox 满时立即返回错误 |
-| `spawn_on(core)` | 显式指定 shard，适合 dispatcher 或测试 | bounded inbox 满时立即返回错误 |
+| `start_on(core_id, factory)` | 启动拓扑 API：向指定 shard 投递构造配方（per-core accept loop、one-shot 控制面任务）；工厂 `Send`，future 可 `!Send` | 投递即契约：`try_send` 成功即返回任务 id；bounded inbox 满或目标核断开时立即返回确定性错误，runtime 已关停同样返回错误 |
+| `spawn_detached(future)` | 适配 seam：承接外部运行时已建好的 `Send` future（quinn/hyper），内部包装为构造配方，经 `select_spawn_core` placement hint 选择目标 shard | 逐核尝试 bounded inbox，全部满或全部断开时立即返回错误 |
 | `spawn_local()` | worker 内创建同连接/同 shard 子任务 | 直接进入 thread-local 本地 spawn 队列；必须在 worker 线程调用，否则返回错误 |
-| `spawn_wait()` / `spawn_on_wait()` | 控制面需要等待 bounded inbox 容量时使用 | timer backoff 重试，直到入队或 timeout |
+| `block_on()` | 顶层同步便利入口，阻塞调用线程驱动单个 future（crate 级封装创建一次性 runtime；`MultiCoreRuntime::block_on` 为不建 runtime 的控制面包装） | 仅限顶层/控制面调用；worker shard 线程上调用会 panic，不得进入请求路径 |
 
 HTTP keep-alive 连接处理使用 `spawn_local()`：accept task 和连接 handler 保持同 shard，避免
 连接状态、I/O token、timer 在不同核心之间跳动。
@@ -202,8 +203,10 @@ HTTP keep-alive 连接处理使用 `spawn_local()`：accept task 和连接 handl
 thread-local spawn 队列，`CpuCore::execute_tasks()` 在同一轮 drain 到本 shard 的 `task_queue` 和
 `ready_queue`。这保留 task affinity，并避免短连接场景每个 accept 都触碰跨核消息队列。
 
-`spawn_wait()` 不引入 unbounded queue，也不阻塞 worker 线程；它只是在 bounded inbox 满时按
-1ms timer backoff 重试。它不是负载均衡机制，也不会把任务迁移到其他核心。
+`start_on()` 的投递是确定性契约：`try_send` 成功即返回任务 id，bounded inbox 满或目标核
+断开时立即返回错误——没有 timer backoff 重试，不引入 unbounded queue，也不阻塞 worker
+线程。它不是负载均衡机制，也不会把任务迁移到其他核心；负载均衡由 SO_REUSEPORT 连接分发
+承担，`spawn_detached` 的目标 shard 由 `select_spawn_core` 的 placement hint 选择。
 
 `spawn_local()` 的 admission 计数只保护本地队列入队；任务本身不会持有 shutdown admission
 票据，否则一个长期运行的 `!Send` 子任务会阻塞 shutdown 的 admission cutoff。
@@ -212,7 +215,7 @@ thread-local spawn 队列，`CpuCore::execute_tasks()` 在同一轮 drain 到本
 
 `shutdown()` 分两层信号：
 
-1. control plane 把 runtime state 切到 `ShuttingDown`，阻止后续 `spawn*` 接收新任务；
+1. control plane 把 runtime state 切到 `ShuttingDown`，阻止后续 `start_on`/`spawn_detached`/`spawn_local` 接收新任务；
 2. 每个 worker 进入 draining 模式，继续处理已经入队、已经 ready、或正在等待 I/O/timer 的任务。
 
 worker 的退出条件是：
@@ -457,8 +460,9 @@ event loop polls it; no cross-thread task migration is implied by a wake.
 ### Task 结构体与身份
 
 `Task` 在 owner shard 的 arena 中保存一个可本地 poll 的 Future；本地 `spawn_local()`
-可以存放 `!Send` Future，跨 shard 的 `spawn()`/`spawn_on()` 则要求 Future 在传递时为
-`Send`。Task 缓存 owner-aware `Waker`，其状态使用有界 ready queue 和显式的跨线程通知。
+可以存放 `!Send` Future，跨核也只投递 `Send` 构造配方（`start_on`）——future 本体可
+`!Send`，只在 owner shard 上构造与 poll，不跨核传递。Task 缓存 owner-aware `Waker`，
+其状态使用有界 ready queue 和显式的跨线程通知。
 
 `JoinHandle<T>` 与 task 共用 shard-local 的 `Rc<JoinState<T>>`、`Rc<Cell<bool>>` 和任务
 waker，因此它是 `!Send`/`!Sync`；不得用早期草案中的 `Arc<Mutex<JoinState<T>>>` 描述它。

@@ -50,7 +50,7 @@ Loom、Miri 和性能矩阵必须使用各自的显式命令，不得偷偷并�
       验证回收。
 - [x] 已在 Linux 回归中证明：目标 worker 进入 parked 状态后，跨核
       `spawn_on` 仍能通过 eventfd 唤醒并在指定 worker 上执行；真实高负载矩阵
-      仍待补齐。
+      仍待补齐。（该 API 已于 2026-11-08 退役）
 - [x] 增加 256 次固定目标 shard 的跨核 admission stress，验证 bounded inbox、
       eventfd 唤醒、worker affinity 和 termination snapshot。
 

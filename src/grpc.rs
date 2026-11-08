@@ -562,9 +562,10 @@ impl MinissGrpcServer {
     /// [`ShardLocal`] registry entries or the layers in this module) must be created
     /// **inside** `factory`, on the worker thread that will own it.
     ///
-    /// The call blocks the caller for the bounded startup handshake: per-core task
-    /// admission (up to 1 s each, waiting for a parked shard to wake) plus the
-    /// binding + readiness ACK from each core (5 s overall deadline). It must not
+    /// The call blocks the caller for the bounded startup handshake: per-core
+    /// accept-loop delivery (a deterministic `start_on` try_send per shard)
+    /// plus the binding + readiness ACK from each core (5 s overall deadline).
+    /// It must not
     /// be called from a worker shard thread — that would block the shard event
     /// loop for the handshake and deadlock its own accept task. If a later shard
     /// fails to spawn or bind, every already-started shard is signalled to stop
@@ -624,7 +625,7 @@ impl MinissGrpcServer {
             // Only shard 0 may take the listener bound on the calling thread.
             let listener = if core_id == 0 { prebound.take() } else { None };
 
-            let spawn_res = self.runtime.spawn_on(core_id, async move {
+            let spawn_res = self.runtime.start_on(core_id, move || async move {
                 // Signals `serve` when this worker task has fully exited, on
                 // every return path (including a failed bind).
                 let _done = done;

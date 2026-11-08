@@ -82,7 +82,7 @@ fn tonic_grpc_unary_echo_over_miniss() {
         // 1. Start Server on Worker Shard
         let worker_runtime = io_runtime.clone();
         io_runtime
-            .spawn_on(0, async move {
+            .start_on(0, move || async move {
                 let mut listener =
                     AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
                         .expect("bind listener");
@@ -186,7 +186,7 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
             let worker_runtime = io_runtime.clone();
 
             io_runtime
-                .spawn_on(0, async move {
+                .start_on(0, move || async move {
                     let mut listener =
                         AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
                             .expect("bind listener");
@@ -269,7 +269,7 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
             let worker_runtime = io_runtime.clone();
 
             io_runtime
-                .spawn_on(0, async move {
+                .start_on(0, move || async move {
                     let mut listener =
                         AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
                             .expect("bind listener");
@@ -378,7 +378,7 @@ fn tonic_grpc_injected_fault_delay_recovery() {
         let worker_runtime = io_runtime.clone();
 
         io_runtime
-            .spawn_on(0, async move {
+            .start_on(0, move || async move {
                 let mut listener =
                     AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
                         .expect("bind listener");
@@ -482,7 +482,7 @@ fn tonic_grpc_multicore_reuseport_accept_loop() {
             let mut stop_rx = stop_tx.subscribe();
 
             io_runtime
-                .spawn_on(core_id, async move {
+                .start_on(core_id, move || async move {
                     let mut listener = match AsyncTcpListener::bind_reuse_port(addr) {
                         Ok(l) => {
                             let _ = ready_tx.send(Ok(core_id));

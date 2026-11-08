@@ -8,76 +8,59 @@
 //!
 //! Pinned contracts under freeze (Linux/io_uring leg per the Linux-first
 //! directive):
-//! 1. foreign spawn and cancel return definitive delivery outcomes within
+//! 1. foreign task admission returns its definitive delivery outcome within
 //!    bounded time (the invented 1s deadline must not come back);
 //! 2. `shutdown_with_timeout` stays bounded and escalates;
-//! 3. after the freeze ends, `join` completes and the termination snapshot
-//!    is fully quiesced — no permanent damage.
+//! 3. finding #53 fix pin: `join_with_timeout` is bounded — while a shard is
+//!    frozen it must return `Err` within its escalation budget instead of
+//!    stretching past the caller's deadline, and once the freeze ends it
+//!    succeeds;
+//! 4. after the freeze ends, the termination snapshot is fully quiesced —
+//!    no permanent damage.
 //!
-//! KNOWN GAP (deliberately pinned as documentation, not asserted as fixed):
-//! `MultiCoreRuntime::join` has no bounded variant, so while a shard is
-//! frozen join cannot complete. Recorded as a chaos finding; a
-//! `join_with_timeout` would close it. The test observes the gap instead of
-//! widening any timeout to hide it (AGENTS.md MUST NOT #9).
+//! Oracle dedup: the snapshot half is `probe::assert_termination_quiescent`
+//! (the shared `all_zero` family) rather than hand-rolled ledger asserts; the
+//! `QuiescenceGuard` does not fit this test because shutdown and the bounded
+//! join must run mid-freeze inside the body, which `finish_quiescent` does
+//! not support.
 
-use std::future::Future;
-use std::sync::Arc;
-use std::task::Poll;
-use std::time::{Duration, Instant};
-
-use rust_miniss::multicore::CancelOutcome;
-use rust_miniss::MultiCoreRuntime;
-
-fn busy_spin_poll(duration: Duration) -> impl Future<Output = ()> {
-    futures::future::poll_fn(move |_cx| {
-        let start = Instant::now();
-        while start.elapsed() < duration {
-            std::hint::spin_loop();
-        }
-        Poll::Ready(())
-    })
-}
+#[path = "common/probe.rs"]
+mod probe;
 
 #[cfg(target_os = "linux")]
 #[test]
 fn chaos_five_second_shard_freeze() {
+    use std::time::{Duration, Instant};
+
+    use rust_miniss::MultiCoreRuntime;
+
+    use probe::{assert_termination_quiescent, busy_spin_poll};
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
 
     // A permanently-pending task: force escalation must drop it cleanly.
-    let task = runtime
-        .spawn_on(0, async { std::future::pending::<()>().await })
+    runtime
+        .start_on(0, || async { std::future::pending::<()>().await })
         .expect("spawn pending task");
     std::thread::sleep(Duration::from_millis(20));
 
     // Freeze the only shard for 5 seconds inside one poll.
     runtime
-        .spawn_on(0, busy_spin_poll(Duration::from_secs(5)))
+        .start_on(0, || busy_spin_poll(Duration::from_secs(5)))
         .expect("spawn spin task");
     std::thread::sleep(Duration::from_millis(20));
 
     // 1. Delivery semantics hold during the freeze.
     let start = Instant::now();
-    runtime.spawn_on(0, async {}).expect("deliver during freeze");
+    runtime
+        .start_on(0, || async {})
+        .expect("deliver during freeze");
     assert!(
         start.elapsed() < Duration::from_millis(100),
         "spawn blocked {:?} during shard freeze",
         start.elapsed()
     );
 
-    // 2. Cancel is delivery-outcome too.
-    let start = Instant::now();
-    let outcome = runtime.cancel_task_outcome(task).expect("cancel outcome");
-    assert!(
-        matches!(outcome, CancelOutcome::Accepted | CancelOutcome::Backpressured),
-        "cancel fabricated {outcome:?} on a live runtime during freeze"
-    );
-    assert!(
-        start.elapsed() < Duration::from_millis(100),
-        "cancel blocked {:?} during shard freeze",
-        start.elapsed()
-    );
-
-    // 3. Bounded shutdown escalates and returns despite the frozen shard.
+    // 2. Bounded shutdown escalates and returns despite the frozen shard.
     let start = Instant::now();
     runtime
         .shutdown_with_timeout(Duration::from_millis(500))
@@ -88,39 +71,37 @@ fn chaos_five_second_shard_freeze() {
         start.elapsed()
     );
 
-    // 4. KNOWN GAP observation: join cannot complete while the shard thread
-    //    is inside the 5s poll. Assert it is still in progress after 1s
-    //    (documents the missing bounded join), then verify it completes once
-    //    the freeze ends and the snapshot is fully quiesced.
-    let join_runtime = Arc::clone(&runtime);
-    let join_handle = std::thread::spawn(move || join_runtime.join());
-    std::thread::sleep(Duration::from_secs(1));
+    // 3. Finding #53 fix pin: the bounded join must FAIL while the shard is
+    //    still inside the 5s poll — bounded by its own escalation budget
+    //    (two windows), never stretched to the freeze duration.
+    let start = Instant::now();
+    let join_result = runtime.join_with_timeout(Duration::from_secs(1));
+    let elapsed = start.elapsed();
     assert!(
-        !join_handle.is_finished(),
-        "join completed while the shard was still frozen — behavior changed; \
-         investigate whether force escalation now interrupts the poll"
+        join_result.is_err(),
+        "join_with_timeout succeeded while the shard was still frozen — \
+         either the freeze primitive no longer blocks the shard or the \
+         bounded-join contract regressed; investigate"
+    );
+    assert!(
+        elapsed < Duration::from_millis(3500),
+        "join_with_timeout stretched to {elapsed:?} during the freeze; \
+         the caller's budget (2 escalation windows of 1s) was exceeded"
     );
 
-    // The spin ends (~5s from its start); join completes afterwards.
-    let joined = join_handle
-        .join()
-        .expect("join thread panicked")
-        .expect("runtime join ok");
-
-    let _ = joined;
-    let snapshot = runtime.termination_snapshot().expect("snapshot");
-    assert_eq!(
-        snapshot.cores[0].timer_count, 0,
-        "chaos run left timer residual"
-    );
-    for core in &snapshot.cores {
-        assert_eq!(
-            core.resources.pending_ops_live, 0,
-            "chaos run left live I/O operations"
-        );
-        assert_eq!(
-            core.resources.descriptor_leases_held, 0,
-            "chaos run left descriptor leases held"
-        );
+    // 4. The spin ends (~5s from its start); the bounded join then succeeds.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        match runtime.join_with_timeout(Duration::from_secs(1)) {
+            Ok(()) => break,
+            Err(err) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "bounded join never succeeded after the freeze ended: {err:?}"
+                );
+            }
+        }
     }
+
+    assert_termination_quiescent(&runtime, "chaos shard freeze");
 }

@@ -44,9 +44,9 @@ fn miniss_spawn_baseline(spawns: usize) -> f64 {
     let (tx, rx) = std::sync::mpsc::channel();
     let runtime_for_bench = Arc::clone(&runtime);
     runtime
-        .spawn_on(0, {
+        .start_on(0, {
             let tx = tx.clone();
-            async move {
+            move || async move {
                 let completed = Arc::new(AtomicUsize::new(0));
                 let start = Instant::now();
                 for _ in 0..spawns {

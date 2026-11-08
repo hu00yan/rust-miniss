@@ -556,10 +556,10 @@ fn inv2_cap_enforced_and_accounted_real() {
         let (hold_tx, hold_rx) = futures::channel::oneshot::channel::<()>();
         let (verdict_tx, verdict_rx) = futures::channel::oneshot::channel();
         runtime
-            .spawn_on(0, {
+            .start_on(0, {
                 let server = server.clone();
                 let limits = Arc::clone(&limits);
-                async move {
+                move || async move {
                     let mut acceptor = QuicAcceptor::new(server.clone(), limits);
                     // Runs until the scenario closes the endpoint; the cap
                     // decision happens at every arrival inside.
@@ -676,14 +676,14 @@ fn inv4_metrics_fold_and_generator_truth() {
         handle_rxs.push(handle_rx);
         verdict_rxs.push(verdict_rx);
         runtime
-            .spawn_on(shard, {
+            .start_on(shard, {
                 let cert = cert.clone();
                 let key = key.clone_key();
                 let limits = Arc::clone(&limits);
                 let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
                     rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
                 );
-                async move {
+                move || async move {
                     let server = quinn::Endpoint::new(
                         Default::default(),
                         Some(sim_server_config(
@@ -728,12 +728,12 @@ fn inv4_metrics_fold_and_generator_truth() {
         let (done_tx, done_rx) = futures::channel::oneshot::channel();
         client_done_rxs.push(done_rx);
         runtime
-            .spawn_on(shard, {
+            .start_on(shard, {
                 let cert = cert.clone();
                 let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
                     rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
                 );
-                async move {
+                move || async move {
                     let addr = addr_rx.await.expect("server address delivered");
                     let mut client = quinn::Endpoint::new(
                         Default::default(),

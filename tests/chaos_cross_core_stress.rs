@@ -1,6 +1,7 @@
 //! Chaos Monkey 3: "Cross-Core Saturation & Wake Stampede"
 //! Adversarial stress and race tests targeting `rust-miniss::MultiCoreRuntime`,
-//! `spawn_on`, `spawn_on_any_core`, inbox queues, and cross-thread wakers.
+//! `start_on` construction-recipe delivery, bounded inbox queues, and
+//! cross-thread wakers.
 
 use rust_miniss::multicore::MultiCoreRuntime;
 use std::future::Future;
@@ -28,18 +29,21 @@ fn init_tracing() {
 
 /// Attack 1: Multi-Core Ping-Pong Relay
 ///
-/// Goal: Spawn 500 tasks that iteratively hop between cores
-/// (Core 0 -> Core 1 -> Core 2 -> Core 3 -> Core 0) using `spawn_on` across a 4-core runtime.
-/// Verify all tasks complete their rounds without deadlock, starvation, or missed wakes.
+/// Goal: Start 500 tasks that iteratively hop between cores
+/// (Core 0 -> Core 1 -> Core 2 -> Core 3 -> Core 0) using `start_on` across a
+/// 4-core runtime. Verify all tasks complete their rounds without deadlock,
+/// starvation, or missed wakes.
 ///
-/// Deep Architectural Finding:
-/// - When cross-core `spawn_on` is invoked from inside a worker thread, it synchronously blocks
-///   that worker thread via `std::sync::mpsc::Receiver::recv_timeout(1s)` in `spawn_on_core`.
-/// - If all 4 worker threads concurrently call `spawn_on` in a cyclic ring (Core 0->1, 1->2, 2->3, 3->0),
-///   they enter an unrecoverable circular wait deadlock where every core is blocked waiting for the
-///   next core to drain its inbox. This stalls the scheduler until the 1-second admission timeout expires.
-/// - When hopped with non-overlapping admission (pipelined/serialized relay), all 500 tasks execute
-///   all 4 hops (2,000 hops total) cleanly, demonstrating no lost tasks or missed wakes.
+/// Delivery contract under stress:
+/// - `start_on` hands the construction recipe to the target core's bounded
+///   inbox with a `try_send` and returns immediately; worker-to-worker hops
+///   never block the calling shard (there is no admission-ack wait to block
+///   on). A pipelined/serialized relay of all 500 tasks executes all 4 hops
+///   (2,000 hops total) cleanly, demonstrating no lost tasks or missed wakes.
+/// - Even when all 4 worker threads call `start_on` around a cyclic ring
+///   (Core 0->1, 1->2, 2->3, 3->0) simultaneously, every ring delivery must
+///   succeed: a failed or hanging delivery means the message path regressed
+///   to blocking semantics.
 #[test]
 fn test_attack1_ping_pong_relay() {
     let _guard = test_lock();
@@ -79,19 +83,19 @@ fn test_attack1_ping_pong_relay() {
                 let dtx = done_tx.clone();
 
                 runtime
-                    .spawn_on(next_core, async move {
+                    .start_on(next_core, move || async move {
                         hop_relay(rt, next_core, hop_num + 1, th, dtx);
                     })
-                    .expect("hop_relay spawn_on failed");
+                    .expect("hop_relay start_on failed");
             }
 
             let rt = runtime.clone();
             let th = total_hops_completed.clone();
             runtime
-                .spawn_on(0, async move {
+                .start_on(0, move || async move {
                     hop_relay(rt, 0, 1, th, task_done_tx);
                 })
-                .expect("initial spawn_on core 0 failed");
+                .expect("initial start_on core 0 failed");
 
             task_done_rx
                 .recv_timeout(Duration::from_secs(2))
@@ -119,12 +123,14 @@ fn test_attack1_ping_pong_relay() {
         );
     }
 
-    // Section 1B: Adversarial Circular Wait Deadlock Detection
-    // Proves that when 4 cores simultaneously call `spawn_on` to each other in a circle,
-    // worker threads deadlock on each other's `recv_timeout(1s)`.
+    // Section 1B: Adversarial Circular Delivery Race
+    // Four workers simultaneously deliver `start_on` recipes around a ring
+    // (0->1, 1->2, 2->3, 3->0). Delivery is a bounded `try_send` with no
+    // admission-ack wait, so a circular wait is impossible by construction;
+    // every ring delivery must succeed and complete.
     {
         let start_barrier = Arc::new(AtomicBool::new(false));
-        let deadlocks_detected = Arc::new(AtomicUsize::new(0));
+        let failed_deliveries = Arc::new(AtomicUsize::new(0));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
         let start = Instant::now();
@@ -132,35 +138,35 @@ fn test_attack1_ping_pong_relay() {
             let next_core = (core_id + 1) % 4;
             let rt = runtime.clone();
             let barrier = start_barrier.clone();
-            let dl = deadlocks_detected.clone();
+            let failures = failed_deliveries.clone();
             let dtx = done_tx.clone();
 
             runtime
-                .spawn_on(core_id, async move {
+                .start_on(core_id, move || async move {
                     while !barrier.load(Ordering::Acquire) {
                         rust_miniss::timer::sleep(Duration::from_millis(1)).await;
                     }
 
-                    // Circular cross-core spawn_on: 0->1, 1->2, 2->3, 3->0
-                    match rt.spawn_on(next_core, async move {}) {
+                    // Circular cross-core start_on: 0->1, 1->2, 2->3, 3->0
+                    match rt.start_on(next_core, || async {}) {
                         Ok(_) => {}
                         Err(err) => {
                             tracing::warn!(
-                                "Core {core_id} -> Core {next_core} circular spawn deadlocked: {err:?}"
+                                "Core {core_id} -> Core {next_core} circular delivery failed: {err:?}"
                             );
-                            dl.fetch_add(1, Ordering::Release);
+                            failures.fetch_add(1, Ordering::Release);
                         }
                     }
                     let _ = dtx.send(());
                 })
-                .expect("spawn barrier task");
+                .expect("start barrier task");
         }
         drop(done_tx);
 
         // Fire all 4 cores at once
         start_barrier.store(true, Ordering::Release);
 
-        // Await completion (admission timeout is 1.0s)
+        // Await completion (delivery is try_send; there is no admission wait)
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             match done_rx.recv_timeout(Duration::from_millis(50)) {
@@ -170,13 +176,13 @@ fn test_attack1_ping_pong_relay() {
             }
         }
 
-        let dl_count = deadlocks_detected.load(Ordering::Acquire);
+        let failure_count = failed_deliveries.load(Ordering::Acquire);
         tracing::info!(
-            "Attack 1B (Adversarial Deadlock Race): Detected {} circular deadlocks in {:?}",
-            dl_count,
+            "Attack 1B (Adversarial Circular Delivery Race): {} failed ring deliveries in {:?}",
+            failure_count,
             start.elapsed()
         );
-        assert_eq!(dl_count, 0, "No circular deadlocks should be detected");
+        assert_eq!(failure_count, 0, "No circular ring delivery should fail");
     }
 
     runtime
@@ -227,7 +233,7 @@ fn test_attack2_inbox_saturation_and_backpressure() {
         };
 
         runtime
-            .spawn_on(sender_id, async move {
+            .start_on(sender_id, move || async move {
                 for _i in 0..count {
                     let task_comp = comp.clone();
                     let task_dtx = dtx.clone();
@@ -236,7 +242,7 @@ fn test_attack2_inbox_saturation_and_backpressure() {
                     loop {
                         let tc = task_comp.clone();
                         let td = task_dtx.clone();
-                        match rt.spawn_on(0, async move {
+                        match rt.start_on(0, move || async move {
                             tc.fetch_add(1, Ordering::Relaxed);
                             let _ = td.send(());
                         }) {
@@ -340,14 +346,13 @@ impl Future for StampedeFuture {
 
 /// Attack 3: Cross-Thread Waker Stampede
 ///
-/// Goal: Spawn tasks on Core 0 that wait on an external condition. Have worker threads
+/// Goal: Start tasks on Core 0 that wait on an external condition. Have worker threads
 /// on Cores 1, 2, 3 concurrently wake Core 0's tasks in a tight loop using cloned `Waker`s
 /// while tasks are simultaneously polling, completing, or dropping.
 ///
 /// Verification:
 /// - ABA / generational protection in `TaskArena` successfully rejects stale wakes after slot reuse.
 /// - Atomic `WakeControl` protocol prevents corrupting closed/deactivated task slots.
-/// - Concurrent task cancellation during active waker stampede does not panic or hang.
 /// - All tasks complete correctly without data corruption or memory leaks.
 #[test]
 fn test_attack3_waker_stampede_and_slot_retirement() {
@@ -369,7 +374,7 @@ fn test_attack3_waker_stampede_and_slot_retirement() {
         let wakes_count = total_wakes_sent.clone();
 
         runtime
-            .spawn_on(core_id, async move {
+            .start_on(core_id, move || async move {
                 let mut local_wakers = Vec::new();
                 while !stop.load(Ordering::Acquire) {
                     // Fetch available wakers
@@ -420,7 +425,9 @@ fn test_attack3_waker_stampede_and_slot_retirement() {
                 waker_sink: waker_sink.clone(),
             };
 
-            runtime.spawn_on(0, future).expect("spawn stampede task");
+            runtime
+                .start_on(0, move || future)
+                .expect("spawn stampede task");
         }
 
         // Wait for this wave to complete on Core 0 while being hammered by Cores 1, 2, 3
@@ -457,25 +464,6 @@ fn test_attack3_waker_stampede_and_slot_retirement() {
         wakes,
         elapsed
     );
-
-    // Also test task cancellation under cross-thread wake races
-    let cancel_state = Arc::new(StampedeTaskState {
-        polls: AtomicUsize::new(0),
-        target_polls: 1000, // will not complete on its own
-        completed: AtomicBool::new(false),
-    });
-    let cancel_future = StampedeFuture {
-        _id: 999999,
-        state: cancel_state.clone(),
-        waker_sink: waker_sink.clone(),
-    };
-    let cancel_id = runtime
-        .spawn_on(0, cancel_future)
-        .expect("spawn cancellable task");
-
-    // Cancel while Cores 1, 2, 3 may still be waking
-    let cancel_res = runtime.cancel_task(cancel_id);
-    tracing::info!("Attack 3: Task cancellation result: {:?}", cancel_res);
 
     runtime
         .shutdown_with_timeout(Duration::from_secs(2))
@@ -522,15 +510,9 @@ fn test_attack4_shutdown_under_load() {
                 let mut i = 0;
                 while !stop.load(Ordering::Acquire) {
                     let target_core = (sender_id + i) % 4;
-                    if i % 2 == 0 {
-                        let _ = rt.spawn_on(target_core, async move {
-                            rust_miniss::timer::sleep(Duration::from_millis(1)).await;
-                        });
-                    } else {
-                        let _ = rt.spawn_detached(async move {
-                            rust_miniss::timer::sleep(Duration::from_millis(1)).await;
-                        });
-                    }
+                    let _ = rt.start_on(target_core, || async {
+                        rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                    });
                     spawned.fetch_add(1, Ordering::Relaxed);
                     i += 1;
                     thread::yield_now();
@@ -581,7 +563,7 @@ fn test_attack4_shutdown_under_load() {
                 let mut i = 0;
                 while !stop.load(Ordering::Acquire) {
                     let target_core = (sender_id + i) % 4;
-                    let _ = rt.spawn_on(target_core, async move {
+                    let _ = rt.start_on(target_core, || async {
                         rust_miniss::timer::sleep(Duration::from_millis(1)).await;
                     });
                     spawned.fetch_add(1, Ordering::Relaxed);

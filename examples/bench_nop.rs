@@ -26,7 +26,7 @@ fn main() {
     let iterations = 1;
 
     runtime
-        .spawn(async move {
+        .start_on(0, move || async move {
             rust_miniss::cpu::with_io_state(|state| {
                 // Warmup: 2 batches
                 for _ in 0..2 {

@@ -1,0 +1,54 @@
+//! Shared deterministic chaos primitives for the cross-shard delivery and
+//! shard-freeze probes (`spawn_delivery_probe.rs`, `chaos_shard_freeze.rs`).
+//!
+//! Included via `#[path = "common/probe.rs"] mod probe;` in each binary, so
+//! every helper may be dead in some binaries; unused ones carry an explicit
+//! `#[allow(dead_code)]` with the consuming binary named (repo style from
+//! `common/quic_sim`).
+
+use std::future::Future;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+/// One poll that busy-spins for `duration` without ever yielding: while it
+/// runs, the shard thread is stuck inside a single `poll` and cannot process
+/// its inbox, so any invented admission-ack wait would block for the full
+/// duration. Deterministic by construction: the spin is wall-clock bounded
+/// and the assertion margins (100 ms vs >= 280 ms) are wide.
+#[allow(dead_code)] // consumed by the spawn-delivery and shard-freeze binaries
+pub fn busy_spin_poll(duration: Duration) -> impl Future<Output = ()> {
+    futures::future::poll_fn(move |_cx| {
+        let start = Instant::now();
+        while start.elapsed() < duration {
+            std::hint::spin_loop();
+        }
+        Poll::Ready(())
+    })
+}
+
+/// Give the shard a bounded moment to admit and start the previous task.
+#[allow(dead_code)] // consumed by the spawn-delivery binary only
+pub fn settle() {
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+/// Termination-ledger oracle shared by the chaos probes: after `join`, every
+/// shard must report the fully quiesced `all_zero` snapshot — the same
+/// invariant family `tests/common/quiescent.rs` (QuiescenceGuard) enforces on
+/// its guarded runs.
+///
+/// Dedup note: `chaos_shard_freeze` cannot use the `QuiescenceGuard` itself
+/// (its `finish_quiescent` owns shutdown+join, while the freeze probe must
+/// run shutdown and the bounded-join fix pin mid-freeze, inside the body), so
+/// only the snapshot assertion is factored here.
+#[allow(dead_code)] // consumed by the shard-freeze binary only
+pub fn assert_termination_quiescent(runtime: &Arc<rust_miniss::MultiCoreRuntime>, context: &str) {
+    let snapshot = runtime
+        .termination_snapshot()
+        .expect("termination snapshot");
+    assert!(
+        snapshot.all_zero(),
+        "{context}: non-zero termination snapshot: {snapshot:?}"
+    );
+}

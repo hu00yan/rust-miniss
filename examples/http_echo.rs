@@ -266,7 +266,7 @@ fn main() -> io::Result<()> {
         let worker_runtime = runtime.clone();
         let listener_ready_tx = listener_ready_tx.clone();
         runtime
-            .spawn_on(core_id, async move {
+            .start_on(core_id, move || async move {
                 let mut listener = match AsyncTcpListener::bind_reuse_port(addr) {
                     Ok(listener) => {
                         let _ = listener_ready_tx.send(Ok(core_id));

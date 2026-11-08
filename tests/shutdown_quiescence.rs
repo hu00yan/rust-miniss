@@ -30,10 +30,11 @@ use std::time::{Duration, Instant};
 fn loaded_shutdown_with_timer_tasks_reclaims_state_quiescently() {
     assert_quiescent!(Some(2), "loaded shutdown quiescence", |runtime| {
         let stop = Arc::new(AtomicBool::new(false));
-        for _ in 0..8 {
+        let cores = runtime.cpu_count();
+        for i in 0..8 {
             let stop = stop.clone();
             runtime
-                .spawn(async move {
+                .start_on(i % cores, move || async move {
                     while !stop.load(Ordering::Acquire) {
                         rust_miniss::timer::sleep(Duration::from_millis(1)).await;
                     }
@@ -57,10 +58,11 @@ fn loaded_shutdown_with_timer_tasks_reclaims_state_quiescently() {
 fn pending_udp_shutdown_reclaims_socket_leases_quiescently() {
     assert_quiescent!(Some(2), "udp lease quiescence", |runtime| {
         let ready = Arc::new(AtomicUsize::new(0));
-        for _ in 0..8 {
+        let cores = runtime.cpu_count();
+        for i in 0..8 {
             let ready = ready.clone();
             runtime
-                .spawn(async move {
+                .start_on(i % cores, move || async move {
                     let socket = AsyncUdpSocket::bind(
                         "127.0.0.1:0"
                             .parse::<std::net::SocketAddr>()
