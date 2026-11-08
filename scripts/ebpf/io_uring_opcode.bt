@@ -1,0 +1,29 @@
+#!/usr/bin/env bpftrace
+// SQE submission counts by opcode. Requires the kernel io_uring tracepoints
+// (check availability first:  bpftrace -l 'tracepoint:io_uring:*' ).
+// Custom/packaged kernels may not ship CONFIG_IO_URING trace events; if the
+// probe list is empty this script cannot run on this kernel — use
+// io_uring_enter.bt (syscall tracepoints are always available) instead.
+//
+// Field names differ slightly across kernel versions; if `opcode` is not a
+// valid field on this kernel, run `bpftrace -lv 'tracepoint:io_uring:io_uring_submit_sqe'`
+// and adjust the field name below.
+//
+// Usage: sudo bpftrace io_uring_opcode.bt
+
+BEGIN {
+    printf("Counting submitted SQEs by opcode (10s interval dumps)...\n");
+}
+
+tracepoint:io_uring:io_uring_submit_sqe
+{
+    @opcode[args->opcode] = count();
+    @by_thread[str(comm)] = count();
+}
+
+interval:s:10 {
+    print(@opcode);
+    print(@by_thread);
+    clear(@opcode);
+    clear(@by_thread);
+}

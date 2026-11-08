@@ -578,3 +578,29 @@ main 同频率复现（5/6 过），与本报无因果（finding #49 既有）�
 （`spawn_admitted().await`），永不恢复发明常数；若 cancel 需要"真取消确认"，
 同路数。`spawn` 与 `spawn_detached` 在外部线程语义现已重合，保留两个名字
 作为意图标注，合并留待 supervised-lease 批次。
+
+## 2026-11-08 验证环境优先级：Linux/io_uring 第一腿，eBPF 为内核侧证据源
+
+**选择了什么（业主裁定）：** 开发/验证环境从"macOS 便利优先"反转——
+**Linux + io_uring 是第一验证腿**（OrbStack Ubuntu VM，`just obs-ebpf`/
+`just linux-safety`），macOS/kqueue 降为开发便利腿。理由是实测的：macOS 上
+间歇失败的 `guard_drop_reports_drain_outcome`（finding #49）在 Linux
+io_uring 腿 3/3 稳定通过；io_uring 是本架构的第一后端，其内核侧行为
+（submit/park/唤醒）只在 Linux 上可见。
+
+**eBPF 证据包落地**（`scripts/ebpf/`，VM 内 bpftrace 0.21 实测通过）：
+- `io_uring_enter.bt`：enter 延迟直方图——实测主峰 2-4ms，直接量化 P5 的
+  park 策略在内核侧的真实等待；
+- `shard_wake_latency.bt`：shard 线程唤醒→上 CPU（主峰 8-32µs）与 park
+  时长分布——准入 ACK、timer 路由、park 策略的调度真相；
+- `io_uring_opcode.bt`：按 opcode 统计 SQE（内核 17 个 io_uring tracepoint
+  可用，含 complete/cqring_wait）。
+
+**Rust 探针与 eBPF 的分工边界**（写入 scripts/ebpf/README.md）：机制已知且
+可构造 → Rust 探针（隔离机制 + 确定性前置 + 单次判定 + 留驻回归钉）；
+机制未知或证据在内核侧 → eBPF。顺序纪律：先 Rust 探针定位机制，再按需
+eBPF 验证内核行为；禁止"多跑几次看 eBPF 抓什么"。
+
+**推翻条件：** OrbStack VM 内核（7.2-orbstack 定制）若在 tracepoint 覆盖或
+行为上失真，以 CI Linux 腿/真机为准；bpftrace 版本漂移破坏脚本语法时以
+实测为准（本次即被 0.21 的 `str()`/`=~` 类型规则纠正过两处）。

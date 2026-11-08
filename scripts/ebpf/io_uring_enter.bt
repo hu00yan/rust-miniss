@@ -1,0 +1,51 @@
+#!/usr/bin/env bpftrace
+// io_uring_enter latency + call counts, per capturing thread.
+// Answers: how long does submit_and_wait / park actually wait in the kernel,
+// per shard thread? (User-space park policy vs kernel reality.)
+//
+// Usage: sudo bpftrace io_uring_enter.bt [duration_s]
+
+BEGIN {
+    printf("Tracing io_uring_enter... hit Ctrl-C or wait for the interval dumps.\n");
+}
+
+tracepoint:syscalls:sys_enter_io_uring_enter {
+    @start_ns[tid] = nsecs;
+    @start_comm[tid] = comm;
+}
+
+tracepoint:syscalls:sys_exit_io_uring_enter
+    /@start_ns[tid]/
+{
+    $us = (nsecs - @start_ns[tid]) / 1000;
+    @enter_latency_us = hist($us);
+    // `comm` is already a string in tracepoint context — no str() needed.
+    @enter_calls_by_thread[@start_comm[tid]] = count();
+    // Zero-latency enters are non-blocking flushes; non-zero are real waits.
+    if ($us == 0) {
+        @nonblocking = count();
+    } else {
+        @blocking_calls_by_thread[@start_comm[tid]] = count();
+        @blocking_latency_us = hist($us);
+    }
+    delete(@start_ns[tid]);
+    delete(@start_comm[tid]);
+}
+
+interval:s:10 {
+    print(@enter_latency_us);
+    print(@blocking_latency_us);
+    print(@enter_calls_by_thread);
+    print(@blocking_calls_by_thread);
+    print(@nonblocking);
+    clear(@enter_latency_us);
+    clear(@blocking_latency_us);
+    clear(@enter_calls_by_thread);
+    clear(@blocking_calls_by_thread);
+    clear(@nonblocking);
+}
+
+END {
+    clear(@start_ns);
+    clear(@start_comm);
+}

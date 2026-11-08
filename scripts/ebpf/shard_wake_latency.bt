@@ -1,0 +1,55 @@
+#!/usr/bin/env bpftrace
+// Wakeup-to-run latency and sleep duration for the shard worker threads.
+// Answers: how long does a notified shard actually take to get on CPU, and
+// how long does it sleep between parks? (Admission-ack latency, timer-cancel
+// routing, and the P5 park-policy topic all surface here.)
+//
+// Usage: sudo bpftrace shard_wake_latency.bt
+
+BEGIN {
+    printf("Tracing miniss-core-* wakeups and sleeps... interval dumps every 10s.\n");
+}
+
+tracepoint:sched:sched_wakeup,
+tracepoint:sched:sched_wakeup_new
+/strncmp(args->comm, "miniss-core", 11) == 0/
+{
+    @wake_ns[args->pid] = nsecs;
+    @woken_by_target[args->comm] = count();
+}
+
+tracepoint:sched:sched_switch
+/@wake_ns[args->next_pid]/
+{
+    @wake_to_run_us = hist((nsecs - @wake_ns[args->next_pid]) / 1000);
+    delete(@wake_ns[args->next_pid]);
+}
+
+tracepoint:sched:sched_switch
+/strncmp(args->prev_comm, "miniss-core", 11) == 0 && args->prev_state == 1/
+{
+    // prev_state 1 = TASK_INTERRUPTIBLE: the shard parked (mio poll /
+    // submit_and_wait). Histogram of how long each park lasted.
+    @park_start_ns[args->prev_pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch
+/@park_start_ns[args->next_pid]/
+{
+    @park_us = hist((nsecs - @park_start_ns[args->next_pid]) / 1000);
+    delete(@park_start_ns[args->next_pid]);
+}
+
+interval:s:10 {
+    print(@wake_to_run_us);
+    print(@park_us);
+    print(@woken_by_target);
+    clear(@wake_to_run_us);
+    clear(@park_us);
+    clear(@woken_by_target);
+}
+
+END {
+    clear(@wake_ns);
+    clear(@park_start_ns);
+}

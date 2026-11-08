@@ -129,6 +129,24 @@ bench-smoke baseline="":
     HTTP_CORES=1 BENCH_RUNTIMES=miniss BENCH_OUT_DIR="$out" ./bench/scripts/bench_http.sh 9090 5 32 1
     perl bench/scripts/compare_http_baseline.pl "{{ baseline }}" "$out/summary.csv" "$commit"
 
+# ─── eBPF 观测（Linux/io_uring 优先；OrbStack VM） ──────────────
+
+# 无参数：环境自检（VM 内核可用的 io_uring tracepoint 列表）。
+# 带 script：`just obs-ebpf io_uring_enter.bt 15` 在 VM 内 sudo 跑该脚本。
+# 脚本与分工见 scripts/ebpf/README.md（Rust 探针 vs eBPF 的边界）。
+obs-ebpf script="" duration="15":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    VMROOT="/mnt/mac${ROOT}"
+    if [ -z "{{script}}" ]; then
+        orb run -m ubuntu bash -lc \
+          "sudo bpftrace -l 'tracepoint:io_uring:*'; echo '---'; bpftrace --version"
+    else
+        orb run -m ubuntu bash -lc \
+          "cd {{VMROOT}} && timeout {{duration}} sudo bpftrace scripts/ebpf/{{script}}"
+    fi
+
 # ─── Review ─────────────────────────────────────────────────────
 
 review:
