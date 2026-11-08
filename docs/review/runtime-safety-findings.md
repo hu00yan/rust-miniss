@@ -698,3 +698,26 @@ are not silently mixed into the implementation batch.
     "load-sensitive" behaviour of the original failure is explained by which
     threads happened to drop quinn's driver/connection timers; the mechanism
     itself was deterministic all along.
+
+52. **`guard_drop_reports_drain_outcome` fixed bound breaks under real network
+    impairment — chaos-verified oracle principle** (2026-11-08, chaos leg
+    experiment A: `tc netem` 10ms±5ms + 1% loss on loopback, OrbStack VM,
+    io_uring backend): drain published at 10.49s, past the test's bound —
+    but it DID publish, and process teardown was clean (no leak). Combined
+    with finding #49 (macOS load-sensitivity), the failure class is "fixed
+    bound as assertion" rather than a runtime defect. Disposition per the
+    chaos-oracle principle (scripts/chaos/README.md): chaos legs assert
+    eventual completion + ledger-zero, with bounds as parameters; the normal
+    leg keeps its original bound (not widened to hide anything). The chaos
+    case is load-bearing evidence, not noise.
+
+53. **`MultiCoreRuntime::join` has no bounded variant — unbounded wait while
+    a shard is frozen** (2026-11-08, chaos leg experiment B:
+    `tests/chaos_shard_freeze.rs` constructs a 5s single-poll freeze
+    deterministically, user-space only): during the freeze
+    `shutdown_with_timeout` escalates and returns within its bound, but
+    `join` cannot complete until the frozen poll returns. No data leak
+    (snapshot fully zeroed after the freeze ended); the gap is the missing
+    bounded join. Fix direction: `join_with_timeout(timeout)` reporting
+    `Joined / Frozen(progress) / TimedOut`. Pinned as an observed-behavior
+    assertion in the chaos probe until fixed (MUST NOT #9: the probe stays).

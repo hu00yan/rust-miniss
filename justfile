@@ -144,8 +144,33 @@ obs-ebpf script="" duration="15":
           "sudo bpftrace -l 'tracepoint:io_uring:*'; echo '---'; bpftrace --version"
     else
         orb run -m ubuntu bash -lc \
-          "cd {{VMROOT}} && timeout {{duration}} sudo bpftrace scripts/ebpf/{{script}}"
+          "cd $VMROOT && timeout {{duration}} sudo bpftrace scripts/ebpf/{{script}}"
     fi
+
+# ─── 混沌（Linux/io_uring 腿；oracle = 最终完成 + 账本清零） ────
+
+# 真实网络损伤下的 QUIC 生命周期腿。oracle 原则见 scripts/chaos/README.md：
+# 混沌腿不用固定 bound 断言；固定 bound 失败且事件不完成才是缺陷。
+chaos-netem delay="10ms" loss="1%":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    VMROOT="/mnt/mac${ROOT}"
+    orb run -m ubuntu bash -lc \
+      "cd $VMROOT && export CARGO_TARGET_DIR=\$HOME/lt-target && \
+       sudo tc qdisc add dev lo root netem delay {{delay}} loss {{loss}} && \
+       cargo test --test quic_shutdown_props --test quic_lifecycle_props -- --test-threads=1; rc=\$?; \
+       sudo tc qdisc del dev lo root; exit \$rc"
+
+# 5 秒 shard 冻结混沌探针（交付语义 / 有界关停 / join 缺口观察 / 账本清零）。
+chaos-freeze:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    VMROOT="/mnt/mac${ROOT}"
+    orb run -m ubuntu bash -lc \
+      "cd $VMROOT && export CARGO_TARGET_DIR=\$HOME/lt-target && \
+       cargo test --test chaos_shard_freeze -- --test-threads=1"
 
 # ─── Review ─────────────────────────────────────────────────────
 

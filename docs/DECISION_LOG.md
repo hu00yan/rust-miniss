@@ -604,3 +604,20 @@ eBPF 验证内核行为；禁止"多跑几次看 eBPF 抓什么"。
 **推翻条件：** OrbStack VM 内核（7.2-orbstack 定制）若在 tracepoint 覆盖或
 行为上失真，以 CI Linux 腿/真机为准；bpftrace 版本漂移破坏脚本语法时以
 实测为准（本次即被 0.21 的 `str()`/`=~` 类型规则纠正过两处）。
+
+## 2026-11-08 混沌工程腿：内核级故障注入 + 账本 oracle
+
+**选择了什么（业主方向落地）：** 混沌层承接 sim 腿的故障语义（loss/dup/
+delay/reorder），下移到真栈：`tc netem` 网络损伤（实测可用）+ 用户态确定性
+冻结原语（单 poll busy-spin）。两个实验已跑：netem 下 drain 最终完成但顶破
+固定 bound（finding #52 → oracle 原则：最终完成 + 账本清零，bound 参数化）；
+5s shard 冻结下交付语义/有界关停/账本清零全部成立，join 无界缺口被确定性
+构造（finding #53 → join_with_timeout）。
+
+**拒绝/边界：** bpftrace 只能观察不能注入——syscall 拒绝类故障需要 BPF LSM/
+BPF_MODIFY_RETURN 的 libbpf C 组件（列为混沌套件待做项，不假装 bpftrace 能做）；
+SIGSTOP 冻结单线程不可行（进程级），采用 busy-spin 原语替代（完全确定性）。
+
+**推翻条件：** 若 ptrace SEIZE 单线程冻结在 CI 可稳定运行，替换 busy-spin
+原语以覆盖"线程真死"而非"事件循环阻塞"两类冻结；BPF LSM 注入器落地后，
+netem 网络损伤保留（职责不同：网络 vs syscall）。
