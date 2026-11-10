@@ -839,3 +839,34 @@ are not silently mixed into the implementation batch.
     在更晚的 turn 执行，观察到探针 receipt 即证明 phase-1 turn 已 publish；
     scrape 断言变为确定性，无时钟无 sleep。探针留驻为该测试的一部分。
     注：文件基线前已存在（最后触及 e01780e），非本 diff 引入。
+
+64. **`quic_lifecycle_props::sim_flavor_schedule_integrity_and_drain` 存在
+    一个残留（非静止）调度，main 上同样复现** (2026-11-10, 在
+    `work/io-uring` salvage 分支的一次 `just check` 里首次触发；**非该分支
+    引入**，该分支只改 io_uring/fixed-file/fixed-buffer 与文档，macOS 上
+    `src/io/uring.rs` 根本不编译)。
+    机制：proptest 首次失败后把收缩用例写入未跟踪文件
+    `tests/quic_lifecycle_props.proptest-regressions`（该文件此刻不在 git
+    里），此后每次运行都先重放该用例，于是变成**确定性单跑探针**：
+    `cargo test --test quic_lifecycle_props
+    sim_flavor_schedule_integrity_and_drain -- --test-threads=1` 稳定失败，
+    断言 `sim world left residue: counters=SimCounters { packets_submitted:
+    132, packets_delivered: 114, duplicates_emitted: 6, dropped_loss: 24,
+    tasks_spawned: 12, tasks_completed: 5, peak_unread_socket_bytes: 2652 }`
+    （`tests/quic_lifecycle_props.rs:251` 的 `assert_sim_drained`）。
+    确定性用例（proptest 收缩结果，可直接作为探针输入）：
+    `Schedule { connections: 3, streams_per_conn: 4, payload: 3227,
+    use_retry: true, faults: SimFaultSchedule { seed: 5161815419672434033,
+    loss: 0.1723148341700197, reorder: None, dup: 0.0825411506396733,
+    delay: (3ms, 1ms), partition: [], mtu: Some(1482) }, reverse: false,
+    ops: [IdleAdvanceMs(202)] }`。
+    **归属证据**：把同一回归文件放进一份只含 `main`(a644643) 源码的干净树
+    后，失败完全一致（首次重放 `packets_submitted: 127`，其余字段逐字相同），
+    而该树在不带该文件时 `--test-threads=1` 4/4 通过 —— 即 12 个 spawn 的
+    任务里只有 5 个终结（模拟世界里残留未完成连接/流），是 QUIC sim 层的
+    既有缺陷，与本分支无关。
+    处置：**open**（本分支不修 QUIC sim 静止性，属跨子系统）；探针=上面的
+    精确 `Schedule`，修复后应把该回归文件正式纳入 `tests/` 作为留驻 pin。
+    按合同纪律：不以"多跑几次绿"结案，不放宽 `assert_sim_drained`、不跳过
+    用例；`work/io-uring` 分支的 `just check` 绿跑是"本用例未被抽中"的结果，
+    不代表该缺陷消失。
