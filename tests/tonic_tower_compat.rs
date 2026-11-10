@@ -97,6 +97,9 @@ fn service_builder_and_miniss_layers_compose_with_routes() {
 }
 
 /// `tonic::service::interceptor(...)` is a Tower `Layer` and composes with our stacks.
+// Justification (arch-audit `allow`): the large `Err` variant is `tonic::Status`
+// (176 bytes) fixed by tonic's own `interceptor` signature — not ours to shrink.
+#[allow(clippy::result_large_err)]
 #[test]
 fn tonic_interceptor_layer_composes() {
     let (_guard, addr) = start_server(|| {
