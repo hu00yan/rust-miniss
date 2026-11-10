@@ -870,3 +870,10 @@ are not silently mixed into the implementation batch.
     按合同纪律：不以"多跑几次绿"结案，不放宽 `assert_sim_drained`、不跳过
     用例；`work/io-uring` 分支的 `just check` 绿跑是"本用例未被抽中"的结果，
     不代表该缺陷消失。
+
+65. **一次未复现的 `cargo test --lib` 单例失败（macOS，重建后）**
+    (2026-11-08, io_uring salvage 验证期): 216/1 出现一次（重建后立即），
+    21 次复跑（12 普通/6 负载/3 强制重建）均未复现，具体测试未识别。候选
+    机制为已登记的 #54（fd-table 复用竞态）或 #63（publication 顺序竞态），
+    无证据指向新 diff。处置：open-but-dormant——若复现即升级为工作项，
+    按 MUST NOT #9 走机制隔离；不以“没复现”结案。
