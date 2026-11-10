@@ -1224,6 +1224,18 @@ pub mod uring_features;
 #[cfg(all(target_os = "linux", io_backend = "io_uring"))]
 pub(crate) mod buf_ring;
 
+/// Shard-local registered-file table (`IORING_REGISTER_FILES` +
+/// `IOSQE_FIXED_FILE`). Backend-independent pure logic so its generation,
+/// refcount and eviction invariants are exhaustively unit-tested on every
+/// target; only the Linux io_uring backend performs the registration
+/// syscalls.
+pub(crate) mod fixed_file;
+
+/// Shard-local fixed-buffer pool (`IORING_REGISTER_BUFFERS` +
+/// `READ_FIXED`/`WRITE_FIXED`). Same testability split as
+/// [`fixed_file`](self::fixed_file).
+pub(crate) mod fixed_buf;
+
 pub mod future;
 
 #[cfg(any(io_backend = "epoll", all(unix, not(target_os = "linux"))))]
