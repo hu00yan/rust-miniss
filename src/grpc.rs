@@ -390,7 +390,13 @@ where
 pub fn grpc_http2_builder(
     runtime: Arc<MultiCoreRuntime>,
 ) -> hyper::server::conn::http2::Builder<MinissHyperExecutor> {
-    let mut builder = hyper::server::conn::http2::Builder::new(MinissHyperExecutor::new(runtime));
+    configured_grpc_builder(MinissHyperExecutor::new(runtime))
+}
+
+fn configured_grpc_builder(
+    executor: MinissHyperExecutor,
+) -> hyper::server::conn::http2::Builder<MinissHyperExecutor> {
+    let mut builder = hyper::server::conn::http2::Builder::new(executor);
     builder.timer(MinissHyperTimer);
     builder.max_concurrent_streams(256);
     builder.initial_connection_window_size(1 << 20); // 1 MiB
@@ -403,6 +409,10 @@ pub fn grpc_http2_builder(
 }
 
 /// Helper to serve a gRPC connection on an I/O stream using Tonic routes and miniss runtime.
+///
+/// Low-level path: the executor is unscoped, so Hyper child tasks are not
+/// supervised by a connection cancel scope and do not extend any server
+/// completion watch. The supervised path is [`MinissGrpcServer`]/[`Router`].
 pub fn serve_grpc_connection<I, S>(
     runtime: Arc<MultiCoreRuntime>,
     io: I,
@@ -436,9 +446,8 @@ where
 pub struct MinissServerHandle {
     addr: std::net::SocketAddr,
     stop_tx: tokio::sync::broadcast::Sender<()>,
-    /// Done watch: each worker accept loop holds a `watch::Sender` clone in
-    /// its `DoneGuard`. The receiver observes `Err(Closed)` exactly when every
-    /// worker accept loop has exited (last guard dropped its sender clone).
+    /// Completion ownership covers accept loops, connections and Hyper child
+    /// tasks. The watch closes only after all of their futures have dropped.
     done_rx: tokio::sync::watch::Receiver<()>,
 }
 
@@ -461,9 +470,9 @@ impl MinissServerHandle {
         let _ = self.stop_tx.send(());
     }
 
-    /// Signals shutdown and then blocks until every worker accept loop has
-    /// exited, or `timeout` elapses. Returns `true` when all workers drained
-    /// before the deadline. Idempotent: calling it again after a completed
+    /// Signals shutdown and then blocks until all accept, connection and
+    /// Hyper child tasks have exited, or `timeout` elapses. Returns `true`
+    /// only when every server task drained before the deadline. Idempotent: calling it again after a completed
     /// drain keeps returning `true`.
     ///
     /// Blocks the calling thread for at most `timeout`; must not be called
@@ -477,13 +486,17 @@ impl MinissServerHandle {
         drain_started_cores(&self.done_rx, timeout)
     }
 
-    /// Resolves once every worker accept loop has exited — after a runtime
+    /// Resolves once every accept, connection and Hyper child task has exited — after a runtime
     /// shutdown (e.g. `install_signal_handler`), after [`Self::shutdown`], or
     /// once every accept loop has terminated on its own.
     ///
     /// Waker-driven and non-blocking: safe to await from any thread, including
     /// a worker shard. Each exited worker changes the watch value; the future
-    /// completes when the watch closes (last worker guard dropped).
+    /// completes when the watch closes (last completion owner dropped).
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+    /// | --- | --- | --- | --- |
+    /// | Server completion | All server futures dropped, including Hyper children | Waker-driven; no blocking wait | `scoped_child_holds_completion_until_cancelled` (mechanism) + `engine_shutdown_waits_for_inflight_handler_drop` (wiring; design model: `server_completion_waits_for_hyper_children`) |
     pub async fn wait_stopped(&self) {
         let mut done = self.done_rx.clone();
         // Each worker's DoneGuard sends one value; once the last sender drops,
@@ -569,7 +582,9 @@ impl MinissGrpcServer {
     /// be called from a worker shard thread — that would block the shard event
     /// loop for the handshake and deadlock its own accept task. If a later shard
     /// fails to spawn or bind, every already-started shard is signalled to stop
-    /// and drained before a bounded error is returned — no listener task is leaked.
+    /// and drained within the bounded window before the error is returned — the
+    /// window can legitimately expire with connection tasks still tearing down,
+    /// so "drained" here is best-effort. No listener task is leaked.
     ///
     /// A configured port of 0 is resolved once on the calling thread and every shard
     /// is bound to that concrete port; [`MinissServerHandle::local_addr`] returns the
@@ -644,10 +659,6 @@ impl MinissGrpcServer {
                 let service = core_factory();
                 let _ = ready_tx_core.send(Ok(core_id));
 
-                // Held by every in-flight connection task; when the last one
-                // finishes (or is dropped) `drain_rx.recv()` resolves.
-                let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
-
                 loop {
                     // Subscribed BEFORE the accept: a broadcast receiver only
                     // observes sends made after it was created, so a stop sent
@@ -664,16 +675,23 @@ impl MinissGrpcServer {
 
                         match accept_res {
                             Ok((stream, _)) => {
-                                let conn_drain = drain_tx.clone();
-
-                                let mut conn = serve_grpc_connection(
+                                // Completion is shared with every Hyper child
+                                // task, not just the accept loop. Connection
+                                // exit closes cancellation; watch completion
+                                // stays live until those child futures drop.
+                                let conn_done = DoneGuard(_done.0.clone());
+                                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(());
+                                let executor = MinissHyperExecutor::scoped(
                                     worker_runtime.clone(),
-                                    stream,
-                                    service.clone(),
+                                    _done.0.clone(),
+                                    cancel_rx,
                                 );
+                                let builder = configured_grpc_builder(executor);
+                                let mut conn = builder.serve_connection(stream, TonicRoutesService::new(service.clone()));
 
                                 let spawn_res = worker_runtime.spawn_local(async move {
-                                    let _drain = conn_drain;
+                                    let _done = conn_done;
+                                    let cancel = cancel_tx;
                                     tokio::select! {
                                         _ = stop_rx_conn.recv() => {
                                             Pin::new(&mut conn).graceful_shutdown();
@@ -698,6 +716,8 @@ impl MinissGrpcServer {
                                             let _ = res;
                                         }
                                     }
+                                    drop(conn);
+                                    drop(cancel);
                                 });
 
                                 if let Err(e) = spawn_res {
@@ -750,20 +770,10 @@ impl MinissGrpcServer {
                     }
                 }
 
-                // Bounded drain window for in-flight connections on this shard.
-                // Each connection task enforces the same window on its own
-                // graceful shutdown (see the conn select above), so this arm
-                // fires only when connection tasks are still closing.
-                drop(drain_tx);
-                tokio::select! {
-                    _ = crate::timer::sleep(drain_timeout) => {
-                        tracing::warn!(
-                            core_id,
-                            "gRPC server drain window exceeded on shard; connection tasks are still closing"
-                        );
-                    }
-                    _ = drain_rx.recv() => {}
-                }
+                // Fatal accept exits must stop siblings/connections too.
+                // No accept-loop deadline may impersonate connection completion:
+                // their guards keep the done watch open until actual teardown.
+                let _ = stop_tx_core.send(());
             });
 
             match spawn_res {
@@ -1028,6 +1038,10 @@ impl Router {
     /// parked, so this future is safe to await anywhere. Startup itself still
     /// blocks the polling thread for the bounded per-core handshake (see
     /// [`MinissGrpcServer::serve`]).
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+    /// | --- | --- | --- | --- |
+    /// | Serve until stopped | Return after all server tasks exit | Startup blocks control plane; completion awaits watch | `engine_serve_returns_after_runtime_shutdown` |
     pub async fn serve(self, addr: std::net::SocketAddr) -> std::io::Result<()> {
         let handle = self.serve_handle(addr)?;
         handle.wait_stopped().await;
@@ -1040,9 +1054,15 @@ impl Router {
     /// in-flight connection finished, or its connection task closed it at the
     /// drain timeout (default 5 s — see [`ServerBuilder::drain_timeout`]).
     ///
-    /// The drain wait is waker-driven (`watch`-based) and bounded by the
-    /// miniss-native timer — no thread is parked, so this future is safe to
-    /// await anywhere.
+    /// The drain wait is waker-driven (`watch`-based). Each connection enforces
+    /// its native-timer grace window, then cancels its Hyper children. There
+    /// is no outer deadline that can report success before completion. Startup
+    /// still blocks the control-plane caller and rejects worker-shard callers.
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+    /// | --- | --- | --- | --- |
+    /// | Graceful shutdown after signal | Close connections after grace and await child teardown | Startup blocks; signal/drain are asynchronous | `engine_shutdown_waits_for_inflight_handler_drop` |
+    /// | Completion, not timeout success | Watch closes only after all server futures drop | Frozen shard delays completion, never false `Ok` | `scoped_child_holds_completion_until_cancelled` (mechanism) + `engine_shutdown_waits_for_inflight_handler_drop` (handler-drop oracle; design model: `server_completion_waits_for_hyper_children`) |
     pub async fn serve_with_shutdown<F>(
         self,
         addr: std::net::SocketAddr,
@@ -1051,19 +1071,11 @@ impl Router {
     where
         F: Future<Output = ()>,
     {
-        let drain_timeout = self.builder.drain_timeout.unwrap_or(DEFAULT_DRAIN_TIMEOUT);
         let handle = self.serve_handle(addr)?;
         signal.await;
         handle.shutdown();
-        match crate::timer::timeout(drain_timeout, handle.wait_stopped()).await {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                tracing::warn!(
-                    "gRPC server drain window exceeded; exiting with connections still closing"
-                );
-                Ok(())
-            }
-        }
+        handle.wait_stopped().await;
+        Ok(())
     }
 }
 
@@ -1081,8 +1093,8 @@ impl Drop for DoneGuard {
 /// the deadline.
 ///
 /// Watch close is the definitive end signal: the original sender plus one
-/// `DoneGuard` clone per worker task are the only senders, so the watch
-/// closes exactly when all worker tasks have exited. Waiting for close —
+/// completion owner per accept/connection/Hyper child task are the only senders,
+/// so the watch closes exactly when all server tasks have exited. Waiting for close —
 /// instead of counting worker signals — also stays correct when the wait runs
 /// more than once or starts after the workers already exited.
 fn drain_started_cores(done_rx: &tokio::sync::watch::Receiver<()>, timeout: Duration) -> bool {
@@ -1791,6 +1803,39 @@ mod tests {
         fn call(&mut self, _req: &'static str) -> Self::Future {
             std::future::ready(Err("boom".to_string()))
         }
+    }
+
+    #[test]
+    fn server_completion_waits_for_hyper_children() {
+        let (done_tx, done_rx) = tokio::sync::watch::channel(());
+        let handle = MinissServerHandle {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            stop_tx: tokio::sync::broadcast::channel(1).0,
+            done_rx,
+        };
+        // Design-model pin of the watch-close protocol (not executor wiring):
+        // real completion representation, no runtime/socket/clock — models an
+        // accept guard, connection guard and Hyper executor child ownership.
+        // It pins "the watch closes only when every sender clone drops" and is
+        // GREEN on the pre-patch implementation by design (MiMo review R1).
+        // The wiring pin is
+        // `grpc_engine_matrix::engine_shutdown_waits_for_inflight_handler_drop`.
+        let accept = DoneGuard(done_tx.clone());
+        let connection = DoneGuard(done_tx.clone());
+        let child = done_tx.clone();
+        drop(done_tx);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut wait = Box::pin(handle.wait_stopped());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        drop(accept);
+        drop(connection);
+        assert!(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "accept/connection exit must not hide a live Hyper child"
+        );
+        drop(child);
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]

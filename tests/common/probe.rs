@@ -17,20 +17,21 @@ use std::time::{Duration, Instant};
 /// duration. Deterministic by construction: the spin is wall-clock bounded
 /// and the assertion margins (100 ms vs >= 280 ms) are wide.
 #[allow(dead_code)] // consumed by the spawn-delivery and shard-freeze binaries
-pub fn busy_spin_poll(duration: Duration) -> impl Future<Output = ()> {
+pub fn busy_spin_poll(
+    duration: Duration,
+    entered: std::sync::mpsc::SyncSender<()>,
+) -> impl Future<Output = ()> {
     futures::future::poll_fn(move |_cx| {
         let start = Instant::now();
+        // Idempotent handshake: the signal fires at poll entry; a re-poll (or
+        // an already-drained cap-1 channel) must not panic the probe task — a
+        // probe panic would be absorbed and fail confusingly later.
+        let _ = entered.try_send(());
         while start.elapsed() < duration {
             std::hint::spin_loop();
         }
         Poll::Ready(())
     })
-}
-
-/// Give the shard a bounded moment to admit and start the previous task.
-#[allow(dead_code)] // consumed by the spawn-delivery binary only
-pub fn settle() {
-    std::thread::sleep(Duration::from_millis(20));
 }
 
 /// Termination-ledger oracle shared by the chaos probes: after `join`, every

@@ -35,19 +35,27 @@ fn chaos_five_second_shard_freeze() {
     use rust_miniss::MultiCoreRuntime;
 
     use probe::{assert_termination_quiescent, busy_spin_poll};
+    if std::env::var("MINISS_CHAOS_FREEZE").as_deref() != Ok("1") {
+        eprintln!("explicit chaos gate only: run just chaos-freeze");
+        return;
+    }
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
 
     // A permanently-pending task: force escalation must drop it cleanly.
     runtime
         .start_on(0, || async { std::future::pending::<()>().await })
         .expect("spawn pending task");
-    std::thread::sleep(Duration::from_millis(20));
 
     // Freeze the only shard for 5 seconds inside one poll.
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     runtime
-        .start_on(0, || busy_spin_poll(Duration::from_secs(5)))
+        .start_on(0, move || {
+            busy_spin_poll(Duration::from_secs(5), entered_tx)
+        })
         .expect("spawn spin task");
-    std::thread::sleep(Duration::from_millis(20));
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("owner did not enter frozen poll");
 
     // 1. Delivery semantics hold during the freeze.
     let start = Instant::now();

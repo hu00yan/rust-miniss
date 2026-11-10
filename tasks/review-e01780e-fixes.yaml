@@ -1,0 +1,57 @@
+id: review-e01780e-fixes
+title: Fix timer ownership, supervised gRPC drain, recipe panic isolation and deterministic probes
+status: active
+baseline: e01780e
+
+# Design / grill
+# - Timer cancellation must check the registering thread before accessing TLS.
+#   Foreign repoll first releases the old registration through that same route.
+# - Reuse DoneGuard/watch completion for accept, connection and Hyper child tasks.
+#   Plan one private connection-scope executor/guard: bounded watch cancellation
+#   cancels Hyper child futures when the connection exits; completion remains held
+#   until child futures are actually dropped. No coordinator or new global queue.
+# - Catch recipe construction panics at owner inbox consumption, before Task creation.
+# - Busy-poll probes use a bounded entered handshake, never sleep as readiness.
+# - Freeze probe requires explicit environment opt-in, even under --all-features.
+# - Async facade semantics tables map to named, bounded failure pins.
+# Architecture audit: shard-local task execution; existing bounded inbox/watch
+# control signals only; no new locks, atomics, runtime creation or blocking calls
+# in production hot paths. Test handshakes block only control-plane test threads.
+# No performance claim and no benchmark baseline reuse.
+#
+# Emergent-concept registration (MUST NOT #10, MiMo review R1 finding 2):
+# - Fatal accept exit broadcasts stop to sibling accept loops and every
+#   connection (stop_tx_core.send after accept-loop exit, src/grpc.rs:771-774).
+#   Necessity: with the accept-loop drain timer removed, a fatally dead shard
+#   would strand siblings and hold the done watch open forever, and
+#   serve_with_shutdown has no outer deadline anymore — the failure mode would
+#   be an unbounded hang. Rejected alternatives: per-shard isolation (hangs),
+#   reinstating an outer deadline (timeout-success lie). Pin gap: no public-API
+#   seam can force a fatal accept error; a pin needs a listener fault-injection
+#   seam (deep-dive item, findings #61). Until then this is best-effort
+#   robustness, not a pinned promise.
+
+allowed_files:
+  - tasks/review-e01780e-fixes.yaml
+  - src/timer/sleep.rs
+  - src/grpc.rs
+  - src/hyper_rt.rs
+  - src/multicore.rs
+  - tests/timer_residual_probe.rs
+  - tests/grpc_engine_matrix.rs
+  - tests/multicore_tests.rs
+  - tests/common/probe.rs
+  - tests/spawn_delivery_probe.rs
+  - tests/chaos_shard_freeze.rs
+  - scripts/chaos/run_freeze.sh
+  - scripts/chaos/README.md
+  - docs/DECISION_LOG.md
+  - docs/review/runtime-safety-findings.md
+
+validation:
+  - just fast
+  - just check
+  - just chaos-freeze
+  - Linux io_uring and epoll affected regression tests (single run, serial)
+  - architecture / unsafe / diff audits
+  - Opus 5.5 adversarial review, then address blockers

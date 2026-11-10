@@ -9,11 +9,60 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub struct MinissHyperExecutor {
     runtime: Arc<MultiCoreRuntime>,
+    // Server-internal supervision: completion ownership follows Hyper child
+    // futures; closing the connection's cancel sender drops those futures.
+    scope: Option<(
+        tokio::sync::watch::Sender<()>,
+        tokio::sync::watch::Receiver<()>,
+    )>,
 }
 
 impl MinissHyperExecutor {
     pub fn new(runtime: Arc<MultiCoreRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            scope: None,
+        }
+    }
+
+    pub(crate) fn scoped(
+        runtime: Arc<MultiCoreRuntime>,
+        done: tokio::sync::watch::Sender<()>,
+        cancel: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        Self {
+            runtime,
+            scope: Some((done, cancel)),
+        }
+    }
+}
+
+/// Wraps a Hyper child future under a connection cancel scope: the child holds
+/// the `done` sender clone for its whole lifetime (`_done`), so the server's
+/// completion watch stays open until the child future is actually dropped.
+/// Closing the connection's `cancel` sender drops the child at its next poll.
+///
+/// This is the P2 completion mechanism ("watch closes only after all server
+/// futures drop"); the seam exists so the mechanism can be pinned directly —
+/// see `tests::scoped_child_holds_completion_until_cancelled`.
+async fn supervised_child<F>(
+    scope: Option<(
+        tokio::sync::watch::Sender<()>,
+        tokio::sync::watch::Receiver<()>,
+    )>,
+    fut: F,
+) where
+    F: Future<Output = ()>,
+{
+    if let Some((done, mut cancel)) = scope {
+        let _done = done;
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => {}
+            _ = fut => {}
+        }
+    } else {
+        fut.await;
     }
 }
 
@@ -22,6 +71,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, fut: F) {
+        let fut = supervised_child(self.scope.clone(), fut);
         // Called from the shard that owns the connection. Cross-core task
         // shipping is retired: `spawn_local` keeps the future shard-affine.
         if crate::cpu::current_core_id().is_some() {
@@ -71,3 +121,66 @@ impl Timer for MinissHyperTimer {
 }
 
 impl Sleep for SleepFuture {}
+
+#[cfg(test)]
+mod tests {
+    use super::supervised_child;
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::rc::Rc;
+    use std::task::{Context, Poll};
+
+    struct DropFlag(Rc<Cell<bool>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    /// Pin for the P2 completion mechanism: a supervised child holds the done
+    /// watch open for its whole lifetime — even after every external sender
+    /// drops — and releases it only when the child future is actually dropped.
+    /// Mutation-proof (MiMo R2 standard): removing the `_done` hold or the
+    /// cancel path from `supervised_child` makes this test FAIL, not hang.
+    /// No socket/fd/thread/sleep/clock: manual polling with a noop waker.
+    #[test]
+    fn scoped_child_holds_completion_until_cancelled() {
+        let (done_tx, mut done_rx) = tokio::sync::watch::channel(());
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(());
+        let dropped = Rc::new(Cell::new(false));
+        let child_fut = {
+            let dropped = DropFlag(dropped.clone());
+            async move {
+                let _dropped = dropped;
+                std::future::pending::<()>().await
+            }
+        };
+        let mut child = Box::pin(supervised_child(
+            Some((done_tx.clone(), cancel_rx)),
+            child_fut,
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        assert!(child.as_mut().poll(&mut cx).is_pending());
+        // Connection guard gone: only the child's own `_done` keeps the watch open.
+        drop(done_tx);
+        let mut closed = Box::pin(done_rx.changed());
+        assert!(
+            closed.as_mut().poll(&mut cx).is_pending(),
+            "completion watch closed while a supervised child future was still alive"
+        );
+        assert!(!dropped.get(), "child future dropped before cancellation");
+
+        // Connection exit: closing the cancel sender drops the child; the
+        // child's drop precedes the watch close (select drops `fut` before the
+        // block tail drops `_done`).
+        drop(cancel_tx);
+        assert!(child.as_mut().poll(&mut cx).is_ready());
+        assert!(dropped.get(), "child future survived cancellation");
+        assert!(
+            matches!(closed.as_mut().poll(&mut cx), Poll::Ready(Err(_))),
+            "completion watch did not close after the child dropped"
+        );
+    }
+}

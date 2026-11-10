@@ -114,3 +114,36 @@ fn naturally_expired_timer_leaves_no_residual() {
         "a fired timer left a residual wheel entry"
     );
 }
+
+/// Two independent wheels deliberately mint the same slot/key/generation.
+/// A foreign drop must never interpret that identity against the current wheel.
+#[test]
+fn foreign_sleep_drop_does_not_cancel_colliding_local_timer() {
+    use rust_miniss::cpu::{CpuIoState, RuntimeContextGuard};
+    use rust_miniss::timer::TimerWheel;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let owner = std::thread::spawn(move || {
+        let io = CpuIoState::default();
+        let mut wheel = TimerWheel::new(2, 3_600_000);
+        // SAFETY: both owners outlive the guard and remain on this thread.
+        let guard = unsafe { RuntimeContextGuard::enter(&io, &mut wheel, None, None) };
+        let sleep = futures::executor::block_on(registered_sleep(Duration::from_secs(60))); // arch-audit: allow test control-plane poll, no blocking future
+        drop(guard);
+        tx.send(sleep).unwrap();
+    });
+    let foreign = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    owner.join().unwrap();
+    let io = CpuIoState::default();
+    let mut wheel = TimerWheel::new(2, 3_600_000);
+    // SAFETY: both owners outlive the guard and remain on this thread.
+    let guard = unsafe { RuntimeContextGuard::enter(&io, &mut wheel, None, None) };
+    let local = futures::executor::block_on(registered_sleep(Duration::from_secs(60))); // arch-audit: allow test control-plane poll, no blocking future
+    drop(foreign);
+    drop(guard);
+    let remaining = wheel.pending_count();
+    drop(local);
+    assert_eq!(
+        remaining, 1,
+        "foreign drop cancelled the colliding local timer"
+    );
+}

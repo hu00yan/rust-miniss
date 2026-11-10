@@ -2031,7 +2031,20 @@ impl CpuCore {
                     // shard-local state; it never crosses threads again. The
                     // DetachedTaskFuture wrap gives this path the same
                     // per-poll panic isolation as spawn_local/spawn_detached.
-                    let future = Box::pin(DetachedTaskFuture::new((factory)()));
+                    let future =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory)) {
+                            Ok(future) => Box::pin(DetachedTaskFuture::new(future)),
+                            Err(payload) => {
+                                tracing::error!(
+                                    ?id,
+                                    core = self.id,
+                                    "task recipe construction panicked"
+                                );
+                                drop(payload);
+                                processed += 1;
+                                continue;
+                            }
+                        };
                     let task = Task::from_pinned(id, future);
                     if !self.task_queue.insert_external(id.key(), task) {
                         tracing::error!(

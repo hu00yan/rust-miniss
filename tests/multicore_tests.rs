@@ -1202,3 +1202,46 @@ fn start_on_self_from_worker_task_does_not_deadlock() {
     let _ = runtime.shutdown_with_timeout(Duration::from_secs(1));
     let _ = runtime.join();
 }
+
+#[test]
+fn start_on_constructor_and_poll_panics_leave_owner_alive() {
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    runtime
+        .start_on(0, || -> std::future::Ready<()> {
+            panic!("foreign constructor")
+        })
+        .unwrap();
+    runtime
+        .start_on(0, || async { panic!("foreign poll") })
+        .unwrap();
+    let rt = runtime.clone();
+    runtime
+        .start_on(0, move || async move {
+            // Catch the synchronous local constructor panic so the parent can
+            // submit the remaining checks, not to hide a failed owner.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.start_on(0, || -> std::future::Ready<()> {
+                    panic!("local constructor")
+                })
+            }));
+            let local_constructor_panicked = result.is_err();
+            rt.start_on(0, || async { panic!("local poll") }).unwrap();
+            rt.start_on(0, move || async move {
+                tx.send(local_constructor_panicked).unwrap();
+            })
+            .unwrap();
+        })
+        .unwrap();
+    let alive = rx.recv_timeout(Duration::from_secs(2));
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .unwrap();
+    let joined = runtime.join();
+    assert!(joined.is_ok(), "recipe panic killed worker: {joined:?}");
+    assert_eq!(
+        alive.ok(),
+        Some(true),
+        "owner did not survive all four panic paths"
+    );
+}

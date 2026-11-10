@@ -744,3 +744,85 @@ are not silently mixed into the implementation batch.
     without isolation); if it reproduces, isolate via an fd-table mutex
     shared by fd-probing tests or probe a reserved fd number above the
     sibling-recycle range — do not widen any bound.
+
+55. **`SleepFuture::drop` 在核对 owner 前先取消当前线程 wheel** (2026-11-08,
+    review of `695e00b..e01780e`): `TimerId` 只编码 wheel-local slot/key/
+    generation，不含 shard 身份。两个 shard 各自 mint 相同 ID 时，在 shard A
+    注册的 `SleepFuture` 在 shard B 上 drop 会先命中 B 的 wheel 并取消 B 的
+    无关 timer，且 A 的清理被跳过。修复：`cancel_registration` 先比较
+    `origin_thread`，owner 就地 `cancel_timer_waker`，非 owner 走既有 bounded
+    `CoreMessage::CancelTimer` 回源；foreign repoll 也先回源旧注册再重新注册。
+    确定性 pin：
+    `timer_residual_probe::foreign_sleep_drop_does_not_cancel_colliding_local_timer`
+    （旧实现 RED，修复后 GREEN）。
+
+56. **gRPC “drained” 可早于连接/子任务终结** (2026-11-08, review of
+    `695e00b..e01780e`): accept loop 的独立 drain timer 触发时 `DoneGuard`
+    先 drop，而 connection task 的 grace timer 可能更晚才过期；
+    `serve_with_shutdown` 在外层 timer 到期时直接返回 `Ok(())`，即使没有
+    确认完成。修复：完成所有权覆盖 accept / connection / Hyper child 三层；
+    `serve_with_shutdown` 改为等待 `wait_stopped()` 的 watch 真正关闭，不再
+    用外层 deadline 冒充成功。Pins：
+    `grpc_engine_matrix::engine_shutdown_waits_for_inflight_handler_drop`
+    （pending handler 的 drop 必须发生在 server 完成之前）、
+    `grpc::tests::server_completion_waits_for_hyper_children`（accept/
+    connection 退出后 watch 仍须保持打开）。
+
+57. **`start_on` 的 owner 臂构造配方 panic 逃出任务隔离并杀 worker**
+    (2026-11-08, review of `695e00b..e01780e`): `CoreMessage::StartTask` 在
+    `DetachedTaskFuture` 创建之前执行 `(factory)()`，不在 `execute_tasks`
+    的 panic 边界内；foreign `start_on(0, || panic!())` 会终止 worker，而
+    owner-local 调用在父任务的受保护 poll 内。修复：owner 收件时
+    `catch_unwind` 构造配方，panic 只记日志并继续；本地路径保持“panic 到
+    调用者”的语义（调用者已是受保护任务）。Pin：
+    `multicore_tests::start_on_constructor_and_poll_panics_leave_owner_alive`
+    （构造/每-poll 两条路径，旧实现 RED）。
+
+58. **Timer cancel 回源路由失败仅 `tracing::debug` 可观测** (2026-11-08,
+    复审记录，非本次回归): `build_timer_cancel_outbox`
+    (`src/multicore.rs:505-510`) 在 inbox 满 / worker 已退出时只打 debug
+    日志。本次 `SleepFuture::cancel_registration` 把 foreign repoll 也并入
+    该路由，依赖面变宽。处置：won't-fix（维持 debug）——语义安全（条目
+    自然到期唤醒死 waker，仅终止快照计数滞后，findings #50 家族），bounded
+    inbox 背压下升级 warn 会造成日志风暴；MUST #9 的"可观测"由该日志
+    + 终止快照 timer 计数残差共同满足。若未来出现真实残差泄漏证据，
+    改为 per-shard 计数器（SPMR slot）而不是提高日志级别。
+
+59. **`origin_thread` 是 wheel 所有权的代理身份：同线程换轮仍会误取消**
+    (2026-11-08, MiMo 复审 R1 finding 3): `cancel_registration`
+    (`src/timer/sleep.rs:48-56`) 以 `origin_thread == current().id()` 判定
+    owner；同一线上先在 guard/wheel A 注册、再进 guard/wheel B 后 drop，会
+    按当前 TLS wheel（B）取消——与本次 foreign pin 修掉的碰撞同形。生产安全：
+    每 worker 只有一个 `&mut self.timer_wheel`（`src/multicore.rs` 各 enter
+    站点）。处置：won't-fix（随 `TimerId` 携带 shard/wheel 身份一起收敛，
+    见 DECISION_LOG 2026-11-08 推翻条件）。探针形状（留档，**当前实现上
+    RED，修复前不得入套件**——MUST NOT #9 顺序：先修后留探针）：同线程
+    guard/wheel A 注册、换 guard/wheel B（B 持同号条目）、drop、断言 B
+    `pending_count` 不变。
+
+60. **scoped wrap 的强制 drop 顺序未承诺：`_done` 可能先于 handler future
+    drop** (2026-11-08, MiMo 复审 R1 finding 4): `src/hyper_rt.rs` 的 select
+    wrap 在协作取消路径上顺序安全（`fut` 临时量先于块尾 `_done` drop）；但
+    强制 drop（关停升级、`LocalSpawnContextGuard` 清 spawn 队列）时二者
+    捕获/局部绑定的 drop 顺序无断言无文档。若 `_done` 先 drop，watch 可在
+    handler future 仍存活时关闭。生产影响≈0（teardown 已在进行）。处置：
+    won't-fix；若“完成 ⇒ 所有 handler future 已 drop”升级为严格承诺，补
+    drop-record 探针（drop 挂起中的 wrap、断言 handler drop 先于 watch
+    关闭）并把 wrap 改成显式 struct 固定 drop 顺序。
+
+61. **fatal accept 退出的 sibling-stop 无 pin** (2026-11-08, MiMo 复审 R1
+    finding 2): accept loop 退出后 `stop_tx_core.send(())`
+    (`src/grpc.rs:771-774`) 广播 stop 是本次新增的协议行为（必要性：drain
+    timer 移除后无此行为，死 shard 会永久撑开 done watch、
+    `serve_with_shutdown` 无限挂），已按 MUST NOT #10 登记于任务卡，但公共
+    API 无法制造 fatal accept error，暂无失败 pin。处置：open——pin 需要
+    listener 故障注入 seam（立项深挖；禁止为此悄悄加测试后门）。若该
+    seam 长期不立项，则该行为只能作为 best-effort 健壮性而非承诺对待。
+
+62. **配方 panic 隔离依赖 unwind 语义** (2026-11-08, MiMo R2 note):
+    `src/multicore.rs` 的 `catch_unwind` 配方隔离在 `panic=abort` profile
+    下不成立（直接 abort，无“记日志继续”）；`multicore_tests` 绿跑时
+    panic hook 仍会打印被捕获的 panic，属预期噪音。当前所有 profile 均为
+    unwind。处置：won't-fix；若 workspace 迁移到 `panic=abort`，必须改写
+    “panic 不杀 worker”的承诺或改用进程外隔离，并更新
+    `start_on_constructor_and_poll_panics_leave_owner_alive` 的 pin 语义。

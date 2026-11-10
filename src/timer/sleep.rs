@@ -45,11 +45,25 @@ impl SleepFuture {
         }
     }
 
-    fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if Instant::now() >= self.deadline {
-            if let Some(id) = self.timer_id.take() {
+    fn cancel_registration(&mut self) {
+        if let Some(id) = self.timer_id.take() {
+            if self.origin_thread == Some(std::thread::current().id()) {
                 crate::cpu::cancel_timer_waker(id);
+            } else if let Some(outbox) = &self.origin_outbox {
+                outbox(id);
             }
+        }
+    }
+
+    fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // SleepFuture is Send: foreign repoll must release the old registration
+        // through its owner, even when the caller reuses the exact same waker.
+        if self.timer_id.is_some() && self.origin_thread != Some(std::thread::current().id()) {
+            self.cancel_registration();
+            self.registered_waker = None;
+        }
+        if Instant::now() >= self.deadline {
+            self.cancel_registration();
             return Poll::Ready(());
         }
 
@@ -60,9 +74,7 @@ impl SleepFuture {
         };
 
         if needs_reschedule {
-            if let Some(id) = self.timer_id.take() {
-                crate::cpu::cancel_timer_waker(id);
-            }
+            self.cancel_registration();
 
             let cached_waker = waker.clone();
             if let Some(id) = crate::cpu::register_timer_waker(self.deadline, &cached_waker) {
@@ -96,23 +108,7 @@ impl SleepFuture {
 
 impl Drop for SleepFuture {
     fn drop(&mut self) {
-        if let Some(id) = self.timer_id.take() {
-            if crate::cpu::cancel_timer_waker(id) {
-                return;
-            }
-            // The direct cancel did not land here: either this thread has no
-            // wheel (foreign drop) or the entry already fired. Only a foreign
-            // drop can still hold a live entry — route the cancel to the
-            // origin shard through its bounded inbox (the same owner-routing
-            // shape as `CoreMessage::CancelIoToken`). Without this route the
-            // entry stays in the origin wheel until it fires, leaking the
-            // termination-snapshot timer count (findings #50).
-            if self.origin_thread != Some(std::thread::current().id()) {
-                if let Some(outbox) = &self.origin_outbox {
-                    outbox(id);
-                }
-            }
-        }
+        self.cancel_registration();
     }
 }
 

@@ -14,7 +14,7 @@
 #[path = "common/probe.rs"]
 mod probe;
 
-use probe::{busy_spin_poll, settle};
+use probe::busy_spin_poll;
 use rust_miniss::MultiCoreRuntime;
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,15 @@ use std::time::{Duration, Instant};
 fn foreign_start_on_returns_while_owner_shard_is_busy() {
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
 
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     runtime
-        .start_on(0, || busy_spin_poll(Duration::from_millis(300)))
+        .start_on(0, move || {
+            busy_spin_poll(Duration::from_millis(300), entered_tx)
+        })
         .expect("spawn spin task");
-    settle();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("owner did not enter blocking poll");
 
     // The shard is now stuck inside the spin's single poll for ~300ms.
     let start = Instant::now();

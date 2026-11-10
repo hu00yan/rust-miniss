@@ -21,4 +21,4 @@ if [[ ! -f "$REPO_ROOT/$FREEZE_TEST" ]]; then
     exit 2
 fi
 
-vm_cargo_test "--test chaos_shard_freeze -- --test-threads=1"
+vm_run "cd $(vm_quote "$(vm_root)") && MINISS_IO_BACKEND=io_uring MINISS_CHAOS_FREEZE=1 CARGO_TARGET_DIR=\$HOME/lt-target cargo test --test chaos_shard_freeze -- --test-threads=1"

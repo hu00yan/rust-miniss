@@ -413,3 +413,77 @@ async fn shutdown_with_timeout_reports_undrained_while_request_in_flight() {
         .expect("runtime shutdown");
     runtime.join().expect("runtime join");
 }
+
+/// The handler runs in a Hyper child task, not the connection driver.
+/// Completion must include destruction of this pending handler future.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_shutdown_waits_for_inflight_handler_drop() {
+    #[derive(Clone)]
+    struct PendingEcho {
+        entered: std::sync::mpsc::SyncSender<()>,
+        dropped: std::sync::mpsc::SyncSender<()>,
+    }
+    struct HandlerDrop(std::sync::mpsc::SyncSender<()>);
+    impl Drop for HandlerDrop {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+    impl Echo for PendingEcho {
+        async fn echo(
+            &self,
+            _: tonic::Request<EchoRequest>,
+        ) -> Result<tonic::Response<EchoResponse>, tonic::Status> {
+            let _guard = HandlerDrop(self.dropped.clone());
+            self.entered.try_send(()).unwrap();
+            std::future::pending().await
+        }
+    }
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::sync_channel(1);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let addr = free_addr();
+    let rt = runtime.clone();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .with_runtime(rt)
+            .drain_timeout(Duration::from_millis(40))
+            .add_service(EchoServer::new(PendingEcho {
+                entered: entered_tx,
+                dropped: dropped_tx,
+            }))
+            .serve_with_shutdown(addr, async {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+    let mut client = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(client) = EchoClient::connect(format!("http://{addr}")).await {
+                break client;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = tokio::spawn(async move { client.echo("pending").await });
+    let entered = entered_rx.recv_timeout(Duration::from_secs(2));
+    let _ = stop_tx.send(());
+    let stopped = tokio::time::timeout(Duration::from_secs(3), server).await;
+    // Capture the oracle BEFORE runtime cleanup can mask leaked Hyper children.
+    let handler_dropped_before_completion = dropped_rx.try_recv().is_ok();
+    request.abort();
+    let _ = request.await;
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .unwrap();
+    runtime.join().unwrap();
+    assert!(entered.is_ok(), "handler never started");
+    stopped.expect("server completion hung").unwrap().unwrap();
+    assert!(
+        handler_dropped_before_completion,
+        "server reported completion with a live handler future"
+    );
+}

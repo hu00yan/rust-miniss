@@ -757,3 +757,54 @@ least-loaded 分发变为 start_on(0) 确定性投递。旧 summary.csv 全部�
 与退休竞争），先查 StartTask owner 臂的 insert_external 拒绝路径，不得放宽
 bound；若 spawn_detached 的 placement hint 出现真实回归而纯函数测试抓不到，
 补活体验证测试而不是回退退役。
+
+## 2026-11-08 审查九项修复：timer 所有权、gRPC 完成语义、配方 panic 与确定性探针
+
+**选择了什么：** `SleepFuture` 的取消在触碰当前线程 wheel 前先核对
+`origin_thread`（owner 就地取消，非 owner 走既有 bounded `CancelTimer`
+回源）；gRPC 的 `DoneGuard` 完成所有权扩展到 accept / connection / Hyper
+child 三层，`serve_with_shutdown` 不再用外层 deadline 冒充成功，改为等待
+watch 真正关闭；`start_on` 的 owner 臂在构造配方处 `catch_unwind`，panic 只
+记日志、不杀 worker；`busy_spin_poll` 用 `SyncSender` 入场握手替代 20ms
+sleep；`chaos_shard_freeze` 默认跳过，仅 `MINISS_CHAOS_FREEZE=1` 显式运行；
+`run_freeze.sh` 改用 `vm_run` + `MINISS_IO_BACKEND=io_uring`。另：accept
+loop 因 fatal accept error 退出时向 sibling accept loop 与全部连接广播
+stop（drain timer 移除后，一个 shard 卡死会永久撑开 done watch，而
+`serve_with_shutdown` 已无外层 deadline，会无限挂——该协议行为按
+MUST NOT #10 登记于任务卡，pin 缺口见 findings #61）。
+
+**拒绝了什么：** 保留“先按当前 wheel 取消、再检查 owner”的旧顺序（会误删
+同 slot/key/generation 的无关 timer）；给 `serve_with_shutdown` 保留外层
+drain deadline（把超时伪装成 drained 成功）；用 `sleep(20ms)` 当“owner 已
+进入阻塞 poll”的证明（只证明调度器跑过，不证明冻结）；把
+`chaos_shard_freeze` 留在默认 `--all-features` 路径（会把 Linux 5s 冻结
+探针拖进普通门禁）。
+
+**证据：** 三个确定性 pin 在旧实现上单次 RED、修复后 GREEN：
+`timer_residual_probe::foreign_sleep_drop_does_not_cancel_colliding_local_timer`
+（双 wheel 同号，foreign drop 不得动当前 wheel 的 timer）、
+`multicore_tests::start_on_constructor_and_poll_panics_leave_owner_alive`
+（构造/每-poll 两条 panic 路径都不得杀 worker）、
+`grpc_engine_matrix::engine_shutdown_waits_for_inflight_handler_drop`
+（pending handler 必须随 connection 完成被 drop；watch 完成语义的端到端
+wiring pin）。`grpc::tests::server_completion_waits_for_hyper_children` 是
+watch 关闭协议的 design-model pin（MiMo 复审指正：它在旧实现上同样 GREEN，
+不构成承诺-pin，只 pin “sender 克隆全部 drop 才关 watch”的协议形状）。
+MiMo R2 变异实验显示 `engine_shutdown_waits_for_inflight_handler_drop`
+在删除 P2 机制（child 的 `_done` 持有）时仍 GREEN（oracle 采样点晚于
+watch 关闭）——故把 wrap 抽成 `supervised_child` seam 并补机制 pin
+`hyper_rt::tests::scoped_child_holds_completion_until_cancelled`（删
+`_done` 持有或 cancel 路径即 RED、非挂死；无 socket/fd/thread/sleep/时钟），
+两个语义映射表的 pin 格改指该机制 pin +
+`engine_shutdown_waits_for_inflight_handler_drop`（wiring）。
+`just fast` 203/203；`just check`（exit 0，含 clippy/check-backends/
+docs-audit）；三后端腿：kqueue 203/203、epoll 203/203、io_uring
+`just chaos-freeze` 5.02s 绿；`arch-audit` 仅既有
+测试 `unsafe` 为 needs-justification（rc=0），`unsafe-audit` CLEAN；
+`diff-audit` 全部落在任务卡 allowed_files。
+
+**推翻条件：** 若 timer 的 `TimerId` 未来携带 shard 身份，owner 核对可退化为
+一次身份比较；若 `serve_with_shutdown` 的“无外层 deadline”被证明会让
+control-plane 永久阻塞，改为显式返回 `Err(Undrained)` 而不是重新引入成功
+超时；若 gRPC 的 `watch` scope 在 child 任务被 spawn 后仍能证明完成过早，
+改为按 child 计数而不是 sender-drop。
