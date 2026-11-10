@@ -826,3 +826,16 @@ are not silently mixed into the implementation batch.
     unwind。处置：won't-fix；若 workspace 迁移到 `panic=abort`，必须改写
     “panic 不杀 worker”的承诺或改用进程外隔离，并更新
     `start_on_constructor_and_poll_panics_leave_owner_alive` 的 pin 语义。
+
+63. **`publication_is_visible_without_any_sampler_pass` 的假 happens-before**
+    (2026-11-08, `just check` 全量负载下首次失败，macOS/kqueue): 测试的
+    `tx` 握手只证明任务*执行*过（send 发生在 turn 中段），不证明 turn 边界
+    的 `publish_metrics_if_due`（`src/multicore.rs:1574`，step 5b）已落槽；
+    主线程在 send 与 turn-end publish 之间 scrape 即得 `spawned < TASKS`
+    （实测 `got 2`）。与本次删掉的 `settle()`/sleep(20ms) 同族的假顺序。
+    机制隔离：单跑/整二进制均稳定绿，仅并行负载扩大竞态窗口。
+    修复（MUST NOT #9：机制 → 确定性探针 → 修复 → 留驻）：phase-2 per-shard
+    探针配方在全部 phase-1 receipt 之后才入队，bounded-inbox FIFO 保证其
+    在更晚的 turn 执行，观察到探针 receipt 即证明 phase-1 turn 已 publish；
+    scrape 断言变为确定性，无时钟无 sleep。探针留驻为该测试的一部分。
+    注：文件基线前已存在（最后触及 e01780e），非本 diff 引入。

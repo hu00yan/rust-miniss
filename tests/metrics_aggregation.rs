@@ -222,9 +222,18 @@ fn publication_is_visible_without_any_sampler_pass() {
     );
 
     // No control-plane thread and no periodic pass exists: the first scrape
-    // after traffic must already reflect what the workers published at their
-    // own event-loop boundaries.  Nothing here waits on a clock before the
-    // first scrape.
+    // after the settled traffic must already reflect what the workers
+    // published at their own event-loop boundaries.  Nothing here waits on a
+    // clock before the first scrape — the ordering below is a real
+    // happens-before, not a sleep.
+    //
+    // The phase-1 channel receipts prove the tasks *ran*, but not that the
+    // workers' end-of-turn publication landed (the task's send happens
+    // mid-turn; `publish_metrics_if_due` runs at the turn boundary).  A
+    // per-shard phase-2 probe recipe, enqueued only after every phase-1
+    // receipt, is processed on a strictly later turn (bounded-inbox FIFO),
+    // so observing the probe receipt proves the phase-1 turns published —
+    // the scrape below is deterministic with no sampler and no clock.
     const TASKS: usize = 4;
     const TASKS_PER_SHARD: usize = TASKS / 2;
     let (tx, rx) = mpsc::channel();
@@ -241,6 +250,20 @@ fn publication_is_visible_without_any_sampler_pass() {
     drop(tx);
     for _ in 0..TASKS {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    // Phase-2: turn-boundary publication proof (see comment above).
+    let (probe_tx, probe_rx) = mpsc::channel();
+    for core_id in 0..2 {
+        let probe_tx = probe_tx.clone();
+        runtime
+            .start_on(core_id, move || async move {
+                probe_tx.send(()).unwrap();
+            })
+            .unwrap();
+    }
+    drop(probe_tx);
+    for _ in 0..2 {
+        probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     let first = runtime.metrics_view().unwrap();

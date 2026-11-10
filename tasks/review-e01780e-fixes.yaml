@@ -30,6 +30,14 @@ baseline: e01780e
 #   seam can force a fatal accept error; a pin needs a listener fault-injection
 #   seam (deep-dive item, findings #61). Until then this is best-effort
 #   robustness, not a pinned promise.
+#
+# Scope addition (validation-time, MUST NOT #9): tests/metrics_aggregation.rs
+# — pre-existing latent flake in publication_is_visible_without_any_sampler_pass
+# surfaced by just check under load (findings #63). The channel handshake
+# ordered task execution but not the end-of-turn publication; converted to a
+# deterministic two-phase probe (bounded-inbox FIFO happens-before, no clock).
+# Not caused by this diff (file last touched at baseline e01780e); fixed here
+# because the gate must be deterministic to qualify for main.
 
 allowed_files:
   - tasks/review-e01780e-fixes.yaml
@@ -43,6 +51,7 @@ allowed_files:
   - tests/common/probe.rs
   - tests/spawn_delivery_probe.rs
   - tests/chaos_shard_freeze.rs
+  - tests/metrics_aggregation.rs
   - scripts/chaos/run_freeze.sh
   - scripts/chaos/README.md
   - docs/DECISION_LOG.md
