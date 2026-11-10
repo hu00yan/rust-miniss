@@ -319,6 +319,12 @@ impl IntoGrpcResponse for Box<dyn std::error::Error> {
     }
 }
 
+impl IntoGrpcResponse for std::io::Error {
+    fn into_grpc_response(self) -> http::Response<tonic::body::BoxBody> {
+        tonic::Status::internal(self.to_string()).into_http()
+    }
+}
+
 impl<E: IntoGrpcResponse> IntoGrpcResponse for MinissTimeoutError<E> {
     fn into_grpc_response(self) -> http::Response<tonic::body::BoxBody> {
         match self {
