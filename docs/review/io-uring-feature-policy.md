@@ -185,6 +185,8 @@ glommio / tokio-uring / ntex-neon(已归档)/ libxev 的源码级核实:
 | `SQPOLL` | `MINISS_URING_SQPOLL` | 5.1+ | auto→off | 开关保留,未验证(非拒绝,2026-10-29 重新定性) |
 | multishot recv + buf_ring(一个原子对) | `MINISS_URING_MULTISHOT_RECV` | 6.0+(对内 5.19+) | auto→off | 默认关(八运行时共识 + 内核回归史) |
 | provided buf_ring 单独注册 | `MINISS_URING_BUF_RING`(遗留二进制拼写,保留) | 5.19+ | off | 遗留兼容,配对由 multishot 开关覆盖 |
+| fixed files | `MINISS_URING_FIXED_FILES` | 5.1+ | auto→off | 能力已实现,opt-in(待同机 A/B 才可提升默认) |
+| fixed buffers | `MINISS_URING_FIXED_BUFFERS` | 5.1+ | auto→off | 能力已实现,opt-in(待同机 A/B 才可提升默认) |
 
 **遗留拼写兼容**:`=1`/`=0` 在所有开关上继续有效(1=on,0=off);
 `MINISS_URING_NO_COOP_TASKRUN`(旧 COOP 退出)在新开关无显式意见
@@ -197,9 +199,12 @@ glommio / tokio-uring / ntex-neon(已归档)/ libxev 的源码级核实:
 `UringBackend::new` 的环境路径读取;`new_with_options` 是纯显式构造,
 无环境读取。
 
-**文档缺席(不实现)**:`SEND_ZC`(22 字节 echo 负载明确吃亏,搁置;
-recvzc 依赖网卡 zcrx 基础设施)与 fixed files(低优先,若做与 buf_ring
-共享注册路径)——保持其"已评估、未实现、记录在案"状态。
+**实现状态(2026-11-10 更新)**:`fixed files` 与 `fixed buffers` 已实现并保持
+opt-in,见本文末"资源注册类特性"一节;业主当前口径是**运行时必须支持
+io_uring 的全部特性**,支持不等于默认开。`SEND_ZC` 随后以 per-op opt-in API
+落地(`Op::SendZc`,见 DECISION_LOG 2026-11-07 行);仍缺席的只有 recvzc
+(强制 multishot 且依赖网卡 zcrx 基础设施)与 accept/open 的 direct
+descriptors(需改造 net 层完成类型)。
 
 ### 内核级约束表(表驱动,`src/io/uring_features.rs` CONSTRAINT_TABLE)
 
@@ -240,6 +245,103 @@ COOP+SQPOLL——6.1+ 内核对这对返回 `-EINVAL`,然后静默回退到普�
   "内核接受原始对,运行时为语义诚实而强制"。
 
 
+
+## 资源注册类特性:已实现但 opt-in(2026-11-06 业主指示;2026-11-10 重落地)
+
+三个 shard-local 资源注册特性已经完整实现并保留开关,但**默认关闭
+(`auto → off`)**。业主 2026-11-06 明确指示:只有同机 A/B 证明这些特性
+只改善、不回退之后,才允许把 `auto` 默认提升为开;在此之前只交付能力与
+正确性,不主张默认收益。`default_on()` 只对 `COOP_TASKRUN` 返回真。
+业主当前口径:**运行时必须支持 io_uring 的全部特性**——实现齐备是要求,
+默认值仍由测量决定。
+
+它们全部带 `auto` 回退:内核或注册 syscall 拒绝时按
+`ResolutionAction::Degraded` 记录(替换该特性的 `Defaulted` 记录并在构造
+日志里 warn)并关闭该特性,绝不因 `auto` 构造失败;显式 `on` 仍然响亮失败。
+开关沿用同一三态解析器(`MINISS_URING_<FEATURE>=auto|on|off`),
+`CONSTRAINT_TABLE` 未新增任何行——三者之间不存在内核级互斥/前置约束
+(2^7 显式矩阵 + 3^7 三态矩阵覆盖)。
+
+| 特性 | 开关 | 内核门槛 | 默认 | 提升条件 | 实现 |
+|---|---|---|---|---|---|
+| multishot recv + provided buffer ring | `MINISS_URING_MULTISHOT_RECV` | 6.0+(环 5.19+) | auto→off | `just bench-uring-flags` 同机 A/B 证明不回退 | `IORING_REGISTER_PBUF_RING` + `IORING_RECV_MULTISHOT` |
+| fixed files | `MINISS_URING_FIXED_FILES` | 5.1+ | auto→off | 同上 | `IORING_REGISTER_FILES` 稀疏表 + `IOSQE_FIXED_FILE` |
+| fixed buffers | `MINISS_URING_FIXED_BUFFERS` | 5.1+ | auto→off | 同上 | `IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` |
+
+### fixed files 设计要点(`src/io/fixed_file.rs` + `src/io/uring.rs`)
+
+- **shard-local 有界表**:构造期一次 `register_files([-1; N])`;之后每个新 fd
+  用 `register_files_update` 安装(`register_files` 会等待 ring idle,
+  `register_files_update` 不会,所以热路径只用后者)。容量
+  `MINISS_URING_FIXED_FILES_MAX`(默认 1024)。
+- **generation/refcount 安全槽**:句柄携带槽 generation,`release`/`rollback`
+  对过期/重复句柄无操作;只有 refs==0 的槽可被 `evict_idle` 回收,故在途
+  SQE 引用的索引永不被重指向。
+- **短 update = 失败**:`register_files_update` 返回实际安装的 entry 数,单 fd
+  安装要求恰好 1;短更新回滚表槽并回退普通 fd 路径(否则表会声称一个内核
+  并未安装的 fd)。
+- **fd 号不被复用**:表槽持有 `Arc<OwnedFd>`(`DescriptorLease::
+  shared_owned_fd`),注册期间 fd 号一直分配着,因此以 fd 号为键是安全的;
+  代价是隔离区回收要等表槽退役才真正 close(见 DECISION_LOG 推翻条件)。
+- **只对持久 lease 生效**:仅 `submit_with_descriptor`(net 层持有
+  `RegisteredDescriptor`)走 fixed 路径;`submit` 的逐操作 `dup` 无稳定身份,
+  保持普通 fd 表。
+- **`Op::Close` 永不走 fixed 索引**:对 fixed 索引做 close 会让内核顺带清掉该
+  表项,而我们的表仍认为它已安装(后续 `acquire_existing` 会给出一个内核已清空
+  的索引)。所以 close 前先 `evict_fd` + `register_files_update(index, [-1])`
+  退役注册,再走普通 fd 路径关闭。识别键是**operation 的 lease fd**:只有
+  `submit_with_descriptor` 的持久租约才是注册身份;plain `submit` 每条操作
+  都有独立的 `dup`,匹配不到任何注册(退役什么也不做,交给下面那条路)。
+- **退役只有两条路**:表满压力下的 idle eviction(`evict_idle`,只回收 refs==0
+  的槽),以及 ring 析构。压满时退役一个 idle 槽 —— 内核表项先清,再 drop
+  该槽持有的 `Arc`;若它已是最后一个引用,fd 就在此刻关闭一次(不会二次 close)。
+  即"注册缓存的容量 = 该 shard 上被钉住的 fd 上限"
+  (`MINISS_URING_FIXED_FILES_MAX`,默认 1024),这是本特性的显式代价。
+- **`FileTarget` 单一分支**:`Fd` 与 `Fixed` 的 SQE 构造在一处,offset/flags/
+  长度等字段不可能漂移;特性关闭时每个提交都是 `FileTarget::Normal`,发出的
+  SQE 与特性引入前完全一致。
+
+### fixed buffers 设计要点(`src/io/fixed_buf.rs`)
+
+- 构造期一次性 `register_buffers`;池内 `Vec<u8>` 的堆地址在后端生命周期内
+  不变,正是注册契约。几何 `MINISS_URING_FIXED_BUF_COUNT` /
+  `MINISS_URING_FIXED_BUF_SIZE`(默认 128 × 4 KiB)。
+- 每个 `Op::ReadFile`/`Op::WriteFile` 租一个索引;池空或长度超出 buffer 大小时
+  回退普通 `READ`/`WRITE`。索引在 terminal CQE 统一释放(release 只归还索引,
+  不动字节,故完成解码仍能读池内数据)。
+- `READ_FIXED` 完成后把池内数据拷进调用者 `Buffer`(先校验池区域与
+  `read_window`,再拷贝,再走 `publish_read_len`);`WRITE_FIXED` 先把调用者
+  数据拷进池。即显式开启会在文件路径增加一次拷贝,收益是免除每 I/O 的页 pin。
+  同机 A/B 未证明净收益前该特性维持默认关;本实现只保证能力与正确性。
+
+### 未实现:direct descriptors
+
+未实现 accept/open 的 direct descriptor(`IORING_FILE_INDEX_ALLOC` /
+`DestinationSlot`)。原因:runtime 的 accept 完成值是
+`CompletionKind::Accept { fd: OwnedFd }`,而 direct descriptor 是索引而非 fd;
+改造需要新增完成类型并改动 net 层所有权,超出本范围。当前 accept 仍回退
+普通 fd 表,fixed files 通过已注册 fd 表服务后续 SQE。
+
+### Linux 验证
+
+macOS 上整个 backend 与所有资源注册测试被 cfg 掉,无法验证。Linux(内核
+6.12+)上运行:
+
+```sh
+just uring-resource-features     # 等价于 scripts/verify_io_uring_resource_features.sh
+```
+
+它证明:(1) 默认集合保持 opt-in 关闭且每条 auto 默认都被记录;(2) 显式
+`FIXED_BUFFERS=on` 构造真正注册并以 `WRITE_FIXED`/`READ_FIXED` 完成文件往返;
+(3) 持久 `DescriptorLease` 装表并以 `IOSQE_FIXED_FILE` 读回;(4) `Op::Close`
+退役其表项;(5) 资源特性关闭时单发路径不变。纯表与解析器在任意平台由
+`cargo test --lib fixed_file`、`cargo test --lib fixed_buf`、
+`cargo test --lib uring_features` 覆盖。
+
+已知风险(未在能构造 ring 的内核上运行验证):显式开启后每个后端多出一次
+1024 槽文件表注册与 128×4KiB buffer 注册;固定 buffer 的额外拷贝可能回退
+小文件吞吐。这些正是同机 A/B 的输入,也是默认保持关闭的原因,不能凭资料
+定论(见本文首节)。
 
 ## 硬件前提
 

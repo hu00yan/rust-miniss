@@ -79,12 +79,17 @@ a kernel that predates the feature, never a silent downgrade), `off`:
 | `MINISS_URING_SINGLE_ISSUER` | 6.0+ | `auto` → off | `IORING_SETUP_SINGLE_ISSUER` |
 | `MINISS_URING_SQPOLL` | 5.1+ | `auto` → off | `IORING_SETUP_SQPOLL` (one kernel thread per ring) |
 | `MINISS_URING_MULTISHOT_RECV` | 6.0+ | `auto` → off | long-lived multishot receive arms; promotes the provided buffer ring as its inseparable pair |
+| `MINISS_URING_FIXED_FILES` | 5.1+ | `auto` → off | `IORING_REGISTER_FILES` fixed-file table + `IOSQE_FIXED_FILE` for persistent descriptor leases |
+| `MINISS_URING_FIXED_BUFFERS` | 5.1+ | `auto` → off | `IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` on the file-I/O path |
 
 Contradictions the kernel rejects (or that would silently change the requested
 semantics) fail construction with a structured error naming the requested
 flags, the kernel constraint verbatim, and the minimum kernel versions;
 `auto` resolves conflicts by yielding and every auto resolution is logged at
-construction. Legacy spellings keep working (`=1`/`=0` on every knob,
+construction. The three resource-registration features (multishot recv +
+provided buffer ring, fixed files, fixed buffers) are implemented and opt-in;
+promoting one to `auto` → on requires a same-host A/B showing no regression.
+Legacy spellings keep working (`=1`/`=0` on every knob,
 `MINISS_URING_NO_COOP_TASKRUN` as the COOP opt-out, `MINISS_URING_BUF_RING`
 for registering the provided buffer ring alone). On the epoll/kqueue backends
 these knobs are inert. See
@@ -93,7 +98,9 @@ constraint table and the decision history.
 
 Other knobs: `MINISS_URING_ENTRIES` (ring size, clamped to `[64, 32768]`),
 `MINISS_URING_BUF_RING_COUNT` / `MINISS_URING_BUF_RING_SIZE` (provided
-buffer-ring geometry), `MINISS_URING_FLUSH_BATCH_SIZE` /
+buffer-ring geometry), `MINISS_URING_FIXED_FILES_MAX` (registered-file table
+capacity) and `MINISS_URING_FIXED_BUF_COUNT` / `MINISS_URING_FIXED_BUF_SIZE`
+(registered fixed-buffer pool geometry), `MINISS_URING_FLUSH_BATCH_SIZE` /
 `MINISS_URING_DRAIN_BATCH_SIZE` (submission/completion batching),
 `MINISS_METRICS_INTERVAL_MS` (metrics aggregation interval),
 `MINISS_PARK_TIMEOUT_US`, `MINISS_TASK_POLL_BUDGET`, `MINISS_IO_DRAIN_LIMIT`.

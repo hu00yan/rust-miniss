@@ -135,7 +135,9 @@ io_uring 后端的每个 setup 特性都有三态运行时开关
 请求、内核不支持时响亮失败，`off`=不请求）：`MINISS_URING_COOP_TASKRUN`
 （默认 auto→on）、`MINISS_URING_DEFER_TASKRUN`、`MINISS_URING_SINGLE_ISSUER`、
 `MINISS_URING_SQPOLL`、`MINISS_URING_MULTISHOT_RECV`（自动携带其不可拆分的
-provided buffer ring）。内核拒绝的组合在构造期返回结构化错误（含请求开关、
+provided buffer ring）、`MINISS_URING_FIXED_FILES`、`MINISS_URING_FIXED_BUFFERS`。
+后面三个资源注册类特性已实现但默认 auto→off（opt-in）；提升为默认开需同机
+A/B 证明无回退。内核拒绝的组合在构造期返回结构化错误（含请求开关、
 约束原文与最低内核版本），auto 决议逐条记录并浮出；遗留拼写（`=1`/`=0`、
 `MINISS_URING_NO_COOP_TASKRUN`、`MINISS_URING_BUF_RING`）继续有效；
 epoll/kqueue 后端上这些开关惰性。详见

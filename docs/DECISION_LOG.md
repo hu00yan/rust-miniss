@@ -834,3 +834,102 @@ control-plane 永久阻塞，改为显式返回 `Err(Undrained)` 而不是重新
 **推翻条件：**
 - 若 Linux 1/2/4/8 核扫描显示 UDP 仍不随核数近线性增长，需回到 `src/io/uring.rs` 的提交/等待路径（单次 recv 提交 + park 的 `submit_and_wait` 往返）继续定位；
 - 若 QUIC 单核仍显著慢于 quinn-tokio，按 `docs/quic-single-flow-scaling.md` §4 落地 async/`RecvMsgMulti` 接收。
+
+## 2026-11-06 io_uring 资源注册特性：fixed files / fixed buffers 实现并保持 opt-in（2026-11-10 rebase 重落地到三态开关）
+
+> 归并说明：本条记录 2026-11-06 的业主决定与实现，在 2026-11-10 rebase 到
+> main（三态开关 + 约束表 + multishot/buf_ring opt-in 已落地）时重落地，故按
+> 并入顺序列于文件末尾（非日期顺序）。分支原 5 个提交（default-on 初版 →
+> multishot 默认接线 → 决策文档 → 短 update 修复 → opt-in 回退）在此合并为
+> 三个提交，见"移植差异"。
+
+**选择了什么：**
+1. **能力必须存在**：`MINISS_URING_FIXED_FILES`（`IORING_REGISTER_FILES` +
+   `IOSQE_FIXED_FILE`）与 `MINISS_URING_FIXED_BUFFERS`
+   （`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED`）接入既有唯一三态
+   解析器（`src/io/uring_features.rs`），与 multishot recv 一起构成三个资源注册
+   类特性。业主当前口径：**运行时必须支持 io_uring 的全部特性**，注册类里
+   registered buffers 比 registered files 更要紧；支持 ≠ 默认开。
+2. **默认 `auto → off`（opt-in）**：`default_on()` 仍只对 `COOP_TASKRUN` 返回真。
+   业主 2026-11-06 指示：只有同机 A/B 证明这些特性只改善、不回退，才把 `auto`
+   默认提升为开；在此之前只交付能力与正确性，不主张默认收益。`CONSTRAINT_TABLE`
+   不新增行——两个新特性与其他 flag 无内核级成对约束（2^7 显式矩阵 + 3^7 三态
+   矩阵为证）。`auto` 在内核/注册 syscall 拒绝时按 `ResolutionAction::Degraded`
+   记录并降级（`resolved_features()` 与日志同时可见）；显式 `on` 仍响亮失败。
+3. **纯 shard-local 表**：`FixedFileTable`（`src/io/fixed_file.rs`）与
+   `FixedBufferPool`（`src/io/fixed_buf.rs`）不含任何 syscall，在**任意平台**单测
+   （12 项）：generation 戳 + refcount + 有界 idle-only eviction；表槽持
+   `Arc<OwnedFd>` 使 fd 号在注册期间不可复用，故以 fd 号为键安全。
+4. **后端接线**：构造期一次稀疏 `register_files([-1; N])` 与一次
+   `register_buffers`；持久 `DescriptorLease` 首次出现时用
+   `register_files_update` 装表并以 `IOSQE_FIXED_FILE` 提交（`FileTarget` 集中
+   Fd/Fixed 分支，避免 18 处手写 match 漂移）；`Op::ReadFile`/`Op::WriteFile`
+   租用固定 buffer 走 `READ_FIXED`/`WRITE_FIXED`，池空/超长回退普通路径；所有
+   terminal 路径经既有 `release_descriptor_lease` 钩子归还租约。
+5. **短 `register_files_update` 必须当失败**（原 f0cc5e0）：内核返回实际安装的
+   entry 数，单 fd 安装要求恰好 1；短更新回滚表槽并回退普通 fd 路径，否则表会
+   声称一个内核并未安装的 fd。
+6. **未实现 direct descriptors**：accept/open 的 `IORING_FILE_INDEX_ALLOC` 需要把
+   `CompletionKind::Accept { fd: OwnedFd }` 改成索引完成类型并改 net 层所有权，
+   超出本范围；当前 accept 仍回退普通 fd 表，fixed files 服务其后的 SQE。
+
+**拒绝了什么：**
+- 拒绝在同机 A/B 无回退证据前把任一资源注册特性 `auto` 默认提升为开（业主
+  2026-11-06 指示）；能力已实现，是否进默认由 `just bench-uring-flags` 配对测量
+  决定；
+- 拒绝为 fixed files/buffers 发明内核约束行（无事实依据）；
+- 拒绝把固定 buffer 的额外拷贝包装成性能收益——只交付能力与正确性；
+- 拒绝让 fixed files 服务 plain `submit` 的逐操作 `dup`（无稳定身份，且会把
+  dup 出来的 fd 常驻注册表）；只对 `submit_with_descriptor` 的持久租约生效；
+- 拒绝在本范围改造 net 层完成类型以支持 direct descriptors。
+
+**证据：**
+- macOS/kqueue（本机唯一可执行腿）：`just fast`、`just check`（fmt + clippy
+  `--all-targets -D warnings` + check-all-targets/all-features +
+  check-backends + test-regular + docs-audit）、`cargo test --lib`（217 通过，
+  含 2^7/3^7 解析矩阵与 12 项纯表单测）、`just arch-audit` 无 hard fail 且
+  `src/io/uring.rs` 无新增 needs-justification 条目；
+- Linux/io_uring 真实编译（rust:1.98-slim + `MINISS_IO_BACKEND=io_uring`）：
+  `cargo check --lib --tests` 与
+  `cargo clippy --lib -- -A warnings -D clippy::undocumented_unsafe_blocks`
+  干净；`cargo test --lib` 的失败集 = main 基线 47 项 EPERM（docker seccomp
+  封锁 `io_uring_setup`）+ 本次新增 3 项同因失败，**无新增失败机制**；
+- 运行时证明脚本：`scripts/verify_io_uring_resource_features.sh`
+  （`just uring-resource-features`），在能构造 ring 的内核上跑显式
+  WRITE_FIXED/READ_FIXED 往返、持久租约装表 + `IOSQE_FIXED_FILE` 读回、
+  `Op::Close` 退役表项、默认集合仍全关。**本机（容器）无法执行**，故这三个
+  Linux 运行时断言目前是"已编译、未运行"，与 multishot 族的既有状态一致。
+
+**移植差异（rebase 到 main 后，服从 main 的代码赢）：**
+1. 保留 main 的 `ResolutionAction` 集合，仅新增 `Degraded` 一个 variant；main
+   既有的 legacy `MINISS_URING_BUF_RING` 降级由裸 `warn!` 改为记录
+   `Degraded` + warn（同一"auto 决议必须浮出"原则）。
+2. `Op::ReadFile` 在 main 里以 `Buffer`（而非 `len`）提交，读长度为
+   `read_window()`；fixed 路径据此租 buffer、SQE 长度取 `read_window()`，
+   完成拷贝走同一 `publish_read_len` 契约（先校验池区域与读窗口再拷贝）。
+3. `FileTarget` 覆盖 main 新增的 opcode（`SendZc`、`RecvMultishot`、
+   `UdpRecv`/`UdpSend` 的 `UdpMsg` 形态）；main 的"每数据报一次分配"UdpMsg
+   未被回退（只把 `types::Fd` 换成 `target(fd).recv_msg/send_msg`）。
+4. 分支 84cd185 的"multishot recv/buf ring 默认开"与 921c3b0 的"回退为 off"
+   合并为空：main 早已是 off，同一决定的最终状态已存在，故不再制造
+   default-on/default-off 的中间提交。
+5. fixed files 的退役路径按 main 的 `dup` 语义重新定性:plain `submit` 对每条
+   操作 `dup` 一个 fd,因此只有 `submit_with_descriptor` 的持久租约能识别注册
+   身份;`Op::Close` 永不走 fixed 索引(内核会顺带清表项),而退役的常态路径
+   是表满时的 idle eviction 与 ring 析构。代价显式记账:注册缓存容量
+   (`MINISS_URING_FIXED_FILES_MAX`)即该 shard 被钉住的 fd 上限。
+6. 分支 bd1fab7 的决策记录按 main 的"文件末尾追加 + 归并说明"格式重锚定
+   （main 顶部是表格行，尾部是分节体）；特性策略文档改为在 main 既有
+   `docs/review/io-uring-feature-policy.md` 末尾追加"资源注册类特性"一节，
+   并修正该文"fixed files 文档缺席（不实现）"的旧表述。
+
+**推翻条件：**
+- 若同机 `just bench-uring-flags` 配对 A/B 证明某特性吞吐/尾延迟不回退（且有
+  净收益），则把该特性的 `default_on()` 提升为开，并把证据回填本行；
+- 若目标硬件 A/B 证明固定 buffer 的额外拷贝使文件吞吐回退，维持
+  `FIXED_BUFFERS` 默认 off，仅保留开关；
+- 若固定文件表在短连接高并发下 eviction 线性扫描成为热点，改为 O(1) idle
+  free-list 或调小 `MINISS_URING_FIXED_FILES_MAX`；
+- 若注册表长期持有 `Arc<OwnedFd>` 使 fd 数在长连接高并发下逼近上限（隔离区
+  回收被表槽阻塞），需要按 shard 记账并把 idle 回收挂到事件循环边界，而不是
+  只在表满时回收。
