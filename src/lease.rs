@@ -931,6 +931,20 @@ macro_rules! impl_as_raw_fd_for_active_states {
 impl_as_raw_fd_for_active_states!(DescriptorOpen, DescriptorInFlight, DescriptorQuarantined);
 
 impl<State: DescriptorState> DescriptorLease<State> {
+    /// Clone the shared descriptor handle, if this lease still owns one.
+    ///
+    /// Used by the io_uring fixed-file path to hold the underlying file open
+    /// (and therefore keep its fd number un-reusable) for as long as a slot
+    /// in the registered-file table references it. The extra `Arc` reference
+    /// is released when the slot is retired, which is also when the kernel
+    /// table entry is cleared — so a registered descriptor is never closed
+    /// while the kernel still points at it.
+    #[allow(dead_code)] // consumed only by the Linux-only io_uring backend
+    #[inline]
+    pub(crate) fn shared_owned_fd(&self) -> Option<Arc<OwnedFd>> {
+        self.fd.clone()
+    }
+
     /// Cached socket classification for this descriptor, if probed.
     #[inline]
     pub fn socket_class(&self) -> Option<bool> {

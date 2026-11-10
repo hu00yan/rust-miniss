@@ -406,3 +406,9 @@ loom:
 # accept) a real thread/timer; model tests do not cover those obligations.
 linux-safety:
     sh scripts/linux_safety.sh
+
+# Real Linux/io_uring coverage for the opt-in resource registrations (fixed
+# files + IOSQE_FIXED_FILE, fixed buffers + READ_FIXED/WRITE_FIXED). The whole
+# backend is cfg'd out on macOS, so this is the only executor of those paths.
+uring-resource-features:
+    sh scripts/verify_io_uring_resource_features.sh

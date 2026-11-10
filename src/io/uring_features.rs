@@ -7,7 +7,7 @@
 //!
 //! - `auto` (default): the runtime's documented default for the feature,
 //!   with the documented fallback when the kernel does not support it
-//!   (COOP_TASKRUN's plain-builder retry, buffer-ring registration
+//!   (COOP_TASKRUN's plain-builder retry, buffer-ring / resource-registration
 //!   degradation). Auto resolutions never fail setup, and every one of them
 //!   is recorded in [`ResolvedFlags::resolutions`] and surfaced at
 //!   construction, so behavior is never silently different from
@@ -24,8 +24,8 @@
 //! [`resolve_uring_flags`], driven by [`CONSTRAINT_TABLE`]. A kernel-rejected
 //! pair requested as explicit `on` + explicit `on` is a conflict error; when
 //! one side is `auto`, the auto side yields and the resolution is recorded.
-//! The pure boolean constraint layer over the five effective flags is
-//! exhaustively tested (2^5) alongside the full tri-state matrix (3^5) in
+//! The pure boolean constraint layer over the seven effective flags is
+//! exhaustively tested (2^7) alongside the full tri-state matrix (3^7) in
 //! this module's tests.
 //!
 //! Kernel constraint sources (verified 2026-10-31 against io_uring_setup(2)
@@ -90,7 +90,7 @@ pub fn parse_knob_value(var: &str, raw: &str) -> FeatureKnob {
     }
 }
 
-/// An io_uring feature: one of the five knobs, or the provided buffer ring
+/// An io_uring feature: one of the seven knobs, or the provided buffer ring
 /// that [`UringFeature::MultishotRecv`] carries as its inseparable pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UringFeature {
@@ -106,6 +106,12 @@ pub enum UringFeature {
     /// `IORING_RECV_MULTISHOT` long-lived receive arms (Linux 6.0+),
     /// inseparable from the provided buffer ring (Linux 5.19+).
     MultishotRecv,
+    /// `IORING_REGISTER_FILES` fixed-file table plus `IOSQE_FIXED_FILE`
+    /// submissions (Linux 5.1+). Shard-local, bounded, generation-safe.
+    FixedFiles,
+    /// `IORING_REGISTER_BUFFERS` plus `READ_FIXED`/`WRITE_FIXED` (Linux
+    /// 5.1+). Shard-local, fixed-size, pooled by the backend.
+    FixedBuffers,
     /// The provided buffer ring (`IORING_REGISTER_PBUF_RING`, group 1,
     /// Linux 5.19+) — not a knob of its own: requested through the legacy
     /// `MINISS_URING_BUF_RING` spelling or promoted by `MultishotRecv`.
@@ -113,13 +119,15 @@ pub enum UringFeature {
 }
 
 impl UringFeature {
-    /// The five user-facing knobs, in resolution order.
-    pub const KNOBS: [UringFeature; 5] = [
+    /// The seven user-facing knobs, in resolution order.
+    pub const KNOBS: [UringFeature; 7] = [
         UringFeature::CoopTaskrun,
         UringFeature::DeferTaskrun,
         UringFeature::SingleIssuer,
         UringFeature::Sqpoll,
         UringFeature::MultishotRecv,
+        UringFeature::FixedFiles,
+        UringFeature::FixedBuffers,
     ];
 
     /// Short kernel-style name used in messages and resolutions.
@@ -130,6 +138,8 @@ impl UringFeature {
             UringFeature::SingleIssuer => "SINGLE_ISSUER",
             UringFeature::Sqpoll => "SQPOLL",
             UringFeature::MultishotRecv => "MULTISHOT_RECV",
+            UringFeature::FixedFiles => "FIXED_FILES",
+            UringFeature::FixedBuffers => "FIXED_BUFFERS",
             UringFeature::BufRing => "BUF_RING",
         }
     }
@@ -139,7 +149,8 @@ impl UringFeature {
         match self {
             UringFeature::BufRing => "MINISS_URING_BUF_RING",
             other => {
-                // All five knobs follow one spelling: MINISS_URING_<NAME>.
+                // Every user-facing knob follows one spelling:
+                // MINISS_URING_<NAME>.
                 concat_names(other.name())
             }
         }
@@ -148,6 +159,10 @@ impl UringFeature {
     /// Minimum kernel release for the feature (io_uring_setup(2) and the
     /// io_uring source; multishot accept/recv versions were already encoded
     /// by the opcode gates in `src/io/uring.rs`).
+    ///
+    /// `FIXED_FILES`/`FIXED_BUFFERS` open at `IORING_REGISTER_FILES` /
+    /// `IORING_REGISTER_BUFFERS` (5.1), not at the backend's own 6.12 floor:
+    /// the resolver gates on the feature's true minimum.
     pub fn min_kernel(self) -> (u32, u32) {
         match self {
             UringFeature::CoopTaskrun => (5, 19),
@@ -155,6 +170,8 @@ impl UringFeature {
             UringFeature::DeferTaskrun => (6, 1),
             UringFeature::Sqpoll => (5, 1),
             UringFeature::MultishotRecv => (6, 0),
+            UringFeature::FixedFiles => (5, 1),
+            UringFeature::FixedBuffers => (5, 1),
             UringFeature::BufRing => (5, 19),
         }
     }
@@ -162,11 +179,19 @@ impl UringFeature {
     /// The `auto` default: only COOP_TASKRUN defaults on (2026-07-12
     /// decision row), everything else defaults off. Defaults MUST NOT
     /// change here — the knobs add freedom, not new defaults.
+    ///
+    /// The shard-local resource-registration features (multishot recv +
+    /// provided buffer ring, fixed files, fixed buffers) are implemented and
+    /// **opt-in**: their `auto` default stays off until a same-host A/B shows
+    /// they only improve (no regression), per the owner's 2026-11-06
+    /// directive. Promoting one is a one-line change here plus the recorded
+    /// evidence — the auto-degradation path that keeps "auto never fails
+    /// setup" true is already in place.
     pub fn default_on(self) -> bool {
         matches!(self, UringFeature::CoopTaskrun)
     }
 
-    /// Slot into the resolver's five-wide effective-flag array.
+    /// Slot into the resolver's seven-wide effective-flag array.
     fn knob_slot(self) -> Option<usize> {
         UringFeature::KNOBS.iter().position(|f| *f == self)
     }
@@ -181,6 +206,8 @@ fn concat_names(short: &'static str) -> &'static str {
         "SINGLE_ISSUER" => "MINISS_URING_SINGLE_ISSUER",
         "SQPOLL" => "MINISS_URING_SQPOLL",
         "MULTISHOT_RECV" => "MINISS_URING_MULTISHOT_RECV",
+        "FIXED_FILES" => "MINISS_URING_FIXED_FILES",
+        "FIXED_BUFFERS" => "MINISS_URING_FIXED_BUFFERS",
         _ => "MINISS_URING_BUF_RING",
     }
 }
@@ -310,6 +337,10 @@ pub enum ResolutionAction {
     /// Requested but redundant under another resolved flag (no rule
     /// encoded — the kernel enforces nothing here).
     Redundant,
+    /// Resolved on as a documented auto default, then degraded at
+    /// construction because the running kernel or the registration syscall
+    /// refused it. Only `auto` ever degrades; explicit `on` fails setup.
+    Degraded,
 }
 
 impl fmt::Display for Resolution {
@@ -347,6 +378,13 @@ impl fmt::Display for Resolution {
                     self.feature, on_off, self.detail
                 )
             }
+            ResolutionAction::Degraded => {
+                write!(
+                    f,
+                    "{}: auto -> off (degraded: {})",
+                    self.feature, self.detail
+                )
+            }
         }
     }
 }
@@ -363,6 +401,10 @@ pub struct ResolvedFlags {
     /// The provided buffer ring: promoted by [`UringFeature::MultishotRecv`]
     /// or requested through the legacy `MINISS_URING_BUF_RING` spelling.
     pub buf_ring: bool,
+    /// `IORING_REGISTER_FILES` fixed-file table + `IOSQE_FIXED_FILE`.
+    pub fixed_files: bool,
+    /// `IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED`.
+    pub fixed_buffers: bool,
     /// Every auto resolution, in the order it was decided.
     pub resolutions: Vec<Resolution>,
 }
@@ -371,13 +413,15 @@ impl fmt::Display for ResolvedFlags {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "COOP_TASKRUN={} DEFER_TASKRUN={} SINGLE_ISSUER={} SQPOLL={} MULTISHOT_RECV={} BUF_RING={}",
+            "COOP_TASKRUN={} DEFER_TASKRUN={} SINGLE_ISSUER={} SQPOLL={} MULTISHOT_RECV={} BUF_RING={} FIXED_FILES={} FIXED_BUFFERS={}",
             on_off(self.coop_taskrun),
             on_off(self.defer_taskrun),
             on_off(self.single_issuer),
             on_off(self.sqpoll),
             on_off(self.multishot_recv),
             on_off(self.buf_ring),
+            on_off(self.fixed_files),
+            on_off(self.fixed_buffers),
         )
     }
 }
@@ -511,7 +555,7 @@ fn render_requested(requested: &[(UringFeature, FeatureKnob)]) -> String {
         .join(", ")
 }
 
-/// A construction-time feature request: the five knobs plus the legacy
+/// A construction-time feature request: the seven knobs plus the legacy
 /// buffer-ring switch and the (already probed) running kernel release.
 ///
 /// Fields are public so embedders and tests can build requests
@@ -523,6 +567,10 @@ pub struct FeatureRequest {
     pub single_issuer: FeatureKnob,
     pub sqpoll: FeatureKnob,
     pub multishot_recv: FeatureKnob,
+    /// `IORING_REGISTER_FILES` fixed-file table (Linux 5.1+).
+    pub fixed_files: FeatureKnob,
+    /// `IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` (Linux 5.1+).
+    pub fixed_buffers: FeatureKnob,
     /// The legacy `MINISS_URING_BUF_RING` binary switch: registers the
     /// provided buffer ring without enabling multishot receive (exact
     /// pre-knob behavior).
@@ -580,12 +628,14 @@ impl FeatureRequest {
             single_issuer: knob(UringFeature::SingleIssuer),
             sqpoll: knob(UringFeature::Sqpoll),
             multishot_recv: knob(UringFeature::MultishotRecv),
+            fixed_files: knob(UringFeature::FixedFiles),
+            fixed_buffers: knob(UringFeature::FixedBuffers),
             legacy_buf_ring: legacy_buf_ring_from_env(),
             kernel_release: probe_kernel_release(),
         }
     }
 
-    /// All five knobs at `auto` (the runtime defaults) with the given
+    /// All seven knobs at `auto` (the runtime defaults) with the given
     /// legacy buffer-ring switch. Used by the explicit constructor path
     /// and handy in tests.
     pub fn all_auto(legacy_buf_ring: bool) -> Self {
@@ -595,6 +645,8 @@ impl FeatureRequest {
             single_issuer: FeatureKnob::Auto,
             sqpoll: FeatureKnob::Auto,
             multishot_recv: FeatureKnob::Auto,
+            fixed_files: FeatureKnob::Auto,
+            fixed_buffers: FeatureKnob::Auto,
             legacy_buf_ring,
             kernel_release: probe_kernel_release(),
         }
@@ -659,7 +711,7 @@ pub fn resolve_uring_flags(request: &FeatureRequest) -> Result<ResolvedFlags, Fe
     }
 
     // Step 2: auto expansion with recorded defaults.
-    let mut effective = [false; 5];
+    let mut effective = [false; 7];
     let mut resolutions: Vec<Resolution> = Vec::new();
     for (slot, feature) in UringFeature::KNOBS.iter().enumerate() {
         let knob = requested_feature_knob(&knobs, *feature);
@@ -787,6 +839,8 @@ pub fn resolve_uring_flags(request: &FeatureRequest) -> Result<ResolvedFlags, Fe
         sqpoll: effective[3],
         multishot_recv: effective[4],
         buf_ring,
+        fixed_files: effective[5],
+        fixed_buffers: effective[6],
         resolutions,
     })
 }
@@ -798,6 +852,8 @@ fn knob_list(request: &FeatureRequest) -> Vec<(UringFeature, FeatureKnob)> {
         (UringFeature::SingleIssuer, request.single_issuer),
         (UringFeature::Sqpoll, request.sqpoll),
         (UringFeature::MultishotRecv, request.multishot_recv),
+        (UringFeature::FixedFiles, request.fixed_files),
+        (UringFeature::FixedBuffers, request.fixed_buffers),
     ]
 }
 
@@ -848,6 +904,8 @@ pub fn note_uring_knobs_ignored_on(backend: &'static str) {
         "MINISS_URING_SINGLE_ISSUER",
         "MINISS_URING_SQPOLL",
         "MINISS_URING_MULTISHOT_RECV",
+        "MINISS_URING_FIXED_FILES",
+        "MINISS_URING_FIXED_BUFFERS",
         "MINISS_URING_BUF_RING",
         "MINISS_URING_NO_COOP_TASKRUN",
     ];
@@ -864,7 +922,8 @@ mod tests {
     use super::*;
 
     /// Build an all-explicit request from five booleans (bit order:
-    /// coop=1, defer=2, single=4, sqpoll=8, multishot=16).
+    /// coop=1, defer=2, single=4, sqpoll=8, multishot=16, fixed_files=32,
+    /// fixed_buffers=64).
     fn explicit_request(bits: u32) -> FeatureRequest {
         let knob = |on: bool| {
             if on {
@@ -879,6 +938,8 @@ mod tests {
             single_issuer: knob(bits & 4 != 0),
             sqpoll: knob(bits & 8 != 0),
             multishot_recv: knob(bits & 16 != 0),
+            fixed_files: knob(bits & 32 != 0),
+            fixed_buffers: knob(bits & 64 != 0),
             legacy_buf_ring: false,
             kernel_release: None,
         }
@@ -892,7 +953,7 @@ mod tests {
         }
     }
 
-    /// All five knobs at `auto`, no legacy buffer ring, no release probe —
+    /// All seven knobs at `auto`, no legacy buffer ring, no release probe —
     /// the base for targeted tests that override individual knobs.
     fn all_auto() -> FeatureRequest {
         FeatureRequest {
@@ -901,6 +962,8 @@ mod tests {
             single_issuer: FeatureKnob::Auto,
             sqpoll: FeatureKnob::Auto,
             multishot_recv: FeatureKnob::Auto,
+            fixed_files: FeatureKnob::Auto,
+            fixed_buffers: FeatureKnob::Auto,
             legacy_buf_ring: false,
             kernel_release: None,
         }
@@ -911,13 +974,17 @@ mod tests {
     /// table order (DEFER⊕COOP, DEFER⇒SINGLE_ISSUER, SQPOLL⊕DEFER,
     /// SQPOLL⊕COOP), fail-fast first match; DEFER on implies
     /// SINGLE_ISSUER on (it was either requested or the DEFER⇒SINGLE_ISSUER
-    /// check would have fired).
-    fn boolean_oracle(bits: u32) -> Result<[bool; 6], [UringFeature; 2]> {
+    /// check would have fired). The three resource-registration features
+    /// (multishot recv + buffer ring, fixed files, fixed buffers) carry no
+    /// pairwise kernel constraint and pass through unchanged.
+    fn boolean_oracle(bits: u32) -> Result<[bool; 8], [UringFeature; 2]> {
         let coop = bits & 1 != 0;
         let defer = bits & 2 != 0;
         let single = bits & 4 != 0;
         let sqpoll = bits & 8 != 0;
         let multishot = bits & 16 != 0;
+        let fixed_files = bits & 32 != 0;
+        let fixed_buffers = bits & 64 != 0;
         if coop && defer {
             Err([UringFeature::DeferTaskrun, UringFeature::CoopTaskrun])
         } else if defer && !single {
@@ -927,7 +994,16 @@ mod tests {
         } else if sqpoll && coop {
             Err([UringFeature::Sqpoll, UringFeature::CoopTaskrun])
         } else {
-            Ok([coop, defer, single || defer, sqpoll, multishot, multishot])
+            Ok([
+                coop,
+                defer,
+                single || defer,
+                sqpoll,
+                multishot,
+                multishot,
+                fixed_files,
+                fixed_buffers,
+            ])
         }
     }
 
@@ -938,29 +1014,32 @@ mod tests {
         }
     }
 
+    /// The eight effective flags in resolution order, for direct comparison
+    /// against an oracle.
+    fn flag_array(flags: &ResolvedFlags) -> [bool; 8] {
+        [
+            flags.coop_taskrun,
+            flags.defer_taskrun,
+            flags.single_issuer,
+            flags.sqpoll,
+            flags.multishot_recv,
+            flags.buf_ring,
+            flags.fixed_files,
+            flags.fixed_buffers,
+        ]
+    }
+
     #[test]
     fn boolean_constraint_table_is_exhaustive_2n() {
-        // Every combination of the five effective (explicit) flags against
-        // the pure kernel-constraint table: 2^5 = 32 cells, each asserted
+        // Every combination of the seven effective (explicit) flags against
+        // the pure kernel-constraint table: 2^7 = 128 cells, each asserted
         // against the independent oracle.
-        for bits in 0u32..32 {
+        for bits in 0u32..128 {
             let request = explicit_request(bits);
             let resolved = resolve_uring_flags(&request);
             match (resolved, boolean_oracle(bits)) {
                 (Ok(flags), Ok(expected)) => {
-                    assert_eq!(
-                        [
-                            flags.coop_taskrun,
-                            flags.defer_taskrun,
-                            flags.single_issuer,
-                            flags.sqpoll,
-                            flags.multishot_recv,
-                            flags.buf_ring,
-                        ],
-                        expected,
-                        "bits={bits} ({:b})",
-                        bits
-                    );
+                    assert_eq!(flag_array(&flags), expected, "bits={bits} ({bits:b})");
                     // All-explicit requests never produce default/drop/
                     // promotion records; only the redundancy note and the
                     // pair promotion can appear.
@@ -997,34 +1076,39 @@ mod tests {
 
     #[test]
     fn tri_state_matrix_is_systematic_3n() {
-        // The full 3^5 = 243 tri-state matrix. The oracle mirrors the
-        // documented semantics: auto expands to the defaults (COOP on,
-        // others off); a kernel-rejected pair with both sides explicit is
+        // The full 3^7 = 2187 tri-state matrix. The oracle mirrors the
+        // documented semantics: auto expands to the defaults (COOP on, every
+        // other knob — including the opt-in resource-registration features —
+        // off); a kernel-rejected pair with both sides explicit is
         // an error; the auto side of a violated pair yields (recorded);
         // DEFER promotes SINGLE_ISSUER unless SINGLE_ISSUER is explicitly
         // off; explicit multishot promotes the buffer ring. The release
         // probe is None here, so version gates are out of scope for this
         // sweep (covered by the targeted gate tests below).
-        for code in 0u32..243 {
+        for code in 0u32..2187 {
             let request = FeatureRequest {
                 coop_taskrun: tri_state_knob(code % 3),
                 defer_taskrun: tri_state_knob((code / 3) % 3),
                 single_issuer: tri_state_knob((code / 9) % 3),
                 sqpoll: tri_state_knob((code / 27) % 3),
                 multishot_recv: tri_state_knob((code / 81) % 3),
+                fixed_files: tri_state_knob((code / 243) % 3),
+                fixed_buffers: tri_state_knob((code / 729) % 3),
                 legacy_buf_ring: false,
                 kernel_release: None,
             };
-            let defaults = [true, false, false, false, false];
+            let defaults = [true, false, false, false, false, false, false];
             let knobs = [
                 request.coop_taskrun,
                 request.defer_taskrun,
                 request.single_issuer,
                 request.sqpoll,
                 request.multishot_recv,
+                request.fixed_files,
+                request.fixed_buffers,
             ];
-            let mut eff = [false; 5];
-            for slot in 0..5 {
+            let mut eff = [false; 7];
+            for slot in 0..7 {
                 eff[slot] = match knobs[slot] {
                     FeatureKnob::On => true,
                     FeatureKnob::Off => false,
@@ -1079,15 +1163,8 @@ mod tests {
             match (resolved, verdict) {
                 (Ok(flags), None) => {
                     assert_eq!(
-                        [
-                            flags.coop_taskrun,
-                            flags.defer_taskrun,
-                            flags.single_issuer,
-                            flags.sqpoll,
-                            flags.multishot_recv,
-                            flags.buf_ring,
-                        ],
-                        [eff[0], eff[1], eff[2], eff[3], eff[4], buf_ring],
+                        flag_array(&flags),
+                        [eff[0], eff[1], eff[2], eff[3], eff[4], buf_ring, eff[5], eff[6]],
                         "code={code} ({code:b}, knobs {:?})",
                         knobs
                     );
@@ -1200,6 +1277,8 @@ mod tests {
                 single_issuer: knob(UringFeature::SingleIssuer),
                 sqpoll: knob(UringFeature::Sqpoll),
                 multishot_recv: knob(UringFeature::MultishotRecv),
+                fixed_files: knob(UringFeature::FixedFiles),
+                fixed_buffers: knob(UringFeature::FixedBuffers),
                 legacy_buf_ring: false,
                 kernel_release: release,
             }
@@ -1239,6 +1318,27 @@ mod tests {
                 }
                 other => panic!("expected Unsupported for {feature}, got {other:?}"),
             }
+        }
+        // FIXED_FILES/FIXED_BUFFERS=on at exactly 5.1 pass (their registration
+        // floor); on 5.0 they are loud. The gates use each feature's true
+        // minimum, not the io_uring backend's own 6.12 build floor.
+        for feature in [UringFeature::FixedFiles, UringFeature::FixedBuffers] {
+            assert!(
+                resolve_uring_flags(&request_on(feature, Some((5, 1)))).is_ok(),
+                "{feature}=on at 5.1 must pass its own gate"
+            );
+            let error = resolve_uring_flags(&request_on(feature, Some((5, 0))))
+                .expect_err("explicit on below 5.1 is loud");
+            assert!(
+                matches!(
+                    error.kind,
+                    FeatureErrorKind::Unsupported {
+                        feature: flagged,
+                        ..
+                    } if flagged == feature
+                ),
+                "{feature}=on below 5.1 must report Unsupported for itself"
+            );
         }
         // SQPOLL=on on 5.19 passes its 5.1 gate; on 5.0 it is loud.
         assert!(resolve_uring_flags(&request_on(UringFeature::Sqpoll, Some((5, 19)))).is_ok());
@@ -1359,8 +1459,12 @@ mod tests {
         assert_eq!(paired.action, ResolutionAction::Paired);
         assert!(paired.detail.contains("REQ_F_BUFFER_SELECT"));
         // Legacy buf_ring alone stays alone: no multishot, no pair record.
+        // Multishot recv is pinned off so the check exercises the legacy
+        // switch in isolation; its auto default is off too (opt-in), but the
+        // explicit off keeps the intent independent of that default.
         let resolved = resolve_uring_flags(&FeatureRequest {
             legacy_buf_ring: true,
+            multishot_recv: FeatureKnob::Off,
             ..all_auto()
         })
         .expect("legacy buf_ring is honored");
@@ -1424,9 +1528,13 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_unchanged_by_the_knobs() {
-        // No knobs set: COOP auto -> on (the 2026-07-12 default), everything
-        // else auto -> off. The knobs add freedom, not new defaults.
+    fn auto_defaults_are_coop_only_until_an_ab_promotes_the_rest() {
+        // No knobs set: COOP_TASKRUN (2026-07-12) auto -> on; every other
+        // knob — including the implemented-but-opt-in resource-registration
+        // features (multishot recv + provided buffer ring, fixed files,
+        // fixed buffers) — auto -> off until a same-host A/B proves they only
+        // improve (owner directive 2026-11-06). Every auto default is
+        // recorded, and the default set carries no pair promotion.
         let resolved =
             resolve_uring_flags(&FeatureRequest::all_auto(false)).expect("defaults never conflict");
         assert!(resolved.coop_taskrun);
@@ -1435,14 +1543,80 @@ mod tests {
         assert!(!resolved.sqpoll);
         assert!(!resolved.multishot_recv);
         assert!(!resolved.buf_ring);
+        assert!(!resolved.fixed_files);
+        assert!(!resolved.fixed_buffers);
         let defaulted: Vec<_> = resolved
             .resolutions
             .iter()
             .filter(|resolution| resolution.action == ResolutionAction::Defaulted)
             .collect();
-        assert_eq!(defaulted.len(), 5, "every auto default is recorded");
+        assert_eq!(defaulted.len(), 7, "every auto default is recorded");
         assert!(defaulted
             .iter()
             .all(|resolution| resolution.to == resolution.feature.default_on()));
+        assert!(resolved
+            .resolutions
+            .iter()
+            .all(|resolution| resolution.action != ResolutionAction::Paired));
+    }
+
+    #[test]
+    fn resource_registration_features_are_opt_in_and_constraint_free() {
+        // Explicit off is also the default: the resource-registration
+        // features never resolve on by themselves, never promote the pair and
+        // never appear in the constraint table.
+        let resolved = resolve_uring_flags(&FeatureRequest {
+            multishot_recv: FeatureKnob::Off,
+            fixed_files: FeatureKnob::Off,
+            fixed_buffers: FeatureKnob::Off,
+            ..all_auto()
+        })
+        .expect("explicit off never conflicts");
+        assert!(!resolved.multishot_recv);
+        assert!(!resolved.buf_ring);
+        assert!(!resolved.fixed_files);
+        assert!(!resolved.fixed_buffers);
+        assert!(
+            resolved
+                .resolutions
+                .iter()
+                .all(|resolution| resolution.action != ResolutionAction::Paired),
+            "off multishot must not promote the ring: {:?}",
+            resolved.resolutions
+        );
+
+        // Explicit on resolves on, in any combination with the setup flags:
+        // there is no kernel-level pairwise constraint between them.
+        let both = resolve_uring_flags(&FeatureRequest {
+            fixed_files: FeatureKnob::On,
+            fixed_buffers: FeatureKnob::On,
+            sqpoll: FeatureKnob::On,
+            ..all_auto()
+        })
+        .expect("no constraint row involves FIXED_FILES/FIXED_BUFFERS");
+        assert!(both.fixed_files);
+        assert!(both.fixed_buffers);
+        assert!(both.sqpoll);
+        assert!(
+            both.resolutions.iter().all(|resolution| {
+                resolution.feature != UringFeature::FixedFiles
+                    && resolution.feature != UringFeature::FixedBuffers
+            }),
+            "explicit on needs no resolution record: {:?}",
+            both.resolutions
+        );
+
+        // Degraded only ever describes an auto resolution; the Display keeps
+        // the "auto -> off" spelling of the other fallbacks.
+        let downgraded = Resolution {
+            feature: UringFeature::FixedBuffers,
+            to: false,
+            action: ResolutionAction::Degraded,
+            detail: "register_buffers failed".to_string(),
+        };
+        let rendered = downgraded.to_string();
+        assert!(rendered.contains("FIXED_BUFFERS"), "{rendered}");
+        assert!(rendered.contains("auto -> off"), "{rendered}");
+        assert!(rendered.contains("register_buffers failed"), "{rendered}");
     }
 }

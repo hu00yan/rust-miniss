@@ -19,6 +19,8 @@ const KNOB_VARS: &[&str] = &[
     "MINISS_URING_SINGLE_ISSUER",
     "MINISS_URING_SQPOLL",
     "MINISS_URING_MULTISHOT_RECV",
+    "MINISS_URING_FIXED_FILES",
+    "MINISS_URING_FIXED_BUFFERS",
     "MINISS_URING_BUF_RING",
     "MINISS_URING_NO_COOP_TASKRUN",
 ];
@@ -46,13 +48,17 @@ fn env_knob_matrix_legacy_mapping_and_backend_inertness() {
     clear_knob_env();
 
     // No knobs set: every knob is auto, the legacy buffer-ring switch is
-    // off. The documented defaults must be unchanged.
+    // off. COOP_TASKRUN auto -> on; every other knob — including the
+    // implemented-but-opt-in resource-registration features — auto -> off
+    // (promotion needs a same-host A/B, owner directive 2026-11-06).
     let request = FeatureRequest::from_env();
     assert_eq!(request.coop_taskrun, FeatureKnob::Auto);
     assert_eq!(request.defer_taskrun, FeatureKnob::Auto);
     assert_eq!(request.single_issuer, FeatureKnob::Auto);
     assert_eq!(request.sqpoll, FeatureKnob::Auto);
     assert_eq!(request.multishot_recv, FeatureKnob::Auto);
+    assert_eq!(request.fixed_files, FeatureKnob::Auto);
+    assert_eq!(request.fixed_buffers, FeatureKnob::Auto);
     assert!(!request.legacy_buf_ring);
     let resolved = resolve_uring_flags(&request).expect("defaults never conflict");
     assert!(resolved.coop_taskrun);
@@ -61,6 +67,8 @@ fn env_knob_matrix_legacy_mapping_and_backend_inertness() {
     assert!(!resolved.sqpoll);
     assert!(!resolved.multishot_recv);
     assert!(!resolved.buf_ring);
+    assert!(!resolved.fixed_files);
+    assert!(!resolved.fixed_buffers);
 
     // New spellings.
     for (raw, expected) in [
@@ -83,6 +91,8 @@ fn env_knob_matrix_legacy_mapping_and_backend_inertness() {
         "MINISS_URING_SINGLE_ISSUER",
         "MINISS_URING_SQPOLL",
         "MINISS_URING_MULTISHOT_RECV",
+        "MINISS_URING_FIXED_FILES",
+        "MINISS_URING_FIXED_BUFFERS",
     ] {
         set_knob_env(var, "1");
         let request = FeatureRequest::from_env();
@@ -124,11 +134,15 @@ fn env_knob_matrix_legacy_mapping_and_backend_inertness() {
 
     // Legacy buffer-ring switch: 1/on register the ring alone (no
     // multishot), 0/off/auto do not, and the value flows into the resolved
-    // flags without enabling multishot.
+    // flags without enabling multishot. Multishot recv is pinned off for this
+    // section so the legacy switch is exercised in isolation; it is opt-in
+    // anyway, but the explicit off keeps the check independent of the default.
+    set_knob_env("MINISS_URING_MULTISHOT_RECV", "off");
     for (raw, registered) in [("1", true), ("on", true), ("0", false), ("off", false)] {
         set_knob_env("MINISS_URING_BUF_RING", raw);
         let request = FeatureRequest::from_env();
         assert_eq!(request.legacy_buf_ring, registered, "BUF_RING={raw}");
+        assert_eq!(request.multishot_recv, FeatureKnob::Off);
         let resolved = resolve_uring_flags(&request).expect("legacy buf_ring never conflicts");
         assert_eq!(resolved.buf_ring, registered, "BUF_RING={raw}");
         assert!(
@@ -136,7 +150,9 @@ fn env_knob_matrix_legacy_mapping_and_backend_inertness() {
             "BUF_RING={raw} must not enable multishot"
         );
         clear_knob_env();
+        set_knob_env("MINISS_URING_MULTISHOT_RECV", "off");
     }
+    clear_knob_env();
 
     // Empty values are treated as unset (the MINISS_IO_BACKEND convention);
     // the legacy binary spelling `=1` still engages the feature.
@@ -184,13 +200,15 @@ fn env_knob_matrix_legacy_mapping_and_backend_inertness() {
     clear_knob_env();
 }
 
-/// Read one of the four same-name knob fields for the legacy-value loop.
+/// Read one of the same-name knob fields for the legacy-value loop.
 fn knob_for(request: &FeatureRequest, var: &str) -> FeatureKnob {
     match var {
         "MINISS_URING_DEFER_TASKRUN" => request.defer_taskrun,
         "MINISS_URING_SINGLE_ISSUER" => request.single_issuer,
         "MINISS_URING_SQPOLL" => request.sqpoll,
         "MINISS_URING_MULTISHOT_RECV" => request.multishot_recv,
+        "MINISS_URING_FIXED_FILES" => request.fixed_files,
+        "MINISS_URING_FIXED_BUFFERS" => request.fixed_buffers,
         other => panic!("unexpected var {other}"),
     }
 }

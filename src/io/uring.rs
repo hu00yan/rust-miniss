@@ -4,8 +4,11 @@
 
 use crate::buffer::Buffer;
 use crate::io::buf_ring::BufRing;
+use crate::io::fixed_buf::{FixedBufHandle, FixedBufferPool};
+use crate::io::fixed_file::{FixedFileHandle, FixedFileTable};
 use crate::io::uring_features::{
-    legacy_buf_ring_from_env, resolve_uring_flags, FeatureKnob, FeatureRequest, ResolvedFlags,
+    legacy_buf_ring_from_env, resolve_uring_flags, FeatureKnob, FeatureRequest, Resolution,
+    ResolutionAction, ResolvedFlags, UringFeature,
 };
 use crate::io::{
     CompletionKind, DescriptorLease, IoError, IoProvider, IoToken, Op, MULTISHOT_ARM_TERMINATED,
@@ -182,6 +185,10 @@ enum PendingOp {
     Close,
     ReadFile {
         buf: Buffer,
+        /// When the read was served by `READ_FIXED`, the registered pool
+        /// region the kernel filled. The terminal decoder copies it into
+        /// `buf` before returning. `None` for an ordinary `READ`.
+        fixed_src: Option<FixedReadSource>,
     },
     WriteFile {
         data: Buffer,
@@ -193,6 +200,16 @@ enum PendingOp {
     /// the shared decoder copies the payload out at drain time. The slot
     /// stays occupied from arming until the terminal CQE.
     RecvMultishot,
+}
+
+/// Registered fixed-buffer region a `READ_FIXED` filled, held until the
+/// terminal decoder copies it into the caller's [`Buffer`]. The pool owns the
+/// bytes for the backend's lifetime, so the pointer stays valid until the
+/// completion is decoded.
+#[derive(Debug, Clone, Copy)]
+struct FixedReadSource {
+    ptr: *const u8,
+    len: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -251,10 +268,274 @@ fn queue_accept_completion(
 
 const SOCKET_SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
 
-fn socket_send_entry(fd: RawFd, data: *const u8, len: usize) -> io_uring::squeue::Entry {
-    opcode::Send::new(types::Fd(fd), data, len as u32)
-        .flags(SOCKET_SEND_FLAGS)
-        .build()
+/// The descriptor an SQE will address: either the process fd (`types::Fd`) or a
+/// registered-file table index (`types::Fixed`, which also sets
+/// `IOSQE_FIXED_FILE`).
+///
+/// Every constructor that takes a [`FileTarget`] branches here exactly once, so
+/// the fixed-file path and the normal fd path can never drift in their other
+/// SQE fields (offset, flags, buffer length). `Fixed` still carries the raw fd
+/// because the socket-classification probe is a real `getsockopt(2)` against
+/// the process fd table.
+///
+/// When the fixed-file feature is off (the `auto` default), every submission is
+/// `Normal` and the emitted SQE is exactly the pre-feature one.
+#[derive(Debug, Clone, Copy)]
+enum FileTarget {
+    Normal(RawFd),
+    Fixed { index: u32, fd: RawFd },
+}
+
+impl FileTarget {
+    #[inline]
+    fn raw_fd(self) -> RawFd {
+        match self {
+            FileTarget::Normal(fd) => fd,
+            FileTarget::Fixed { fd, .. } => fd,
+        }
+    }
+
+    #[inline]
+    fn read(self, ptr: *mut u8, len: u32, offset: u64) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Read::new(types::Fd(fd), ptr, len)
+                .offset(offset)
+                .build(),
+            FileTarget::Fixed { index, .. } => opcode::Read::new(types::Fixed(index), ptr, len)
+                .offset(offset)
+                .build(),
+        }
+    }
+
+    /// File-style write (explicit offset, no `MSG_NOSIGNAL`).
+    #[inline]
+    fn write(self, ptr: *const u8, len: u32, offset: u64) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Write::new(types::Fd(fd), ptr, len)
+                .offset(offset)
+                .build(),
+            FileTarget::Fixed { index, .. } => opcode::Write::new(types::Fixed(index), ptr, len)
+                .offset(offset)
+                .build(),
+        }
+    }
+
+    /// Socket-style send (`MSG_NOSIGNAL`, no offset).
+    #[inline]
+    fn socket_send(self, ptr: *const u8, len: usize) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Send::new(types::Fd(fd), ptr, len as u32)
+                .flags(SOCKET_SEND_FLAGS)
+                .build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::Send::new(types::Fixed(index), ptr, len as u32)
+                    .flags(SOCKET_SEND_FLAGS)
+                    .build()
+            }
+        }
+    }
+
+    #[inline]
+    fn recv(self, ptr: *mut u8, len: u32) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Recv::new(types::Fd(fd), ptr, len).flags(0).build(),
+            FileTarget::Fixed { index, .. } => opcode::Recv::new(types::Fixed(index), ptr, len)
+                .flags(0)
+                .build(),
+        }
+    }
+
+    #[inline]
+    fn fsync(self, datasync: bool) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => {
+                let entry = opcode::Fsync::new(types::Fd(fd));
+                if datasync {
+                    entry.flags(types::FsyncFlags::DATASYNC).build()
+                } else {
+                    entry.build()
+                }
+            }
+            FileTarget::Fixed { index, .. } => {
+                let entry = opcode::Fsync::new(types::Fixed(index));
+                if datasync {
+                    entry.flags(types::FsyncFlags::DATASYNC).build()
+                } else {
+                    entry.build()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn close(self) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Close::new(types::Fd(fd)).build(),
+            FileTarget::Fixed { index, .. } => opcode::Close::new(types::Fixed(index)).build(),
+        }
+    }
+
+    #[inline]
+    fn readv(self, iovecs: *const libc::iovec, count: u32) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Readv::new(types::Fd(fd), iovecs, count).build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::Readv::new(types::Fixed(index), iovecs, count).build()
+            }
+        }
+    }
+
+    #[inline]
+    fn connect(
+        self,
+        addr: *const libc::sockaddr,
+        addr_len: libc::socklen_t,
+    ) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Connect::new(types::Fd(fd), addr, addr_len).build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::Connect::new(types::Fixed(index), addr, addr_len).build()
+            }
+        }
+    }
+
+    #[inline]
+    fn poll_add(self, events: u32, multishot: bool) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => {
+                let entry = opcode::PollAdd::new(types::Fd(fd), events);
+                if multishot {
+                    entry.multi(true).build()
+                } else {
+                    entry.build()
+                }
+            }
+            FileTarget::Fixed { index, .. } => {
+                let entry = opcode::PollAdd::new(types::Fixed(index), events);
+                if multishot {
+                    entry.multi(true).build()
+                } else {
+                    entry.build()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn recv_multi(self, buf_group: u16) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::RecvMulti::new(types::Fd(fd), buf_group).build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::RecvMulti::new(types::Fixed(index), buf_group).build()
+            }
+        }
+    }
+
+    #[inline]
+    fn recv_msg(self, msg: *mut libc::msghdr) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::RecvMsg::new(types::Fd(fd), msg).build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::RecvMsg::new(types::Fixed(index), msg).build()
+            }
+        }
+    }
+
+    #[inline]
+    fn send_msg(self, msg: *mut libc::msghdr) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::SendMsg::new(types::Fd(fd), msg).build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::SendMsg::new(types::Fixed(index), msg).build()
+            }
+        }
+    }
+
+    #[inline]
+    fn accept_multi(self, flags: i32) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::AcceptMulti::new(types::Fd(fd)).flags(flags).build(),
+            FileTarget::Fixed { index, .. } => opcode::AcceptMulti::new(types::Fixed(index))
+                .flags(flags)
+                .build(),
+        }
+    }
+
+    #[inline]
+    fn accept(
+        self,
+        addr: *mut libc::sockaddr,
+        addr_len: *mut libc::socklen_t,
+        flags: i32,
+    ) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Accept::new(types::Fd(fd), addr, addr_len)
+                .flags(flags)
+                .build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::Accept::new(types::Fixed(index), addr, addr_len)
+                    .flags(flags)
+                    .build()
+            }
+        }
+    }
+
+    /// Zero-copy send on a socket descriptor (`IORING_OP_SEND_ZC`).
+    #[inline]
+    fn send_zc(self, ptr: *const u8, len: usize) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::SendZc::new(types::Fd(fd), ptr, len as u32)
+                .flags(SOCKET_SEND_FLAGS)
+                .build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::SendZc::new(types::Fixed(index), ptr, len as u32)
+                    .flags(SOCKET_SEND_FLAGS)
+                    .build()
+            }
+        }
+    }
+
+    /// Read into a registered fixed buffer by index (`READ_FIXED`).
+    #[inline]
+    fn read_fixed(
+        self,
+        ptr: *mut u8,
+        len: u32,
+        offset: u64,
+        buf_index: u16,
+    ) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::ReadFixed::new(types::Fd(fd), ptr, len, buf_index)
+                .offset(offset)
+                .build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::ReadFixed::new(types::Fixed(index), ptr, len, buf_index)
+                    .offset(offset)
+                    .build()
+            }
+        }
+    }
+
+    /// Write from a registered fixed buffer by index (`WRITE_FIXED`).
+    #[inline]
+    fn write_fixed(
+        self,
+        ptr: *const u8,
+        len: u32,
+        offset: u64,
+        buf_index: u16,
+    ) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::WriteFixed::new(types::Fd(fd), ptr, len, buf_index)
+                .offset(offset)
+                .build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::WriteFixed::new(types::Fixed(index), ptr, len, buf_index)
+                    .offset(offset)
+                    .build()
+            }
+        }
+    }
 }
 
 /// `Some(true)` = socket, `Some(false)` = confirmed non-socket (ENOTSOCK),
@@ -292,10 +573,11 @@ fn probe_socket_class(fd: RawFd) -> Option<bool> {
 /// no identity that outlives the operation.
 fn write_entry_for_descriptor(
     lease: Option<&DescriptorLease>,
-    fd: RawFd,
+    target: FileTarget,
     data: *const u8,
     len: usize,
 ) -> io_uring::squeue::Entry {
+    let fd = target.raw_fd();
     let is_socket = match lease {
         Some(lease) => match lease.socket_class() {
             Some(class) => class,
@@ -310,9 +592,9 @@ fn write_entry_for_descriptor(
         None => probe_socket_class(fd).unwrap_or(true),
     };
     if is_socket {
-        socket_send_entry(fd, data, len)
+        target.socket_send(data, len)
     } else {
-        opcode::Write::new(types::Fd(fd), data, len as u32).build()
+        target.write(data, len as u32, 0)
     }
 }
 
@@ -341,10 +623,35 @@ fn kernel_supports_send_zc() -> bool {
     kernel_version_at_least(6, 0)
 }
 
+/// Record a construction-time auto fallback: the feature resolved on as a
+/// documented default, then the kernel or the registration syscall refused it.
+/// Explicit `on` never reaches here (it fails setup instead). The `Defaulted`
+/// record is replaced by a `Degraded` one so the surfaced resolution list
+/// matches the flags the ring actually got.
+fn record_degradation(resolved: &mut ResolvedFlags, feature: UringFeature, detail: String) {
+    resolved.resolutions.retain(|resolution| {
+        !(resolution.feature == feature && resolution.action == ResolutionAction::Defaulted)
+    });
+    let resolution = Resolution {
+        feature,
+        to: false,
+        action: ResolutionAction::Degraded,
+        detail,
+    };
+    tracing::warn!("io_uring feature resolution: {resolution}");
+    resolved.resolutions.push(resolution);
+}
+
 /// Default number of buffers in the provided buffer ring.
 const DEFAULT_BUF_RING_COUNT: u16 = 256;
 /// Default per-buffer size in the provided buffer ring.
 const DEFAULT_BUF_RING_SIZE: usize = 4096;
+/// Default capacity of the shard-local registered-file table.
+const DEFAULT_FIXED_FILES_MAX: u32 = 1024;
+/// Default number of buffers in the registered fixed-buffer pool.
+const DEFAULT_FIXED_BUF_COUNT: u16 = 128;
+/// Default per-buffer size in the registered fixed-buffer pool.
+const DEFAULT_FIXED_BUF_SIZE: usize = 4096;
 
 /// Explicit feature switches for the io_uring backend (programmatic API).
 ///
@@ -371,6 +678,21 @@ pub struct UringOptions {
     /// arms. Inseparable from the provided buffer ring: the resolver
     /// promotes the ring whenever this is on.
     pub multishot_recv: bool,
+    /// Register one shard-local fixed-file table (`IORING_REGISTER_FILES`)
+    /// and submit `IOSQE_FIXED_FILE` for descriptors that arrive through a
+    /// persistent [`DescriptorLease`]. `false` leaves the resolver on its
+    /// `auto` default (off — the feature is opt-in).
+    pub fixed_files: bool,
+    /// Capacity of the fixed-file table. Ignored when `fixed_files` is off.
+    pub fixed_files_max: u32,
+    /// Register one shard-local fixed-buffer pool and use
+    /// `READ_FIXED`/`WRITE_FIXED` on the file-I/O path. `false` leaves the
+    /// resolver on its `auto` default (off — the feature is opt-in).
+    pub fixed_buffers: bool,
+    /// Buffers in the fixed-buffer pool.
+    pub fixed_buf_count: u16,
+    /// Bytes per buffer in the fixed-buffer pool.
+    pub fixed_buf_size: usize,
 }
 
 impl Default for UringOptions {
@@ -380,6 +702,11 @@ impl Default for UringOptions {
             buf_ring_count: DEFAULT_BUF_RING_COUNT,
             buf_ring_size: DEFAULT_BUF_RING_SIZE,
             multishot_recv: false,
+            fixed_files: false,
+            fixed_files_max: DEFAULT_FIXED_FILES_MAX,
+            fixed_buffers: false,
+            fixed_buf_count: DEFAULT_FIXED_BUF_COUNT,
+            fixed_buf_size: DEFAULT_FIXED_BUF_SIZE,
         }
     }
 }
@@ -410,6 +737,27 @@ impl UringOptions {
                 }
             }
         }
+        if let Ok(max) = std::env::var("MINISS_URING_FIXED_FILES_MAX") {
+            if let Ok(max) = max.parse::<u32>() {
+                if max > 0 {
+                    options.fixed_files_max = max;
+                }
+            }
+        }
+        if let Ok(count) = std::env::var("MINISS_URING_FIXED_BUF_COUNT") {
+            if let Ok(count) = count.parse::<u16>() {
+                if count > 0 {
+                    options.fixed_buf_count = count;
+                }
+            }
+        }
+        if let Ok(size) = std::env::var("MINISS_URING_FIXED_BUF_SIZE") {
+            if let Ok(size) = size.parse::<usize>() {
+                if size > 0 {
+                    options.fixed_buf_size = size;
+                }
+            }
+        }
         options
     }
 }
@@ -430,6 +778,16 @@ impl FeatureRequest {
             } else {
                 FeatureKnob::Auto
             },
+            fixed_files: if options.fixed_files {
+                FeatureKnob::On
+            } else {
+                FeatureKnob::Auto
+            },
+            fixed_buffers: if options.fixed_buffers {
+                FeatureKnob::On
+            } else {
+                FeatureKnob::Auto
+            },
             legacy_buf_ring: options.buf_ring,
             kernel_release: crate::io::uring_features::probe_kernel_release(),
         }
@@ -442,6 +800,18 @@ pub struct UringBackend {
     /// Provided buffer ring for multishot receive (group id 1). Declared
     /// before `ring` so teardown unregisters against a live ring fd.
     buf_ring: Option<BufRing>,
+    /// Shard-local registered-file table (`IORING_REGISTER_FILES`). `Some`
+    /// only when the resolver enabled the feature and the table registered.
+    fixed_files: UnsafeCell<Option<FixedFileTable>>,
+    /// Shard-local fixed-buffer pool (`IORING_REGISTER_BUFFERS`).
+    fixed_buffers: UnsafeCell<Option<FixedBufferPool>>,
+    /// Fixed-file slot held by each slab slot's operation, indexed like
+    /// `descriptor_leases`. Released exactly once at terminal completion by
+    /// [`UringBackend::release_descriptor_lease`].
+    fixed_file_handles: UnsafeCell<Vec<Option<FixedFileHandle>>>,
+    /// Fixed-buffer lease held by each slab slot's operation, released by the
+    /// same terminal hook.
+    fixed_buf_handles: UnsafeCell<Vec<Option<FixedBufHandle>>>,
     /// Whether long-lived multishot receive arms are admitted and served.
     /// True only when an option requested it AND a buffer ring registered
     /// AND the kernel release supports `IORING_RECV_MULTISHOT`.
@@ -566,6 +936,188 @@ impl UringBackend {
                 self.ledger.lease_released();
             }
         }
+        // Return the operation's fixed-file reference, if any. Taking the
+        // `Option` makes this idempotent: every terminal path funnels through
+        // here, and only the first reaches the table.
+        // SAFETY: `fixed_file_handles` is shard-local; owner thread only.
+        let fixed_file_handles = unsafe { &mut *self.fixed_file_handles.get() };
+        if let Some(slot) = fixed_file_handles.get_mut(idx) {
+            if let Some(handle) = slot.take() {
+                // SAFETY: the fixed-file table is shard-local; owner thread.
+                if let Some(table) = (unsafe { &mut *self.fixed_files.get() }).as_mut() {
+                    if !table.release(handle) {
+                        debug_assert!(false, "fixed-file handle released twice or stale");
+                    }
+                }
+            }
+        }
+        // Return the operation's fixed-buffer lease, if any. `release` only
+        // returns the index to the free list; the buffer's bytes stay intact,
+        // so the terminal decoder (which runs immediately after this hook on
+        // the same owner thread) can still copy a `READ_FIXED` result out.
+        // SAFETY: `fixed_buf_handles` is shard-local; owner thread only.
+        let fixed_buf_handles = unsafe { &mut *self.fixed_buf_handles.get() };
+        if let Some(slot) = fixed_buf_handles.get_mut(idx) {
+            if let Some(handle) = slot.take() {
+                // SAFETY: the fixed-buffer pool is shard-local; owner thread.
+                if let Some(pool) = (unsafe { &mut *self.fixed_buffers.get() }).as_mut() {
+                    let _ = pool.release(handle);
+                }
+            }
+        }
+    }
+
+    /// Whether the fixed-file table was successfully registered.
+    #[inline]
+    fn fixed_files_active(&self) -> bool {
+        // SAFETY: shard-local table; owner thread read.
+        unsafe { &*self.fixed_files.get() }.is_some()
+    }
+
+    /// Resolve the registered-file slot for a persistent lease, installing the
+    /// fd on first sight (and evicting one idle registration when the table is
+    /// full). Returns `None` to fall back to the normal fd path.
+    fn acquire_fixed_file(
+        &self,
+        ring: &IoUring,
+        lease: &DescriptorLease,
+    ) -> Option<FixedFileHandle> {
+        let fd = lease.as_raw_fd();
+        // SAFETY: the fixed-file table is shard-local; submit runs on the
+        // owning runtime thread.
+        let table = (unsafe { &mut *self.fixed_files.get() }).as_mut()?;
+        if let Some(handle) = table.acquire_existing(fd) {
+            return Some(handle);
+        }
+        // Table full: retire one idle registration so a new fd can take it.
+        // A live (referenced) slot is never retired, so no in-flight SQE can
+        // observe its index re-pointed.
+        if table.occupied() >= table.capacity() as usize {
+            if let Some(evicted) = table.evict_idle() {
+                // Clear the kernel entry before releasing the file reference.
+                let _ = ring
+                    .submitter()
+                    .register_files_update(evicted.index, &[-1 as RawFd]);
+                drop(evicted.owned);
+            }
+        }
+        let owned = lease.shared_owned_fd()?;
+        let handle = table.insert(fd, owned)?;
+        match ring.submitter().register_files_update(handle.index, &[fd]) {
+            // The kernel reports how many entries it actually installed; a
+            // short update must not be treated as success, because the slot
+            // would then claim an fd the fixed-file table did not install.
+            Ok(1) => Some(handle),
+            Ok(updated) => {
+                let _ = table.rollback_insert(handle);
+                tracing::debug!(
+                    "io_uring fixed-file registration updated {updated} entries for fd {fd}; \
+                     falling back to the normal descriptor path"
+                );
+                None
+            }
+            Err(error) => {
+                // Registration failed: undo the table slot so the index is
+                // reusable, and fall back to the normal fd path.
+                let _ = table.rollback_insert(handle);
+                tracing::debug!(
+                    "io_uring fixed-file registration refused (fd {fd}): {error}; \
+                     falling back to the normal descriptor path"
+                );
+                None
+            }
+        }
+    }
+
+    /// Retire any fixed-file registration for `fd` before a normal close: the
+    /// kernel table entry is cleared first, then the `Arc` that kept the fd
+    /// number allocated is released.
+    ///
+    /// `fd` is the *operation's* descriptor, i.e. the lease's fd. That is the
+    /// registered identity only for a caller-provided lease
+    /// (`submit_with_descriptor`); a plain `submit` gives every operation a
+    /// fresh `dup`, so it keys a different number and retires nothing — the
+    /// registration then waits for idle eviction under table pressure, which
+    /// is the bounded cache's documented disposal path.
+    ///
+    /// A registration that still has in-flight references is left alone: a
+    /// live slot may never be re-pointed, and closing a descriptor with I/O in
+    /// flight is a caller error that the normal close still completes.
+    fn forget_fixed_file(&self, ring: &IoUring, fd: RawFd) {
+        // SAFETY: the fixed-file table is shard-local; owner thread.
+        let Some(table) = (unsafe { &mut *self.fixed_files.get() }).as_mut() else {
+            return;
+        };
+        if let Some(evicted) = table.evict_fd(fd) {
+            let _ = ring
+                .submitter()
+                .register_files_update(evicted.index, &[-1 as RawFd]);
+            drop(evicted.owned);
+        }
+    }
+
+    /// Return fixed-file/fixed-buffer references that were acquired for an
+    /// operation that never reached the pending-ops slab. `release_descriptor_lease`
+    /// is the only other release path, and it cannot see a slot that does not
+    /// exist yet, so **every** early return between acquisition and slab insert
+    /// must call this or the slot stays referenced forever (and therefore can
+    /// never be evicted).
+    fn release_unslabbed_fixed_leases(
+        &self,
+        fixed_file: Option<FixedFileHandle>,
+        fixed_buf: Option<FixedBufHandle>,
+    ) {
+        if let Some(handle) = fixed_file {
+            // SAFETY: shard-local table; submit runs on the owner thread.
+            if let Some(table) = (unsafe { &mut *self.fixed_files.get() }).as_mut() {
+                let _ = table.release(handle);
+            }
+        }
+        if let Some(handle) = fixed_buf {
+            // SAFETY: shard-local pool; submit runs on the owner thread.
+            if let Some(pool) = (unsafe { &mut *self.fixed_buffers.get() }).as_mut() {
+                let _ = pool.release(handle);
+            }
+        }
+    }
+
+    /// Lease a registered fixed buffer for a `READ_FIXED` of `len` bytes.
+    /// Returns `(handle, region, capacity)` or `None` when the pool is off,
+    /// every index is in flight, or `len` does not fit.
+    fn acquire_fixed_read_buffer(&self, len: usize) -> Option<(FixedBufHandle, *mut u8, usize)> {
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: the fixed-buffer pool is shard-local; owner thread only.
+        let pool = (unsafe { &mut *self.fixed_buffers.get() }).as_mut()?;
+        if len > pool.buf_size() {
+            return None;
+        }
+        let handle = pool.acquire()?;
+        let (ptr, capacity) = pool.region(handle.index)?;
+        Some((handle, ptr, capacity))
+    }
+
+    /// Lease a registered fixed buffer for a `WRITE_FIXED`, copying `data` into
+    /// it. Returns `None` to fall back to an ordinary `WRITE`.
+    fn acquire_fixed_write_buffer(&self, data: &[u8]) -> Option<(FixedBufHandle, *mut u8, usize)> {
+        if data.is_empty() {
+            return None;
+        }
+        // SAFETY: the fixed-buffer pool is shard-local; owner thread only.
+        let pool = (unsafe { &mut *self.fixed_buffers.get() }).as_mut()?;
+        if data.len() > pool.buf_size() {
+            return None;
+        }
+        let handle = pool.acquire()?;
+        let (ptr, capacity) = pool.region(handle.index)?;
+        // SAFETY: this operation holds the only lease on `handle.index`, the
+        // region is `capacity >= data.len()` writable bytes, and the source
+        // slice is live for this copy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        }
+        Some((handle, ptr, capacity))
     }
 
     /// Debug-build balance assertion over the shard's lease table and pending
@@ -929,7 +1481,7 @@ impl UringBackend {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(MAX_COMPLETIONS_PER_DRAIN);
-        let resolved = match resolve_uring_flags(&request) {
+        let mut resolved = match resolve_uring_flags(&request) {
             Ok(resolved) => resolved,
             Err(error) => {
                 // Setup-time structured refusal: names the requested flags,
@@ -990,15 +1542,15 @@ impl UringBackend {
         let supports_send_zc =
             probe.is_supported(opcode::SendZc::CODE) && kernel_supports_send_zc();
 
-        // Provided buffer ring: the legacy request degrades to off when the
-        // kernel cannot register it (registration is the kernel-version
-        // probe); a resolved-on MULTISHOT_RECV never degrades — the pair is
-        // inseparable and the request was explicit.
+        // Provided buffer ring: a registration failure degrades with a
+        // recorded resolution whenever the request was not explicit `on`
+        // (including the multishot pair promotion); an explicit `on` never
+        // degrades. Registration failure is the kernel-version probe.
         let buf_ring = if resolved.buf_ring {
             match BufRing::create(&ring, options.buf_ring_count, options.buf_ring_size) {
                 Ok(buf_ring) => Some(buf_ring),
                 Err(error) => {
-                    if resolved.multishot_recv {
+                    if request.multishot_recv == FeatureKnob::On {
                         let message = format!(
                             "MINISS_URING_MULTISHOT_RECV=on requires the provided buffer \
                              ring, which failed to register: {error}"
@@ -1006,9 +1558,10 @@ impl UringBackend {
                         tracing::error!("{message}");
                         return Err(io::Error::other(message));
                     }
-                    tracing::warn!(
-                        "MINISS_URING_BUF_RING requested but the provided buffer ring \
-                         could not be registered ({error}); continuing without it"
+                    record_degradation(
+                        &mut resolved,
+                        UringFeature::BufRing,
+                        format!("provided buffer ring registration failed: {error}"),
                     );
                     None
                 }
@@ -1018,27 +1571,123 @@ impl UringBackend {
         };
         let multishot_recv_enabled = if resolved.multishot_recv {
             if buf_ring.is_none() {
-                // Unreachable through the resolver (the pair is promoted and
-                // the registration failure above is fatal for explicit-on);
-                // kept as a defensive guard.
-                tracing::warn!(
-                    "MINISS_URING_MULTISHOT_RECV requires a provided buffer ring; \
-                     continuing with single-shot reads"
+                // Auto-only path: the buffer ring could not register and the
+                // refusal above already recorded the degradation.
+                record_degradation(
+                    &mut resolved,
+                    UringFeature::MultishotRecv,
+                    "provided buffer ring unavailable".to_string(),
                 );
                 false
             } else if !kernel_supports_multishot_recv() {
-                // The resolver's version gate passed or the release file was
-                // unreadable; an explicit request must not degrade silently.
-                let message = "MINISS_URING_MULTISHOT_RECV=on requires Linux 6.0+; refusing \
-                     instead of silently serving single-shot reads"
-                    .to_string();
-                tracing::error!("{message}");
-                return Err(io::Error::other(message));
+                if request.multishot_recv == FeatureKnob::On {
+                    // The resolver's version gate passed or the release file
+                    // was unreadable; an explicit request must not degrade
+                    // silently.
+                    let message = "MINISS_URING_MULTISHOT_RECV=on requires Linux 6.0+; \
+                         refusing instead of silently serving single-shot reads"
+                        .to_string();
+                    tracing::error!("{message}");
+                    return Err(io::Error::other(message));
+                }
+                record_degradation(
+                    &mut resolved,
+                    UringFeature::MultishotRecv,
+                    "running kernel predates IORING_RECV_MULTISHOT (6.0)".to_string(),
+                );
+                false
             } else {
                 true
             }
         } else {
             false
+        };
+        // Shard-local registered-file table. The sparse table is installed
+        // once at construction (nothing is in flight, so `register_files`'
+        // idle wait returns immediately); individual fds are installed later
+        // with `register_files_update`, which never waits.
+        let fixed_files = if resolved.fixed_files {
+            let capacity = options.fixed_files_max.max(1);
+            let table = FixedFileTable::new(capacity);
+            let placeholders = vec![-1 as RawFd; capacity as usize];
+            match ring.submitter().register_files(&placeholders) {
+                Ok(()) => Some(table),
+                Err(error) => {
+                    if request.fixed_files == FeatureKnob::On {
+                        let message = format!(
+                            "MINISS_URING_FIXED_FILES=on requires IORING_REGISTER_FILES, \
+                             which failed: {error}"
+                        );
+                        tracing::error!("{message}");
+                        return Err(io::Error::other(message));
+                    }
+                    record_degradation(
+                        &mut resolved,
+                        UringFeature::FixedFiles,
+                        format!("register_files failed: {error}"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Shard-local fixed-buffer pool. Its `Vec<u8>` allocations stay put for
+        // the backend's lifetime, which is the registration's safety contract;
+        // only the file-I/O path uses it, and only while an index is actually
+        // free (see `acquire_fixed_read_buffer`).
+        let fixed_buffers = if resolved.fixed_buffers {
+            match FixedBufferPool::new(options.fixed_buf_count, options.fixed_buf_size) {
+                Some(pool) => {
+                    let iovecs: Vec<libc::iovec> = pool
+                        .registration_iovecs()
+                        .into_iter()
+                        .map(|(addr, len)| libc::iovec {
+                            iov_base: addr as *mut libc::c_void,
+                            iov_len: len,
+                        })
+                        .collect();
+                    // SAFETY: the pool owns each buffer for the backend's
+                    // lifetime and its u8 allocations never move; every iovec
+                    // points into that live storage.
+                    match unsafe { ring.submitter().register_buffers(&iovecs) } {
+                        Ok(()) => Some(pool),
+                        Err(error) => {
+                            if request.fixed_buffers == FeatureKnob::On {
+                                let message = format!(
+                                    "MINISS_URING_FIXED_BUFFERS=on requires \
+                                     IORING_REGISTER_BUFFERS, which failed: {error}"
+                                );
+                                tracing::error!("{message}");
+                                return Err(io::Error::other(message));
+                            }
+                            record_degradation(
+                                &mut resolved,
+                                UringFeature::FixedBuffers,
+                                format!("register_buffers failed: {error}"),
+                            );
+                            None
+                        }
+                    }
+                }
+                None => {
+                    if request.fixed_buffers == FeatureKnob::On {
+                        let message = "MINISS_URING_FIXED_BUFFERS=on requires non-zero \
+                             buffer geometry"
+                            .to_string();
+                        tracing::error!("{message}");
+                        return Err(io::Error::other(message));
+                    }
+                    record_degradation(
+                        &mut resolved,
+                        UringFeature::FixedBuffers,
+                        "invalid fixed-buffer geometry".to_string(),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
         };
         let flush_high_watermark = std::cmp::max(1, ring_entries.saturating_mul(3) / 4);
         let capacity = std::cmp::max(entries, 64) as usize;
@@ -1048,6 +1697,10 @@ impl UringBackend {
         multishot_results.resize_with(capacity, || None);
         Ok(Self {
             buf_ring,
+            fixed_files: UnsafeCell::new(fixed_files),
+            fixed_buffers: UnsafeCell::new(fixed_buffers),
+            fixed_file_handles: UnsafeCell::new(Vec::with_capacity(capacity)),
+            fixed_buf_handles: UnsafeCell::new(Vec::with_capacity(capacity)),
             multishot_recv_enabled,
             ring: UnsafeCell::new(ring),
             // Use at least 64 entries for slab capacity
@@ -1569,6 +2222,7 @@ impl UringBackend {
         let pending_ops = unsafe { &mut *self.pending_ops.get() };
         // Acquire independent descriptor ownership before constructing or
         // queueing any SQE.  User-future abandonment cannot close this lease.
+        let persistent_lease = provided_descriptor_lease.is_some();
         let descriptor_lease = match provided_descriptor_lease {
             Some(lease) => Some(lease),
             None => match Self::descriptor_fd(&op) {
@@ -1581,10 +2235,34 @@ impl UringBackend {
                 None => None,
             },
         };
-        let leased_fd = |fd: RawFd| {
-            descriptor_lease
-                .as_ref()
-                .map_or(fd, DescriptorLease::as_raw_fd)
+        // Fixed files use only stable, shard-owned descriptors: a lease the
+        // caller already holds (`submit_with_descriptor`). A per-operation
+        // `dup` from plain `submit` has no identity worth registering, so it
+        // stays on the normal fd-table path. A close clears the registration
+        // below instead of submitting through it.
+        let fixed_file =
+            if !matches!(&op, Op::Close { .. }) && persistent_lease && self.fixed_files_active() {
+                descriptor_lease
+                    .as_ref()
+                    .and_then(|lease| self.acquire_fixed_file(ring, lease))
+            } else {
+                None
+            };
+        let mut fixed_buf_handle: Option<FixedBufHandle> = None;
+        // Capture the lease's raw fd and the fixed-file decision by value so the
+        // closure does not borrow `descriptor_lease`, which is moved into the
+        // per-slot lease table after the match.
+        let leased_raw_fd: Option<RawFd> =
+            descriptor_lease.as_ref().map(DescriptorLease::as_raw_fd);
+        let target = move |fd: RawFd| -> FileTarget {
+            let raw = leased_raw_fd.unwrap_or(fd);
+            match fixed_file {
+                Some(handle) => FileTarget::Fixed {
+                    index: handle.index,
+                    fd: raw,
+                },
+                None => FileTarget::Normal(raw),
+            }
         };
         // Build the SQE entry and PendingOp WITHOUT user_data — we set it after
         // inserting into the slab to get the index.
@@ -1592,9 +2270,8 @@ impl UringBackend {
             match op {
                 Op::Accept { fd } => {
                     if self.supports_multishot_accept {
-                        let entry = opcode::AcceptMulti::new(types::Fd(leased_fd(fd)))
-                            .flags(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
-                            .build();
+                        let entry =
+                            target(fd).accept_multi(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC);
                         (
                             entry,
                             PendingOp::Accept {
@@ -1612,13 +2289,11 @@ impl UringBackend {
                             Box::new(unsafe { std::mem::zeroed::<sockaddr_storage>() });
                         let addr_len =
                             Box::new(std::mem::size_of::<sockaddr_storage>() as socklen_t);
-                        let entry = opcode::Accept::new(
-                            types::Fd(leased_fd(fd)),
+                        let entry = target(fd).accept(
                             addr_storage.as_ref() as *const _ as *mut _,
                             addr_len.as_ref() as *const _ as *mut _,
-                        )
-                        .flags(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
-                        .build();
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        );
                         (
                             entry,
                             PendingOp::Accept {
@@ -1631,10 +2306,7 @@ impl UringBackend {
                 }
                 Op::Read { fd, offset, len } => {
                     let mut buf = Buffer::new_uninitialized(len);
-                    let entry =
-                        opcode::Read::new(types::Fd(leased_fd(fd)), buf.as_mut_ptr(), len as u32)
-                            .offset(offset)
-                            .build();
+                    let entry = target(fd).read(buf.as_mut_ptr(), len as u32, offset);
                     (
                         entry,
                         PendingOp::Read {
@@ -1644,39 +2316,51 @@ impl UringBackend {
                     )
                 }
                 Op::WriteFile { fd, offset, data } => {
-                    let entry = opcode::Write::new(
-                        types::Fd(leased_fd(fd)),
-                        data.as_ptr(),
-                        data.len() as u32,
-                    )
-                    .offset(offset)
-                    .build();
-                    (entry, PendingOp::WriteFile { data })
+                    if let Some((handle, ptr, _capacity)) =
+                        self.acquire_fixed_write_buffer(data.as_ref())
+                    {
+                        // The fixed pool holds the bytes until the terminal
+                        // CQE; the caller's original buffer is returned then.
+                        fixed_buf_handle = Some(handle);
+                        let entry =
+                            target(fd).write_fixed(ptr, data.len() as u32, offset, handle.index);
+                        (entry, PendingOp::WriteFile { data })
+                    } else {
+                        let entry = target(fd).write(data.as_ptr(), data.len() as u32, offset);
+                        (entry, PendingOp::WriteFile { data })
+                    }
                 }
                 Op::WriteStatic { fd, data } => {
                     let entry = write_entry_for_descriptor(
                         descriptor_lease.as_ref(),
-                        leased_fd(fd),
+                        target(fd),
                         data.as_ptr(),
                         data.len(),
                     );
                     (entry, PendingOp::WriteStatic)
                 }
                 Op::Fsync { fd } => {
-                    let entry = opcode::Fsync::new(types::Fd(leased_fd(fd))).build();
+                    let entry = target(fd).fsync(false);
                     (entry, PendingOp::Fsync)
                 }
                 Op::Fdatasync { fd } => {
                     // `IORING_FSYNC_DATASYNC` is io_uring's spelling of
                     // `fdatasync(2)`: flush the data and the metadata needed to
                     // read it back, but not mtime.
-                    let entry = opcode::Fsync::new(types::Fd(leased_fd(fd)))
-                        .flags(types::FsyncFlags::DATASYNC)
-                        .build();
+                    let entry = target(fd).fsync(true);
                     (entry, PendingOp::Fdatasync)
                 }
                 Op::Close { fd } => {
-                    let entry = opcode::Close::new(types::Fd(leased_fd(fd))).build();
+                    // Never close *through* a fixed-file index: the kernel drops
+                    // the fixed-table entry for a fixed-file close, which would
+                    // leave this table claiming an index the kernel cleared.
+                    // Retire the registration first (identified by the lease's
+                    // fd, so a per-operation `dup` from `submit` simply matches
+                    // nothing — see `forget_fixed_file`), then close on the
+                    // normal fd path exactly as before.
+                    let raw = leased_raw_fd.unwrap_or(fd);
+                    self.forget_fixed_file(ring, raw);
+                    let entry = FileTarget::Normal(raw).close();
                     (entry, PendingOp::Close)
                 }
                 Op::ReadFile {
@@ -1685,22 +2369,40 @@ impl UringBackend {
                     mut buffer,
                 } => {
                     let read_len = buffer.read_window().min(u32::MAX as usize) as u32;
-                    let entry =
-                        opcode::Read::new(types::Fd(leased_fd(fd)), buffer.as_mut_ptr(), read_len)
-                            .offset(offset)
-                            .build();
-                    (entry, PendingOp::ReadFile { buf: buffer })
+                    // A fixed-buffer read must copy out at completion (the
+                    // kernel wrote into the registered pool region, not into
+                    // `buffer`); the caller's buffer is unchanged until then.
+                    if let Some((handle, ptr, capacity)) =
+                        self.acquire_fixed_read_buffer(read_len as usize)
+                    {
+                        fixed_buf_handle = Some(handle);
+                        let entry = target(fd).read_fixed(ptr, read_len, offset, handle.index);
+                        (
+                            entry,
+                            PendingOp::ReadFile {
+                                buf: buffer,
+                                fixed_src: Some(FixedReadSource { ptr, len: capacity }),
+                            },
+                        )
+                    } else {
+                        let entry = target(fd).read(buffer.as_mut_ptr(), read_len, offset);
+                        (
+                            entry,
+                            PendingOp::ReadFile {
+                                buf: buffer,
+                                fixed_src: None,
+                            },
+                        )
+                    }
                 }
                 Op::UdpRecv { fd, mut buffer } => {
                     let mut msg = UdpMsg::new_recv(&mut buffer);
-                    let entry =
-                        opcode::RecvMsg::new(types::Fd(leased_fd(fd)), msg.msg_ptr()).build();
+                    let entry = target(fd).recv_msg(msg.msg_ptr());
                     (entry, PendingOp::UdpRecv { buffer, msg })
                 }
                 Op::UdpSend { fd, data, addr } => {
                     let mut msg = UdpMsg::new_send(&data, &addr);
-                    let entry =
-                        opcode::SendMsg::new(types::Fd(leased_fd(fd)), msg.msg_ptr()).build();
+                    let entry = target(fd).send_msg(msg.msg_ptr());
                     (entry, PendingOp::UdpSend { data, msg })
                 }
                 Op::ReadVectored { fd, buffers } => {
@@ -1720,12 +2422,7 @@ impl UringBackend {
                             iov_len: buf.read_window(),
                         })
                         .collect();
-                    let entry = opcode::Readv::new(
-                        types::Fd(leased_fd(fd)),
-                        iovecs.as_ptr(),
-                        iovecs.len() as u32,
-                    )
-                    .build();
+                    let entry = target(fd).readv(iovecs.as_ptr(), iovecs.len() as u32);
                     let pending_op = PendingOp::ReadVectored {
                         buffers: pending_buffers,
                         iovecs,
@@ -1784,12 +2481,10 @@ impl UringBackend {
                             }
                         }
                     }
-                    let entry = opcode::Connect::new(
-                        types::Fd(leased_fd(fd)),
+                    let entry = target(fd).connect(
                         addr_storage.as_ref() as *const _ as *const libc::sockaddr,
                         addr_len,
-                    )
-                    .build();
+                    );
                     (entry, PendingOp::Connect { addr_storage })
                 }
                 Op::ReadRent { fd, buffer } => {
@@ -1800,13 +2495,7 @@ impl UringBackend {
                     // use the separate Read operation below. The kernel is
                     // given the read window, not the raw capacity, matching
                     // the readiness backend's read length for the same buffer.
-                    let entry = opcode::Recv::new(
-                        types::Fd(leased_fd(fd)),
-                        buf.as_mut_ptr(),
-                        buf.read_window() as u32,
-                    )
-                    .flags(0)
-                    .build();
+                    let entry = target(fd).recv(buf.as_mut_ptr(), buf.read_window() as u32);
                     (
                         entry,
                         PendingOp::Read {
@@ -1824,7 +2513,7 @@ impl UringBackend {
                 Op::WriteRent { fd, data } => {
                     let entry = write_entry_for_descriptor(
                         descriptor_lease.as_ref(),
-                        leased_fd(fd),
+                        target(fd),
                         data.as_ptr(),
                         data.len(),
                     );
@@ -1832,16 +2521,13 @@ impl UringBackend {
                 }
                 Op::SendZc { fd, data } => {
                     if !self.supports_send_zc {
+                        self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
                         return Err(IoError::Io(io::Error::new(
                             io::ErrorKind::Unsupported,
                             "Op::SendZc requires Linux 6.0+ kernel with IORING_OP_SEND_ZC support",
                         )));
                     }
-                    let raw_fd = leased_fd(fd);
-                    let entry =
-                        opcode::SendZc::new(types::Fd(raw_fd), data.as_ptr(), data.len() as u32)
-                            .flags(SOCKET_SEND_FLAGS)
-                            .build();
+                    let entry = target(fd).send_zc(data.as_ptr(), data.len());
                     (
                         entry,
                         PendingOp::SendZc {
@@ -1857,6 +2543,7 @@ impl UringBackend {
                     // selection needs a registered group. Refuse clearly
                     // instead of queueing an arm destined to fail.
                     if self.buf_ring.is_none() {
+                        self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
                         return Err(IoError::Io(io::Error::new(
                             io::ErrorKind::Unsupported,
                             "Op::RecvMultishot requires a registered provided buffer ring \
@@ -1868,7 +2555,7 @@ impl UringBackend {
                     // IORING_OP_RECV + ioprio IORING_RECV_MULTISHOT +
                     // IOSQE_BUFFER_SELECT + buf_group. Long-lived: the slot is
                     // released only by the terminal CQE (no IORING_CQE_F_MORE).
-                    let entry = opcode::RecvMulti::new(types::Fd(leased_fd(fd)), buf_group).build();
+                    let entry = target(fd).recv_multi(buf_group);
                     (entry, PendingOp::RecvMultishot)
                 }
                 Op::PollAdd {
@@ -1876,11 +2563,7 @@ impl UringBackend {
                     events,
                     multishot,
                 } => {
-                    let mut entry = opcode::PollAdd::new(types::Fd(leased_fd(fd)), events);
-                    if multishot {
-                        entry = entry.multi(true);
-                    }
-                    let entry = entry.build();
+                    let entry = target(fd).poll_add(events, multishot);
                     (entry, PendingOp::PollAdd)
                 }
                 Op::Nop => {
@@ -1888,6 +2571,7 @@ impl UringBackend {
                     (entry, PendingOp::Nop)
                 }
                 _ => {
+                    self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
                     return Err(IoError::Io(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "Operation not supported by io_uring backend",
@@ -1900,7 +2584,16 @@ impl UringBackend {
 
         // Allocate the public token identity before taking a slab slot so an
         // exhausted identity space fails without post-insert cleanup.
-        let token = self.allocate_io_token()?;
+        let token = match self.allocate_io_token() {
+            Ok(token) => token,
+            Err(error) => {
+                // No slab slot exists yet, so the fixed resources acquired for
+                // the SQE must be returned here (the terminal hook cannot see
+                // them).
+                self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
+                return Err(error);
+            }
+        };
 
         // Insert into slab to get efficient O(1) storage.
         let idx = pending_ops.insert(pending_op);
@@ -1923,6 +2616,26 @@ impl UringBackend {
             self.ledger.lease_acquired();
         }
         leases[idx] = descriptor_lease;
+
+        // Record the fixed-file/fixed-buffer references for terminal release.
+        // Stored after the lease so a submission failure that calls
+        // `release_descriptor_lease` still returns both.
+        if let Some(handle) = fixed_file {
+            // SAFETY: `fixed_file_handles` is shard-local; owner thread.
+            let handles = unsafe { &mut *self.fixed_file_handles.get() };
+            if idx >= handles.len() {
+                handles.resize_with(idx + 1, || None);
+            }
+            handles[idx] = Some(handle);
+        }
+        if let Some(handle) = fixed_buf_handle {
+            // SAFETY: `fixed_buf_handles` is shard-local; owner thread.
+            let handles = unsafe { &mut *self.fixed_buf_handles.get() };
+            if idx >= handles.len() {
+                handles.resize_with(idx + 1, || None);
+            }
+            handles[idx] = Some(handle);
+        }
 
         // SAFETY: slot_meta is shard-local and only
         // mutated by this backend owner thread while submitting/draining.
@@ -2152,9 +2865,43 @@ unsafe fn reconstruct_completion(
                 Ok(CompletionKind::Close)
             }
         }
-        PendingOp::ReadFile { mut buf, .. } => {
+        PendingOp::ReadFile {
+            mut buf, fixed_src, ..
+        } => {
             if result < 0 {
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else if let Some(source) = fixed_src {
+                // READ_FIXED wrote into the registered pool region; copy the
+                // delivered bytes into the caller's buffer. The pool outlives
+                // the completion, so `source.ptr` is still valid here, and the
+                // fixed-buffer lease was already returned by the terminal hook
+                // (release only frees the index, never the bytes).
+                let bytes_read = result as usize;
+                // Both bounds are checked before touching the destination: the
+                // registered region the SQE named, and the caller's read
+                // window (the same cross-backend publish contract as the
+                // non-fixed path).
+                if bytes_read > source.len || bytes_read > buf.read_window() {
+                    return Err(IoError::Other(
+                        "kernel reported more bytes than the fixed read window".into(),
+                    ));
+                }
+                // SAFETY: the kernel wrote exactly `bytes_read` bytes into the
+                // registered region, `source.ptr` names it for the backend's
+                // lifetime, and the destination has `bytes_read` writable bytes
+                // at `as_mut_ptr()` (checked against the read window above).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(source.ptr, buf.as_mut_ptr(), bytes_read);
+                }
+                if !buf.publish_read_len(bytes_read) {
+                    return Err(IoError::Other(
+                        "kernel reported more bytes than the buffer's read window".into(),
+                    ));
+                }
+                Ok(CompletionKind::ReadFile {
+                    bytes_read,
+                    data: buf,
+                })
             } else {
                 let bytes_read = result as usize;
                 // The SQE was sized to the buffer's read window; the bounded
@@ -2331,7 +3078,25 @@ impl Drop for UringBackend {
             let ring = unsafe { &mut *self.ring.get() };
             let _ = ring.submitter().unregister_buf_ring(MULTISHOT_BUF_GROUP);
         }
-        // `self.buf_ring` drops right after this body (munmap), then `ring`.
+        // Same ordering rule for the resource registrations: unregister while
+        // the ring is open, then drop the pool/table that owns the memory and
+        // the descriptor references. The kernel also frees these on ring close,
+        // so a failure here must not panic.
+        // SAFETY: exclusive owner during drop.
+        if unsafe { &*self.fixed_buffers.get() }.is_some() {
+            // SAFETY: exclusive owner during drop; the pool's buffers are still
+            // allocated (the field outlives this body).
+            let ring = unsafe { &mut *self.ring.get() };
+            let _ = ring.submitter().unregister_buffers();
+        }
+        // SAFETY: exclusive owner during drop.
+        if unsafe { &*self.fixed_files.get() }.is_some() {
+            // SAFETY: exclusive owner during drop; the ring is still alive.
+            let ring = unsafe { &mut *self.ring.get() };
+            let _ = ring.submitter().unregister_files();
+        }
+        // `self.buf_ring` drops right after this body (munmap), then the fixed
+        // pool/table, then `ring`.
     }
 }
 
@@ -3044,7 +3809,10 @@ mod tests {
     #[test]
     fn default_construction_resolves_the_documented_defaults() {
         // Defaults MUST NOT change with the knobs: COOP_TASKRUN auto -> on,
-        // everything else auto -> off, and every auto default is recorded.
+        // everything else auto -> off, and every auto default is recorded. The
+        // resource-registration features (multishot recv + provided buffer
+        // ring, fixed files, fixed buffers) stay opt-in per the owner's
+        // 2026-11-06 directive, so a default ring registers nothing.
         let backend = UringBackend::new_with_options(8, UringOptions::default())
             .expect("io_uring backend must be available");
         let features = backend.resolved_features();
@@ -3054,6 +3822,9 @@ mod tests {
         assert!(!features.sqpoll);
         assert!(!features.multishot_recv);
         assert!(!features.buf_ring);
+        assert!(!features.fixed_files);
+        assert!(!features.fixed_buffers);
+        assert!(!backend.fixed_files_active());
         assert_eq!(
             features
                 .resolutions
@@ -3061,7 +3832,15 @@ mod tests {
                 .filter(|resolution| resolution.action
                     == crate::io::uring_features::ResolutionAction::Defaulted)
                 .count(),
-            5
+            7
+        );
+        assert!(
+            features
+                .resolutions
+                .iter()
+                .all(|resolution| resolution.action
+                    != crate::io::uring_features::ResolutionAction::Paired),
+            "a default set with multishot off must not promote the provided buffer ring"
         );
     }
 
@@ -3946,6 +4725,7 @@ mod multishot_recv_tests {
             buf_ring_count: count,
             buf_ring_size: buf_size,
             multishot_recv: true,
+            ..UringOptions::default()
         }
     }
 
@@ -4592,5 +5372,274 @@ mod multishot_recv_tests {
         assert_eq!(backend.pending_operation_count(), 0);
         assert_eq!(backend.retained_descriptor_count(), 0);
         drop(reader);
+    }
+}
+
+#[cfg(test)]
+mod fixed_resource_tests {
+    //! Backend-level proof for the opt-in resource registrations:
+    //! `IORING_REGISTER_FILES` + `IOSQE_FIXED_FILE` (fixed files) and
+    //! `IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` (fixed buffers).
+    //!
+    //! Both features are `auto` -> off, so each test requests its feature
+    //! explicitly through `UringOptions` (an `on` request) instead of relying on
+    //! an environment default: the test either exercises the real syscall path
+    //! or fails loudly, and it never silently passes on a disabled feature.
+    //!
+    //! Linux-only by module placement (`src/io/uring.rs` is compiled only for
+    //! the io_uring backend); `scripts/verify_io_uring_resource_features.sh`
+    //! runs these on a kernel that can construct a ring.
+
+    use super::*;
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd;
+
+    /// A unique temp-file path for one test thread (no wall-clock dependency).
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "miniss-{tag}-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+    }
+
+    /// Submit `op`, then park/drain until its completion arrives.
+    fn complete_one(backend: &UringBackend, op: Op) -> Result<CompletionKind, IoError> {
+        let token = backend.submit(op).expect("submission admission");
+        complete_token(backend, token)
+    }
+
+    /// Installed (registered) fixed-file slots on this shard, if the table was
+    /// registered at all.
+    fn occupied_fixed_files(backend: &UringBackend) -> Option<usize> {
+        // SAFETY: `fixed_files` is a shard-local table and this test reads it
+        // on its owner thread (the test thread that constructed the backend).
+        let table = unsafe { &*backend.fixed_files.get() };
+        table.as_ref().map(FixedFileTable::occupied)
+    }
+
+    fn complete_token(backend: &UringBackend, token: IoToken) -> Result<CompletionKind, IoError> {
+        backend.flush_logged();
+        let mut outcome = None;
+        for _ in 0..16 {
+            let _ = backend.park(Duration::from_millis(20));
+            if let Poll::Ready(completions) = backend.drain_completions() {
+                for (completed, result) in completions {
+                    if completed == token {
+                        outcome = Some(result);
+                    }
+                }
+            }
+            if outcome.is_some() {
+                break;
+            }
+        }
+        outcome.expect("the operation must reach a terminal completion")
+    }
+
+    #[test]
+    fn fixed_buffer_write_and_read_round_trip_through_the_registered_pool() {
+        // The fixed-buffer feature is opt-in; request it explicitly so this
+        // test exercises WRITE_FIXED/READ_FIXED rather than passing on the
+        // default-off path.
+        let backend = UringBackend::new_with_options(
+            8,
+            UringOptions {
+                fixed_buffers: true,
+                ..UringOptions::default()
+            },
+        )
+        .expect("io_uring backend must be available");
+        assert!(
+            backend.resolved_features().fixed_buffers,
+            "an explicit FIXED_BUFFERS=on request must either register or fail setup"
+        );
+
+        let path = temp_path("fixed-buffers");
+        let payload = b"fixed-buffer-roundtrip-payload";
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("temp file");
+
+        // Small enough for the registered pool -> WRITE_FIXED.
+        let written = complete_one(
+            &backend,
+            Op::WriteFile {
+                fd: file.as_raw_fd(),
+                offset: 0,
+                data: Buffer::from_slice(payload),
+            },
+        )
+        .expect("fixed-buffer write");
+        match written {
+            CompletionKind::WriteFile { bytes_written, .. } => {
+                assert_eq!(bytes_written, payload.len())
+            }
+            other => panic!("unexpected write completion: {other:?}"),
+        }
+
+        // Read back through READ_FIXED (the completion copies the registered
+        // region into the caller's buffer).
+        let read = complete_one(
+            &backend,
+            Op::ReadFile {
+                fd: file.as_raw_fd(),
+                offset: 0,
+                buffer: Buffer::new_uninitialized(payload.len()),
+            },
+        )
+        .expect("fixed-buffer read");
+        match read {
+            CompletionKind::ReadFile { bytes_read, data } => {
+                assert_eq!(bytes_read, payload.len());
+                assert_eq!(&data[..], payload);
+            }
+            other => panic!("unexpected read completion: {other:?}"),
+        }
+        // The lease must be back in the pool once both operations terminated.
+        // SAFETY: shard-local pool, read on its owner thread.
+        let pool = unsafe { &*backend.fixed_buffers.get() };
+        assert_eq!(
+            pool.as_ref().map(FixedBufferPool::leased),
+            Some(0),
+            "every fixed-buffer lease is returned at terminal completion"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fixed_file_read_uses_the_registered_table() {
+        // The fixed-file feature is opt-in; request it explicitly so this test
+        // exercises IOSQE_FIXED_FILE rather than passing on the default path.
+        let backend = UringBackend::new_with_options(
+            8,
+            UringOptions {
+                fixed_files: true,
+                ..UringOptions::default()
+            },
+        )
+        .expect("io_uring backend must be available");
+        assert!(
+            backend.resolved_features().fixed_files,
+            "an explicit FIXED_FILES=on request must either register or fail setup"
+        );
+
+        let path = temp_path("fixed-files");
+        let payload = b"fixed-file-roundtrip-payload";
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("temp file");
+        file.write_all(payload).expect("seed file");
+        file.sync_all().expect("seed durability");
+
+        // A persistent descriptor lease is what the fixed-file path keys on.
+        let lease = DescriptorLease::acquire(file.as_raw_fd()).expect("descriptor lease");
+        let token = backend
+            .submit_with_descriptor(
+                Op::ReadFile {
+                    fd: file.as_raw_fd(),
+                    offset: 0,
+                    buffer: Buffer::new_uninitialized(payload.len()),
+                },
+                lease,
+            )
+            .expect("read admission");
+        match complete_token(&backend, token).expect("fixed-file read") {
+            CompletionKind::ReadFile { data, .. } => assert_eq!(&data[..], payload),
+            other => panic!("unexpected read completion: {other:?}"),
+        }
+
+        // SAFETY: shard-local table, read on its owner thread.
+        let table = unsafe { &*backend.fixed_files.get() };
+        assert!(
+            table.as_ref().is_some_and(|table| table.occupied() == 1),
+            "the persistent lease must be installed in the registered-file table"
+        );
+        assert_eq!(
+            table.as_ref().map(FixedFileTable::in_flight),
+            Some(0),
+            "the fixed-file reference is returned at terminal completion"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_full_table_retires_one_idle_registration_for_a_new_descriptor() {
+        // The registered-file table is a bounded cache: with capacity 1, a
+        // second persistent descriptor must evict the first idle registration
+        // (unregister the kernel index -> drop the Arc that pinned the fd ->
+        // reuse the index), never grow and never re-point a live slot.
+        let backend = UringBackend::new_with_options(
+            8,
+            UringOptions {
+                fixed_files: true,
+                fixed_files_max: 1,
+                ..UringOptions::default()
+            },
+        )
+        .expect("io_uring backend must be available");
+        assert!(backend.resolved_features().fixed_files);
+
+        let payload = b"fixed-file-eviction-payload";
+        let mut paths = Vec::new();
+        for tag in ["evict-a", "evict-b"] {
+            let path = temp_path(tag);
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("temp file");
+            file.write_all(payload).expect("seed file");
+            file.sync_all().expect("seed durability");
+
+            // Each read registers its own lease descriptor; the second one can
+            // only fit by retiring the first.
+            let lease = DescriptorLease::acquire(file.as_raw_fd()).expect("descriptor lease");
+            let token = backend
+                .submit_with_descriptor(
+                    Op::ReadFile {
+                        fd: file.as_raw_fd(),
+                        offset: 0,
+                        buffer: Buffer::new_uninitialized(payload.len()),
+                    },
+                    lease,
+                )
+                .expect("read admission");
+            match complete_token(&backend, token).expect("fixed-file read") {
+                CompletionKind::ReadFile { data, .. } => assert_eq!(&data[..], payload),
+                other => panic!("unexpected read completion: {other:?}"),
+            }
+            assert_eq!(
+                occupied_fixed_files(&backend),
+                Some(1),
+                "the table stays at its capacity and keeps one installed registration"
+            );
+            paths.push(path);
+        }
+
+        let table_high_water = {
+            // SAFETY: `fixed_files` is a shard-local table and this test reads
+            // it on its owner thread.
+            let table = unsafe { &*backend.fixed_files.get() };
+            table.as_ref().map(FixedFileTable::high_water)
+        };
+        assert_eq!(
+            table_high_water,
+            Some(1),
+            "capacity 1 never lets the table occupy more than one slot"
+        );
+        for path in paths {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
