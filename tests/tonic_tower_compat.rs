@@ -77,12 +77,10 @@ fn service_fn_composes_with_hyper_adapter() {
 
     let runtime = rust_miniss::Runtime::new();
     runtime.block_on(async move {
-        let resp = hyper::service::Service::call(
-            &hyper_svc,
-            Request::new(tonic::body::empty_body()),
-        )
-        .await
-        .unwrap();
+        let resp =
+            hyper::service::Service::call(&hyper_svc, Request::new(tonic::body::empty_body()))
+                .await
+                .unwrap();
         assert_eq!(resp.headers().get("grpc-status").unwrap(), "0");
     });
 }
@@ -103,13 +101,10 @@ fn service_builder_and_miniss_layers_compose_with_routes() {
 fn tonic_interceptor_layer_composes() {
     let (_guard, addr) = start_server(|| {
         ServiceBuilder::new()
-            .layer(tonic::service::interceptor(
-                |mut req: tonic::Request<()>| {
-                    req.metadata_mut()
-                        .insert("x-compat", "1".parse().unwrap());
-                    Ok(req)
-                },
-            ))
+            .layer(tonic::service::interceptor(|mut req: tonic::Request<()>| {
+                req.metadata_mut().insert("x-compat", "1".parse().unwrap());
+                Ok(req)
+            }))
             .service(tonic::service::Routes::new(EchoServer::new(DefaultEcho)))
     });
     assert_ne!(addr.port(), 0);
@@ -147,8 +142,7 @@ fn error_mapping_into_grpc_status() {
 
     // A boxed generic error follows tonic's standard `Status::from_error`
     // mapping (UNKNOWN = 2); a `Box<dyn Error>` maps to INTERNAL (13).
-    let boxed: Box<dyn std::error::Error + Send + Sync> =
-        Box::new(std::io::Error::other("boxed"));
+    let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::other("boxed"));
     assert_eq!(
         boxed
             .into_grpc_response()
