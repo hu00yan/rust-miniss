@@ -5,7 +5,16 @@
 //! (`common/quic_sim`) — single thread, virtual clock, seeded faults; any
 //! failure shrinks to a minimal Schedule whose Debug form replays
 //! verbatim (`cargo test quic_lifecycle_props`, optional
-//! `MINISS_SIM_SEED=<n>` seed override).
+//! `MINISS_SIM_SEED=<n>` seed override). That replay promise is only true
+//! because the harness fixes the *handshake* bytes too: the certificate is a
+//! checked-in fixture and both endpoints seed quinn-proto's endpoint RNG, so
+//! the same Schedule produces the same world (findings #64).
+//!
+//! Drain oracle (INV-1, sim half): `assert_sim_drained` — packet books close
+//! and the world is quiescent. `run_sim` additionally distinguishes "still
+//! busy when the drive budget ran out" from "left residue", so a scenario
+//! whose awaits are unbounded (or whose transports are bounded on one side
+//! only) fails as a hang, not as a leak.
 //!
 //! Real-flavor runs the same Schedule against the current production
 //! adapter (`src/quic.rs`) on real loopback under `MinissQuicRuntime`,
@@ -259,6 +268,13 @@ fn assert_sim_drained(net: &SimNetwork, context: &str) {
 const IDLE_TIMEOUT: Duration = Duration::from_millis(1500);
 const SIM_OP_MILESTONE: Duration = Duration::from_millis(120);
 const STREAM_CAP_SLACK: usize = 24;
+/// Virtual-time budget the whole schedule may consume before the world must
+/// be drained. It must exceed the scenario's own bounds (ops, per-connection
+/// idle timeout, the 10 s `wait_idle` at the end) with headroom, and it must
+/// stay *below* quinn's 30 s `TransportConfig::default()` idle timeout: a
+/// world that only settles because a default 30 s timer finally fired is a
+/// hang in the scenario, not a slow schedule (findings #64).
+const SIM_DRIVE_BUDGET: Duration = Duration::from_secs(25);
 
 fn bounded_transport(idle: Duration) -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
@@ -266,7 +282,7 @@ fn bounded_transport(idle: Duration) -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
-fn run_sim(schedule: &Schedule) {
+fn run_sim(schedule: &Schedule) -> quic_sim::SimCounters {
     let net = SimNetwork::new(schedule.faults.clone());
     let recorder = Arc::new(Recorder::default());
     {
@@ -279,11 +295,22 @@ fn run_sim(schedule: &Schedule) {
         });
     }
 
-    let report = net.advance(Duration::from_secs(30));
+    let report = net.advance(SIM_DRIVE_BUDGET);
     assert!(
         !report.exhausted,
         "seed {}: schedule exhausted the executor: {report:?}",
         schedule.faults.seed
+    );
+    // A schedule that is still running when the drive budget ends is a hang
+    // that is being waited out (an unbounded await, or an idle timeout larger
+    // than the budget), not a drained world. Report it as such instead of
+    // letting `assert_sim_drained` describe it as residue.
+    assert!(
+        !report.timed_out,
+        "seed {}: world still busy after {SIM_DRIVE_BUDGET:?} of virtual time: \
+         {report:?} leftovers={}",
+        schedule.faults.seed,
+        net.debug_leftovers()
     );
 
     // INV-3 verdicts.
@@ -297,6 +324,7 @@ fn run_sim(schedule: &Schedule) {
     }
     // INV-1 (sim half): books closed, world drained.
     assert_sim_drained(&net, &format!("seed {}", schedule.faults.seed));
+    net.counters()
 }
 
 async fn run_sim_scenario(net: SimNetwork, schedule: &Schedule, recorder: Arc<Recorder>) {
@@ -315,7 +343,15 @@ async fn run_sim_scenario(net: SimNetwork, schedule: &Schedule, recorder: Arc<Re
     let mut clients = Vec::new();
     let mut client_endpoints = Vec::new();
     for index in 0..schedule.connections {
-        let client = quic_sim::sim_client_endpoint(&net, cert.clone());
+        // Both ends get the scenario's bounded transport. With only the
+        // server bounded, a connection whose handshake lost every
+        // retransmission keeps quinn's default 30 s idle timeout and stalls
+        // the whole schedule (findings #64).
+        let client = quic_sim::sim_client_endpoint_with_transport(
+            &net,
+            cert.clone(),
+            Some(bounded_transport(IDLE_TIMEOUT)),
+        );
         client_endpoints.push(client.clone());
         clients.push(sim_client_run(
             net.clone(),
@@ -866,6 +902,83 @@ fn diff1_same_schedule_same_verdict_across_legs() {
     );
     forward_verdict.expect("forward leg");
     reverse_verdict.expect("reverse leg");
+}
+
+// ─── Regression pins (findings #64) ────────────────────────────────────
+
+/// The fault profile the findings #64 schedules share: loss+dup high enough
+/// that a client's handshake retransmissions can be lost wholesale, which is
+/// the shape that used to stall the world.
+fn findings64_faults(seed: u64) -> SimFaultSchedule {
+    SimFaultSchedule {
+        seed,
+        loss: 0.1723148341700197,
+        reorder: None,
+        dup: 0.0825411506396733,
+        delay: (Duration::from_millis(3), Duration::from_millis(1)),
+        partition: Vec::new(),
+        mtu: Some(1482),
+    }
+}
+
+/// The shape the proptest shrank to: 3 connections, 4 uni streams each,
+/// stateless retry on, one idle-advance op.
+fn findings64_schedule(seed: u64, payload: usize) -> Schedule {
+    Schedule {
+        connections: 3,
+        streams_per_conn: 4,
+        payload,
+        use_retry: true,
+        faults: findings64_faults(seed),
+        reverse: false,
+        ops: vec![Op::IdleAdvanceMs(202)],
+    }
+}
+
+/// Findings #64 pin 1: the Schedule proptest shrank to. It never reproduced
+/// deterministically before the harness was made replayable (the same input
+/// emitted 127/132/156/176 datagrams on different runs — see the determinism
+/// notes in `common/quic_sim`), so this is the verbatim recorded case kept as
+/// a single-run probe.
+#[test]
+fn findings64_recorded_schedule_drains() {
+    run_sim(&findings64_schedule(5161815419672434033, 3227));
+}
+
+/// Findings #64 pin 2, mechanism: with loss+dup eating a client handshake's
+/// retransmissions, that connection only ends through an idle timeout. The
+/// scenario must bound *both* transports (`IDLE_TIMEOUT`), otherwise the one
+/// stuck connection waits out quinn's 30 s `TransportConfig::default()` idle
+/// timeout — longer than any legitimate schedule and past the drive budget —
+/// and the world is reported as residue (12 tasks spawned, 4–5 completed)
+/// while the surviving tasks are simply waiting on that 30 s timer.
+/// Reverting `sim_client_endpoint_with_transport(.., Some(bounded_transport
+/// (IDLE_TIMEOUT)))` in `run_sim_scenario` makes this test fail.
+#[test]
+fn findings64_lost_handshake_is_bounded_by_the_scenario_idle_timeout() {
+    // seed 182 stalls on client 1003's handshake; seed 77 stalls on the
+    // transfer path. Both overshot a 30 s drive budget by a few hundred ms.
+    for seed in [182u64, 77] {
+        run_sim(&findings64_schedule(seed, 3227));
+    }
+}
+
+/// Findings #64 pin 3, books: a datagram whose destination socket is already
+/// gone is a drop, not a delivery. Counting it as both made
+/// `packets_submitted + duplicates == packets_delivered + dropped_*` fail by
+/// exactly `dropped_unreachable` (`assert_sim_drained`). This schedule tears
+/// the world down with a datagram still in flight, so it really does produce
+/// one unreachable datagram.
+#[test]
+fn findings64_unreachable_datagram_closes_the_packet_books() {
+    let mut schedule = findings64_schedule(174, 2048);
+    schedule.connections = 2;
+    schedule.ops = Vec::new();
+    let counters = run_sim(&schedule);
+    assert!(
+        counters.dropped_unreachable > 0,
+        "pin must exercise the unreachable path: {counters:?}"
+    );
 }
 
 // ─── Property tests ─────────────────────────────────────────────────────

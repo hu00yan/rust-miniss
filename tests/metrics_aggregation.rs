@@ -11,8 +11,21 @@
 //! interval old without ever being wrong; tests that need turn-fresh values
 //! set the interval to `0`, and the final-publication test proves the exit
 //! path ignores the interval entirely.
+//!
+//! **Publication is a turn-boundary event, not a task event (findings #67).**
+//! A task receipt proves the shard-local counter moved; it proves nothing
+//! about the slot, because the turn that moved the counter publishes only at
+//! its end. So an exact per-shard assertion taken right after the last
+//! receipt is a race against that boundary (the `left: 0` failure shape),
+//! while a scrape that is allowed to be one round behind is not: a round is
+//! cumulative and internally consistent, never wrong. Exact values therefore
+//! come from a publication that provably contains the traffic — the exit
+//! publication after `join`, or the turn-boundary probe receipts used by
+//! `publication_is_visible_without_any_sampler_pass` — and
+//! `findings67_mid_turn_receipt_does_not_imply_publication` pins the
+//! mechanism in a single deterministic run.
 
-use rust_miniss::metrics::{series_descriptors, Merge, MetricType};
+use rust_miniss::metrics::{series_descriptors, Merge, MetricType, MetricsView};
 use rust_miniss::MultiCoreRuntime;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +33,12 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The shared shard-freeze primitive (see `tests/common/probe.rs`), reused here
+/// rather than re-implemented: this binary needs one poll that keeps a shard
+/// inside its turn, and that is exactly what the primitive provides.
+#[path = "common/probe.rs"]
+mod probe;
 
 /// A runtime owns worker threads and pins them to shard CPUs.  Serialize this
 /// binary's runtime tests so concurrent startup/shutdown cannot contend on the
@@ -66,6 +85,54 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Assert the fold invariant every exported series promises, on a structured
+/// view: for each descriptor the unlabelled total equals the fold of the
+/// per-shard values of the same view, and the accessor agrees with the fold.
+///
+/// This holds in *any* publication round — fresh or one round stale — because
+/// a view is assembled from one slot read per shard, so it can be asserted on
+/// a live scrape as well as on the frozen post-`join` one.
+fn assert_merged_total_is_the_shard_fold(view: &MetricsView, phase: &str) {
+    for descriptor in series_descriptors() {
+        let shard_values: Vec<(usize, u64)> = view
+            .runtime
+            .cores
+            .iter()
+            .map(|shard| (shard.core_id, descriptor.read(shard)))
+            .collect();
+        assert!(
+            !shard_values.is_empty(),
+            "{phase}: {} must have at least one shard series",
+            descriptor.name
+        );
+        let folded = match descriptor.merge {
+            Merge::Sum => shard_values
+                .iter()
+                .map(|(_, value)| *value)
+                .fold(0u64, u64::saturating_add),
+            Merge::Max => shard_values
+                .iter()
+                .map(|(_, value)| *value)
+                .max()
+                .unwrap_or(0),
+        };
+        assert_eq!(
+            view.value(descriptor.name, None),
+            Some(folded),
+            "{phase}: {} total does not match the shard fold",
+            descriptor.name
+        );
+        for (core_id, value) in shard_values {
+            assert_eq!(
+                view.value(descriptor.name, Some(core_id)),
+                Some(value),
+                "{phase}: {} accessor disagrees with shard {core_id}",
+                descriptor.name
+            );
+        }
+    }
+}
+
 /// Parse the exposition text into `metric -> {shard label -> value}` plus the
 /// unlabelled total under the `None` key.
 fn parse_exposition(text: &str) -> BTreeMap<&str, BTreeMap<Option<usize>, u64>> {
@@ -105,8 +172,10 @@ fn parse_exposition(text: &str) -> BTreeMap<&str, BTreeMap<Option<usize>, u64>> 
 fn aggregation_is_the_arithmetic_fold_of_every_shard() {
     let _test_lock = runtime_test_lock();
     init_tracing();
-    // Exact per-shard values are asserted below, so publication must be
-    // turn-fresh here: `0` publishes on every loop turn.
+    // Exact per-shard values come from the frozen post-`join` slots, so this
+    // test's correctness does not depend on the cadence knob; `0` keeps the
+    // live scrape above a genuinely turn-boundary publication (see the `#67`
+    // note in the module docs for why that scrape is not asserted exact).
     let _publish_min = set_publish_min_ms("0");
 
     const SHARDS: usize = 2;
@@ -138,11 +207,39 @@ fn aggregation_is_the_arithmetic_fold_of_every_shard() {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
+    // A scrape taken here may predate the turn that carried the receipts:
+    // `tx.send` happens mid-turn and the worker publishes at the *end* of that
+    // turn (findings #67), so the slots can still hold the previous round.
+    // That is sound — a round is complete and cumulative — but it is not
+    // exact, so the live scrape only asserts what holds in any round.
+    let live = runtime.metrics_refresh(Duration::from_secs(2)).unwrap();
+    assert_eq!(live.runtime.cores.len(), SHARDS);
+    assert_eq!(live.runtime.cores[0].core_id, 0);
+    assert_eq!(live.runtime.cores[1].core_id, 1);
+    assert_eq!(live.consecutive_failures, 0, "a slot read cannot fail");
+    assert_merged_total_is_the_shard_fold(&live, "live publication");
+    // A round can lag the traffic by whole turns, never lead it: the published
+    // counters are cumulative, so no round may report more spawns than were
+    // asked for.
+    let live_spawned = live.value("miniss_tasks_spawned_total", None).unwrap();
+    assert!(
+        live_spawned <= TASKS as u64,
+        "a published round must never lead the traffic: {live_spawned} > {TASKS}"
+    );
+
+    // Exact per-shard values need a publication round that provably contains
+    // the traffic. The exit publication is that round: every worker publishes
+    // unconditionally after its last turn and *before* it exits, so once the
+    // workers are joined the slots are frozen at counters that include every
+    // task of this test. This is a happens-before, not a wait.
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .unwrap();
+    runtime.join().unwrap();
+
     let view = runtime.metrics_refresh(Duration::from_secs(2)).unwrap();
-    assert_eq!(view.runtime.cores.len(), SHARDS);
-    assert_eq!(view.runtime.cores[0].core_id, 0);
-    assert_eq!(view.runtime.cores[1].core_id, 1);
-    assert_eq!(view.consecutive_failures, 0, "a slot read cannot fail");
+    assert_eq!(view.consecutive_failures, 0, "frozen slots stay readable");
+    assert_merged_total_is_the_shard_fold(&view, "final publication");
 
     let rendered = view.render_prometheus();
     let parsed = parse_exposition(&rendered);
@@ -196,10 +293,118 @@ fn aggregation_is_the_arithmetic_fold_of_every_shard() {
         assert_eq!(view.value(descriptor.name, None), Some(folded));
     }
 
+    // Nothing was lost between the live round and the final one: the live
+    // scrape was a prefix of the final counters, not a different quantity.
+    assert!(
+        view.runtime.cores[0].tasks_spawned >= live.runtime.cores[0].tasks_spawned,
+        "the live round must be a prefix of the final counters"
+    );
+    assert!(
+        view.value("miniss_tasks_spawned_total", None).unwrap() >= live_spawned,
+        "the live round must be a prefix of the final counters"
+    );
+}
+
+/// Finding #67 mechanism pin: a task receipt proves the shard-local counter
+/// moved, not that the slot carries it.
+///
+/// Publication is a turn-boundary event: the worker drains the start recipe,
+/// counts the spawn, polls the task — all inside one turn — and copies the
+/// counters into its slot only when that turn ends. This probe keeps a shard
+/// inside exactly one such turn (the task announces itself and then holds the
+/// poll until the test releases a gate) and reads the slot while the turn is
+/// still in flight. The slot must still hold the previous round (all-zero on a
+/// fresh shard) even though the shard has already counted this task's spawn.
+/// That is the `left: 0` shape the fold test used to fail with under load —
+/// the counter was never lost, the read simply preceded the boundary.
+///
+/// The second half is the discrimination against "increments are lost":
+/// after the workers exit, the exit publication carries the same increment
+/// exactly. So a stale read and a lost increment are distinguishable in one
+/// deterministic run, with no load and no repetition.
+#[test]
+fn findings67_mid_turn_receipt_does_not_imply_publication() {
+    let _test_lock = runtime_test_lock();
+    init_tracing();
+    let _publish_min = set_publish_min_ms("0");
+
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+
+    // Released by the test, read by the shard: it ends the in-flight turn.
+    let release = Arc::new(AtomicBool::new(false));
+    let (running_tx, running_rx) = mpsc::channel();
+    // The primitive's own entry signal is unused here: this task sends its own
+    // receipt before it starts freezing.
+    let (entered_tx, _entered_rx) = mpsc::sync_channel::<()>(1);
+    let shard_release = Arc::clone(&release);
+    runtime
+        .start_on(0, move || async move {
+            // Sent from inside the turn: the start recipe has been drained and
+            // counted on this shard, and no boundary publication can have run
+            // since (drain and poll are the same turn; publish is its end).
+            running_tx.send(()).unwrap();
+            // Freeze in slices against the gate instead of for a fixed
+            // duration: the pin's ordering must not depend on how long the
+            // reading thread takes, or it would be load-sensitive again (see
+            // `busy_spin_poll` for the primitive itself). Each slice keeps
+            // this task inside its poll, so the shard never reaches the turn
+            // boundary until the test releases it. The deadline bounds a lost
+            // release to a failure, never a hang.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !shard_release.load(Ordering::Acquire) && Instant::now() < deadline {
+                probe::busy_spin_poll(Duration::from_millis(10), entered_tx.clone()).await;
+            }
+        })
+        .unwrap();
+
+    running_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Read first, release the shard second, assert third: the assertions below
+    // are allowed to panic, and a panicking test thread must never leave a
+    // shard spinning inside its turn.
+    let mid_turn = runtime.metrics_view().unwrap();
+    let mid_turn_spawned_shard_0 = mid_turn.value("miniss_tasks_spawned_total", Some(0));
+    let mid_turn_spawned_total = mid_turn.value("miniss_tasks_spawned_total", None);
+    release.store(true, Ordering::Release);
+
+    assert_eq!(mid_turn.consecutive_failures, 0);
+    assert_eq!(
+        mid_turn_spawned_shard_0,
+        Some(0),
+        "a scrape inside a turn must read the previous publication round, not \
+         the counters this turn already moved (finding #67)"
+    );
+    assert_eq!(mid_turn_spawned_total, Some(0));
+    // The fold invariant is still exact in that stale round — a round is a
+    // complete snapshot of every shard, so staleness never makes it incoherent.
+    assert_merged_total_is_the_shard_fold(&mid_turn, "mid-turn publication");
+
     runtime
         .shutdown_with_timeout(Duration::from_secs(5))
         .unwrap();
     runtime.join().unwrap();
+
+    // Nothing was lost: the exit publication carries the increment the
+    // mid-turn scrape could not see yet.
+    let final_view = runtime.metrics_view().unwrap();
+    assert_eq!(
+        final_view.value("miniss_tasks_spawned_total", Some(0)),
+        Some(1)
+    );
+    assert_eq!(
+        final_view.value("miniss_tasks_completed_total", Some(0)),
+        Some(1)
+    );
+    assert!(
+        final_view
+            .value("miniss_tasks_polled_total", Some(0))
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(
+        final_view.value("miniss_tasks_spawned_total", None),
+        Some(1)
+    );
 }
 
 #[test]
@@ -588,8 +793,15 @@ fn concurrent_scrapes_during_worker_activity_stay_consistent() {
         "the scraper must have completed at least one scrape"
     );
 
-    // Convergence: once traffic quiesces and publication settles, one more
-    // scrape must show exactly the traffic's terminal state, per shard.
+    // Convergence: the terminal per-shard state is read from the frozen slots
+    // after the workers are joined, i.e. from the exit publication that runs
+    // after each worker's last turn (findings #67). A scrape taken while the
+    // workers are alive can legitimately be one publication round behind the
+    // receipts, so "quiesced" alone would not make this assertion exact.
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .unwrap();
+    runtime.join().unwrap();
     let view = runtime.metrics_refresh(Duration::from_secs(2)).unwrap();
     assert_eq!(
         view.value("miniss_tasks_spawned_total", None),
@@ -607,9 +819,4 @@ fn concurrent_scrapes_during_worker_activity_stay_consistent() {
         view.value("miniss_tasks_spawned_total", Some(1)),
         Some(TASKS_PER_SHARD as u64)
     );
-
-    runtime
-        .shutdown_with_timeout(Duration::from_secs(5))
-        .unwrap();
-    runtime.join().unwrap();
 }

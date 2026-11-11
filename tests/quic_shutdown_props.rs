@@ -5,21 +5,33 @@
 //!   within the bound, publishes `Drained`, and the runtime still
 //!   terminates through repeated bounded shutdowns with an all-zero
 //!   snapshot (INV-6, including the duplicate-shutdown injection).
-//! - `guard_drop_reports_drain_outcome`: dropping the guard with a live
-//!   connection posts the bounded background drain and the owner can
-//!   observe `Drained` through the shared status after the drop.
+//! - `guard_drop_reports_drain_outcome`: dropping the guard with a live,
+//!   **already-accepted** connection posts the bounded background drain and
+//!   the owner can observe `Drained` through the shared status after the
+//!   drop.
+//! - `drop_with_accept_in_flight_publishes_timed_out` (findings #66): the
+//!   deterministic single-run probe of the accept/drop ordering. If the
+//!   endpoint is closed while a server-side connection is still in flight at
+//!   the accept point, that connection cannot drain inside the guard's bound
+//!   (its teardown waits out quinn's 3×PTO closing timer, ~3.07 s at the
+//!   default initial RTT), so the drop path must publish `TimedOut`, not
+//!   `Drained`, and the accept point sees a closed endpoint. This is why the
+//!   drop leg above gates on the accept receipt before it drops the guard.
 //! - `driver_loss_is_bounded_visible` (D28/台账 #33): when the runtime
 //!   shuts down underneath a live endpoint — the shape of the silent
 //!   driver-loss race in `src/quic.rs:52-62` — the guard's bounded drain
 //!   fails within the bound with `DrainError::TimedOut` and publishes
 //!   `TimedOut`, instead of hanging forever.
 
+#[path = "common/probe.rs"]
+mod probe;
+
 #[path = "common/quiescent.rs"]
 mod quiescent;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rust_miniss::quic::shutdown::{DrainState, QuicEndpointGuard};
-use rust_miniss::quic::QuicAcceptor;
+use rust_miniss::quic::{AcceptorCounters, QuicAcceptor};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::sync::Arc;
 use std::time::Duration;
@@ -174,6 +186,24 @@ fn guard_drains_bounded_and_visible() {
 
 /// A3 drop path: dropping the guard with a live connection posts the
 /// bounded background drain; the owner observes the outcome afterwards.
+///
+/// Findings #66 (recurring flake): the accept point and the drop live on
+/// different threads, so the leg must establish the server-side **accept
+/// receipt** before it drops the guard. Without it the drop wins the race
+/// against the server-side accept often enough to matter under full-suite
+/// load, and the endpoint is then closed with a connection still in flight at
+/// the accept point — a state whose teardown waits out quinn's 3×PTO closing
+/// timer (~3.07 s at the default initial RTT), i.e. longer than the drain
+/// bound. That state is pinned deterministically by
+/// `drop_with_accept_in_flight_publishes_timed_out` below; here the
+/// receipt makes the drop observe exactly what this leg claims to exercise:
+/// the drain of a *tracked* (already accepted) connection.
+///
+/// The receipt is the acceptor's own shard-local counter snapshot (`accepted`
+/// / `active`), not just "the task returned", so the assertion also fails if
+/// the connection stops being tracked at the accept point. The acceptor never
+/// panics: a panic inside a shard task is caught and logged, and would leave
+/// this leg asserting on a raced drop instead of on the receipt.
 #[test]
 fn guard_drop_reports_drain_outcome() {
     let _leg_lock = REAL_LEG_LOCK.lock();
@@ -197,8 +227,10 @@ fn guard_drop_reports_drain_outcome() {
         let guard = QuicEndpointGuard::new(endpoint, Arc::clone(&runtime), DRAIN_TIMEOUT);
         let status = guard.status();
 
-        // Acceptor on the endpoint's shard: hold the connection until the
-        // guard's background drain has reported.
+        // Acceptor on the endpoint's shard: accept one connection, report the
+        // accept-point accounting as the receipt, then hold the connection
+        // until the guard's background drain has reported.
+        let (receipt_tx, receipt_rx) = futures::channel::oneshot::channel::<AcceptorCounters>();
         let (hold_tx, hold_rx) = futures::channel::oneshot::channel::<()>();
         runtime
             .start_on(0, {
@@ -209,10 +241,11 @@ fn guard_drop_reports_drain_outcome() {
                         Arc::new(rust_miniss::quic::QuicLimits::default()),
                     );
                     let accepted = acceptor.next_connection().await;
-                    assert!(accepted.is_some(), "connection not accepted");
+                    let _ = receipt_tx.send(acceptor.counters());
                     let _ = hold_rx.await;
                     // The task keeps its connection handle until here; the
                     // guard's close has already drained the endpoint.
+                    drop(accepted);
                 }
             })
             .expect("admit acceptor task");
@@ -227,6 +260,20 @@ fn guard_drop_reports_drain_outcome() {
         client.set_default_client_config(client_config(&cert));
         let connection = connect_client(&mut client, addr).await;
         drop(connection);
+
+        // Accept receipt (findings #66): the connection is accepted *and*
+        // tracked by the endpoint before the guard is dropped. Bounded, and
+        // loud if the race is lost instead of silently dropping early.
+        let counters = rust_miniss::timer::timeout(BOUND, receipt_rx)
+            .await
+            .expect("accept receipt bounded")
+            .expect("accept receipt delivered");
+        assert_eq!(
+            (counters.accepted, counters.active),
+            (1, 1),
+            "the drop leg must drop the guard with a tracked (already accepted) \
+             connection; accept point saw {counters:?}"
+        );
 
         // Drop with a live connection: the background drain runs.
         drop(guard);
@@ -246,6 +293,173 @@ fn guard_drop_reports_drain_outcome() {
     });
 
     guard_runtime.finish_quiescent("a3 guard drop");
+}
+
+/// Findings #66 mechanism probe — deterministic, single run, no load needed.
+///
+/// The observed flake was one lost ordering: the leg treated the *client's*
+/// handshake completion as if it were the *server's* accept receipt. When the
+/// drop then closed the endpoint while the server-side accept was still in
+/// flight, the connection could not drain inside the guard's bound — measured
+/// at ~3.07 s, quinn's 3×PTO closing timer for a connection closed before its
+/// handshake finished, against a 2 s bound — so the drop path published
+/// `TimedOut` and the accept point saw a closed endpoint (`None`): the two
+/// messages the flake reported. Under six CPU hogs that in-flight state came
+/// up in roughly half the runs; with the receipt it is ~0.1 s and never
+/// happens.
+///
+/// This probe pins the consequence that makes the ordering mandatory. It holds
+/// the accept in flight *by construction* instead of racing for it:
+///
+/// 1. the client lives on its own one-core runtime, and only `connect` is
+///    called (its handshake is never awaited),
+/// 2. the accept point on the server shard takes the arrival's `Incoming` and
+///    calls `Incoming::accept()`, so the connection is tracked by the endpoint
+///    (`recv_state.connections`) exactly like `QuicAcceptor`'s accept point,
+///    and `Connecting` is never polled: the accept is in flight,
+/// 3. the client's shard is frozen with one `busy_spin_poll` turn
+///    (`tests/common/probe.rs`) right after its first flight, so its handshake
+///    can never finish — the in-flight accept stays in flight for the whole
+///    probe instead of for the ~3 s the load race produced,
+/// 4. the guard is dropped (endpoint closed) with that accept in flight.
+///
+/// Pinned outcome: the drop path publishes the truthful terminal `TimedOut`
+/// inside its bound — never a silent `Drained` (which would claim a drained
+/// endpoint while an unobserved accept is still held open) and never a hang.
+/// That is the outcome the drop leg above makes unreachable by gating on the
+/// accept receipt before it drops the guard.
+///
+/// Overturn condition: if an endpoint ever reaches idle while an accept is
+/// still in flight, this probe publishes `Drained` and fails on purpose — the
+/// drop path's `Drained` promise would then have to be re-decided, not
+/// silently widened.
+#[test]
+fn drop_with_accept_in_flight_publishes_timed_out() {
+    let _leg_lock = REAL_LEG_LOCK.lock();
+    let guard_runtime = quiescent::QuiescenceGuard::start(Some(1));
+    let runtime = Arc::clone(guard_runtime.runtime());
+    // The client gets its own one-core runtime so its shard can be frozen in a
+    // single poll; a shared runtime would freeze the server shard too.
+    let client_runtime = rust_miniss::MultiCoreRuntime::new(Some(1)).expect("client runtime");
+    let app = rust_miniss::Runtime::new();
+    let (cert, key) = certs();
+
+    app.block_on(async {
+        let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
+            rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
+        );
+        let client_quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
+            rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&client_runtime)),
+        );
+        let endpoint = quinn::Endpoint::new(
+            Default::default(),
+            Some(server_config(&cert, &key)),
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("bind server"),
+            Arc::clone(&quic_runtime),
+        )
+        .expect("server endpoint");
+        let addr = endpoint.local_addr().expect("server addr");
+        let guard = QuicEndpointGuard::new(endpoint, Arc::clone(&runtime), DRAIN_TIMEOUT);
+        let status = guard.status();
+
+        // The accept point, hand-driven so the close is ordered against the
+        // *accept* and never against the handshake.
+        let (tracked_tx, tracked_rx) = futures::channel::oneshot::channel::<bool>();
+        let (engaged_tx, engaged_rx) = futures::channel::oneshot::channel::<()>();
+        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+        let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
+        runtime
+            .start_on(0, {
+                let endpoint = guard.endpoint().clone();
+                move || async move {
+                    let incoming = endpoint.accept().await.expect("arrival");
+                    let connecting = incoming.accept();
+                    let _ = tracked_tx.send(connecting.is_ok());
+                    // `Connecting` is never polled: the application has not
+                    // observed the accept, and it stays that way.
+                    let _ = engaged_tx.send(());
+                    let _ = release_rx.await;
+                    drop(connecting);
+                    let _ = done_tx.send(());
+                }
+            })
+            .expect("admit accept point");
+
+        let mut client = quinn::Endpoint::new(
+            Default::default(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client"),
+            client_quic_runtime,
+        )
+        .expect("client endpoint");
+        client.set_default_client_config(client_config(&cert));
+        let connecting = client.connect(addr, "localhost").expect("connect");
+
+        // Freeze the client's shard after its first flight (the arrival
+        // receipt below proves the flight left) and before it can act on the
+        // server's response, so the server-side handshake can never finish.
+        let (spin_entered_tx, spin_entered_rx) = std::sync::mpsc::sync_channel(1);
+        client_runtime
+            .start_on(0, move || {
+                probe::busy_spin_poll(Duration::from_secs(3), spin_entered_tx)
+            })
+            .expect("admit client freeze");
+
+        // Receipt: the arrival is tracked at the endpoint while the accept is
+        // still unobserved by the application.
+        let tracked = rust_miniss::timer::timeout(BOUND, tracked_rx)
+            .await
+            .expect("accept tracked receipt bounded")
+            .expect("accept tracked receipt delivered");
+        assert!(
+            tracked,
+            "the probe needs the accept tracked at the endpoint before the close"
+        );
+        rust_miniss::timer::timeout(BOUND, engaged_rx)
+            .await
+            .expect("accept point engaged bounded")
+            .expect("accept point engaged");
+        spin_entered_rx
+            .recv_timeout(BOUND)
+            .expect("client shard frozen");
+
+        // Close the endpoint with the accept still in flight.
+        drop(guard);
+
+        // The drop path must say out loud that it could not drain in the
+        // bound: it cannot reach idle while the in-flight accept holds the
+        // connection.
+        let deadline = std::time::Instant::now() + DRAIN_TIMEOUT * 2;
+        while matches!(status.state(), DrainState::Open | DrainState::Closing)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            status.state(),
+            DrainState::TimedOut,
+            "an accept in flight across the close must drain to TimedOut inside the \
+             bound, never to a silent Drained"
+        );
+
+        // Release the accept only after the outcome was observed, then tear
+        // the probe down in order: client endpoint, accept point, then the
+        // frozen client shard.
+        let _ = release_tx.send(());
+        rust_miniss::timer::timeout(BOUND, done_rx)
+            .await
+            .expect("accept point released bounded")
+            .expect("accept point released");
+        drop(connecting);
+        drop(client);
+    });
+
+    // Process hygiene: the frozen client runtime is shut down and joined
+    // before the quiescence oracle measures, so its fds and threads are gone.
+    let _ = client_runtime.shutdown_with_timeout(Duration::from_secs(3));
+    let _ = client_runtime.join();
+    drop(client_runtime);
+    guard_runtime.finish_quiescent("a3 accept-in-flight drop");
 }
 
 /// D28/台账 #33: the silent driver-loss race made bounded-visible. The

@@ -1,5 +1,7 @@
 //! Shared deterministic chaos primitives for the cross-shard delivery and
-//! shard-freeze probes (`spawn_delivery_probe.rs`, `chaos_shard_freeze.rs`).
+//! shard-freeze probes (`spawn_delivery_probe.rs`, `chaos_shard_freeze.rs`) and
+//! for the findings #66 quic accept-in-flight probe
+//! (`quic_shutdown_props.rs::drop_with_accept_in_flight_publishes_timed_out`).
 //!
 //! Included via `#[path = "common/probe.rs"] mod probe;` in each binary, so
 //! every helper may be dead in some binaries; unused ones carry an explicit
@@ -16,7 +18,7 @@ use std::time::{Duration, Instant};
 /// its inbox, so any invented admission-ack wait would block for the full
 /// duration. Deterministic by construction: the spin is wall-clock bounded
 /// and the assertion margins (100 ms vs >= 280 ms) are wide.
-#[allow(dead_code)] // consumed by the spawn-delivery and shard-freeze binaries
+#[allow(dead_code)] // consumed by the spawn-delivery, shard-freeze, and quic #66 binaries
 pub fn busy_spin_poll(
     duration: Duration,
     entered: std::sync::mpsc::SyncSender<()>,

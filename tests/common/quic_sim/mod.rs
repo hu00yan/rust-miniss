@@ -15,7 +15,6 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncTimer, AsyncUdpSocket, Runtime as QuinnRuntime, UdpPoller};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rcgen::generate_simple_self_signed;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -213,6 +212,17 @@ impl World {
             let Some((from, to, data)) = self.deliveries.remove(&(at, seq)) else {
                 continue;
             };
+            if !self.sockets.contains_key(&to) {
+                // The owning socket is gone: the datagram is a drop, not a
+                // delivery. Counting it as both breaks the book equation
+                // `submitted + duplicates == delivered + dropped_*`.
+                self.counters.dropped_unreachable += 1;
+                self.trace.push(TraceEvent::Dropped {
+                    seq,
+                    reason: "unreachable",
+                });
+                continue;
+            }
             self.counters.packets_delivered += 1;
             self.trace.push(TraceEvent::Delivered {
                 seq,
@@ -221,16 +231,15 @@ impl World {
                 to,
                 len: data.len(),
             });
-            if let Some(socket) = self.sockets.get_mut(&to) {
-                socket.queue.push_back((
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), from),
-                    data,
-                ));
-                if let Some(waker) = socket.recv_waker.take() {
-                    wakers.push(waker);
-                }
-            } else {
-                self.counters.dropped_unreachable += 1;
+            let Some(socket) = self.sockets.get_mut(&to) else {
+                unreachable!("socket presence checked above")
+            };
+            socket.queue.push_back((
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), from),
+                data,
+            ));
+            if let Some(waker) = socket.recv_waker.take() {
+                wakers.push(waker);
             }
             let queued = self.total_queued_bytes();
             self.counters.peak_unread_socket_bytes =
@@ -656,8 +665,15 @@ impl AsyncUdpSocket for SimUdpSocket {
         ))
     }
 
+    // Trait default (`true`) on purpose: a memory pipe has no path MTU to
+    // discover, and claiming otherwise makes quinn run MTU-discovery probes
+    // whose failures the `mtu` knob (or plain loss) misreports as black
+    // holes. quinn-proto asserts on the resulting state
+    // (`mtud.rs:88 "MTUD is only active after the connection has been fully
+    // established"`) and aborts the test binary through a poisoned lock, so
+    // the sim does not opt into MTUD.
     fn may_fragment(&self) -> bool {
-        false
+        true
     }
 }
 
@@ -758,14 +774,24 @@ impl AsyncTimer for SimTimer {
     }
 }
 
-/// One rcgen self-signed "localhost" certificate pair (methodology §9.5:
+/// Checked-in self-signed "localhost" certificate pair (methodology §9.5:
 /// handshake-success claims only, no byte-level TLS replay).
+///
+/// It is a *fixture*, not a generated cert, because the world is only
+/// replayable if the handshake bytes are fixed: a fresh rcgen pair per run
+/// yields a different certificate DER length (ECDSA signature integers are
+/// DER-encoded, so their length varies), which changes TLS record sizes, the
+/// datagram segmentation, and therefore every subsequent `submit` and RNG
+/// draw. With a random cert the same `Schedule` produced different worlds
+/// run to run (findings #64: the recorded replay emitted 127/132/156
+/// datagrams for the same schedule).
 #[allow(dead_code)] // consumed by the canary + property binaries
 pub fn sim_certs() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-    let cert = generate_simple_self_signed(vec!["localhost".into()]).expect("rcgen self-signed");
+    const CERT_DER: &[u8] = include_bytes!("sim_test_cert.der");
+    const KEY_DER: &[u8] = include_bytes!("sim_test_key.der");
     (
-        cert.cert.into(),
-        PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+        CertificateDer::from(CERT_DER.to_vec()),
+        PrivateKeyDer::Pkcs8(KEY_DER.to_vec().into()),
     )
 }
 
@@ -801,6 +827,20 @@ fn sim_crypto_client(cert: &CertificateDer<'static>) -> quinn::crypto::rustls::Q
     QuicClientConfig::try_from(crypto).expect("quic client crypto")
 }
 
+/// Endpoint config with a seeded protocol RNG.
+///
+/// quinn-proto derives connection IDs, retry tokens and stateless-reset
+/// padding from a per-endpoint `StdRng` seeded from the OS by default, so
+/// the same `SimFaultSchedule` produced different packet *contents and
+/// lengths* on every run (findings #64: identical schedules emitted
+/// 127/132/156/176 datagrams). Seeding it is what makes a failure
+/// replayable at all.
+fn sim_endpoint_config(tag: u8) -> quinn::EndpointConfig {
+    let mut config = quinn::EndpointConfig::default();
+    config.rng_seed(Some([tag; 32]));
+    config
+}
+
 /// Bind a server endpoint over the sim network; the returned certificate is
 /// what clients must trust.
 #[allow(dead_code)] // consumed by the canary + property binaries
@@ -814,7 +854,7 @@ pub fn sim_server_endpoint(
     server_config.transport = transport.unwrap_or_default();
     let (socket, addr) = net.bind();
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        sim_endpoint_config(0x51),
         Some(server_config),
         socket,
         net.runtime(),
@@ -824,12 +864,30 @@ pub fn sim_server_endpoint(
 }
 
 /// Bind a client endpoint over the sim network trusting `cert`.
+#[allow(dead_code)] // consumed by the canary + acceptor binaries
 pub fn sim_client_endpoint(net: &SimNetwork, cert: CertificateDer<'static>) -> quinn::Endpoint {
+    sim_client_endpoint_with_transport(net, cert, None)
+}
+
+/// Bind a client endpoint with an explicit transport configuration.
+///
+/// The transport is a scenario decision, not a sim decision: quinn's
+/// `TransportConfig::default()` carries a 30 s `max_idle_timeout`, so a
+/// scenario that only bounds the *server* transport lets a connection whose
+/// handshake lost its retransmissions stall the world for 30 s — longer than
+/// the test's own idle budget and long enough to overshoot a bounded drive
+/// window (findings #64). Scenarios that reason about a bounded world must be
+/// able to bound both ends.
+pub fn sim_client_endpoint_with_transport(
+    net: &SimNetwork,
+    cert: CertificateDer<'static>,
+    transport: Option<Arc<quinn::TransportConfig>>,
+) -> quinn::Endpoint {
     let mut client_config = quinn::ClientConfig::new(Arc::new(sim_crypto_client(&cert)));
-    client_config.transport_config(Arc::new(quinn::TransportConfig::default()));
+    client_config.transport_config(transport.unwrap_or_default());
     let (socket, _) = net.bind();
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        sim_endpoint_config(0xc1),
         None,
         socket,
         net.runtime(),

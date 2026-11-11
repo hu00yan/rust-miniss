@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fcdd730b0331cc06ac12dcb05ae48e6fe06e23e8e80355fe900ccd896f815298 # shrinks to schedule = Schedule { connections: 4, streams_per_conn: 1, payload: 3976, use_retry: true, faults: SimFaultSchedule { seed: 2329790436891780714, loss: 0.01350687551012124, reorder: None, dup: 0.08759216862448432, delay: (5ms, 1ms), partition: [], mtu: Some(1267) }, reverse: false, ops: [IdleAdvanceMs(97), ShutdownDup, ShutdownDup, DropClient { index: 7257249338962268872, at: MidTransfer }] }
