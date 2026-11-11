@@ -59,6 +59,7 @@ pub mod multicore;
 pub mod net;
 pub mod quic;
 pub mod signal;
+pub mod sync;
 pub mod task;
 pub mod timer;
 #[cfg(feature = "tls")]
@@ -71,7 +72,7 @@ pub use fs::AsyncFile;
 pub use http::{
     EchoHandler, HttpConnection, HttpHandler, Method, Request, Response, StaticHandler, StatusCode,
 };
-pub use hyper_rt::{MinissHyperExecutor, MinissHyperTimer};
+pub use hyper_rt::{MinissHyperExecutor, MinissHyperTimer, MinissLocalHyperExecutor};
 pub use io::{
     CompletionKind, DefaultEventLoopDriver, EventLoopDriver, IoContext, IoError, IoProvider,
     IoToken, NoopIoProvider, Op, ResourceBalanceSnapshot, SimulatedLoopDriver,

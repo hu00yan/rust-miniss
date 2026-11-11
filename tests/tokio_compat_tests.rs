@@ -1,5 +1,4 @@
 use futures::future;
-use futures::io::{AsyncReadExt as FuturesAsyncReadExt, AsyncWriteExt as FuturesAsyncWriteExt};
 use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
 use rust_miniss::Runtime;
 use std::net::SocketAddr;

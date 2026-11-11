@@ -1,0 +1,399 @@
+//! Pinning tests for the native `tokio::io` impls on miniss types (AGENTS.md
+//! MUST #10).
+//!
+//! The compatibility surface under test is `src/compat.rs`: `tokio::io`
+//! `AsyncRead`/`AsyncWrite` implemented **directly on
+//! `rust_miniss::net::AsyncTcpStream`**, with no wrapper newtype and no
+//! `tokio_util::compat` step. Every promise in that module's semantics mapping
+//! tables has a named test here; the rows that say "use the miniss name
+//! instead" (`timer`, `spawn_local`, `sync`, the listener, the datagram
+//! socket) are pinned against those native miniss APIs.
+//!
+//! Every wait is bounded with `rust_miniss::timer::timeout`, so a promise that
+//! is removed makes its test **fail** at the bound instead of hanging. No test
+//! here is skipped by an ignore attribute, and no wait is unbounded.
+//!
+//! Compile-time promises (`!Send`, `Unpin`, trait surface, re-export identity of
+//! the native API) are pinned with type assertions: removing the promise makes
+//! this test binary fail to compile, which is a failure, not a hang.
+
+use std::io::{IoSlice, Read as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::time::Duration;
+
+use static_assertions::{assert_impl_all, assert_not_impl_any};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use rust_miniss::error::RuntimeError;
+use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket};
+use rust_miniss::{timer, MultiCoreRuntime, Runtime};
+
+/// Upper bound for any single wait in this file. Generous for loopback I/O and
+/// small enough that a broken promise fails the suite quickly.
+const BOUND: Duration = Duration::from_secs(10);
+
+fn loopback() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+}
+
+/// A connected std peer plus its miniss-side stream, so a test can observe real
+/// socket bytes (including EOF) from outside the shard.
+fn connected_pair() -> (AsyncTcpStream, StdTcpStream) {
+    let std_listener = StdTcpListener::bind(loopback()).expect("bind std listener");
+    let addr = std_listener.local_addr().expect("std local_addr");
+    let peer = StdTcpStream::connect(addr).expect("std connect");
+    peer.set_read_timeout(Some(BOUND)).expect("read timeout");
+    let (server_side, _) = std_listener.accept().expect("std accept");
+    (AsyncTcpStream::from(server_side), peer)
+}
+
+// ─── Compile-time pins ──────────────────────────────────────────────────────
+
+#[test]
+fn native_stream_is_shard_local_and_speaks_tokio_io() {
+    // A connected stream owns shard-affine state (descriptor lease, borrowed
+    // read/write adapter, multishot arm), so it is `!Send + !Sync` by
+    // construction (AGENTS.md MUST #3). Tokio's `TcpStream` is migratable; ours
+    // is not, and that difference is the point of the port, not an accident.
+    assert_not_impl_any!(AsyncTcpStream: Send, Sync);
+
+    // A datagram socket carries no armed-op adaptation state, so it stays
+    // `Send + Sync`. Pinned so no compatibility wrapper re-introduces an `Rc`
+    // around it and silently narrows the type.
+    assert_impl_all!(AsyncUdpSocket: Send, Sync);
+
+    // The whole point: the ecosystem traits are satisfied by the miniss type
+    // itself, and `Unpin` holds because every generic consumer requires it.
+    fn assert_tokio_stream<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>() {}
+    assert_tokio_stream::<AsyncTcpStream>();
+
+    // The `futures::io` impls are not replaced by the addition above.
+    fn assert_futures_stream<T: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin>() {}
+    assert_futures_stream::<AsyncTcpStream>();
+}
+
+// ─── AsyncRead / AsyncWrite on AsyncTcpStream ───────────────────────────────
+
+#[test]
+fn native_tcp_stream_roundtrip_without_compat() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let mut listener = AsyncTcpListener::bind(loopback()).expect("bind listener");
+        let addr = listener.local_addr().expect("listener local_addr");
+        assert_ne!(addr.port(), 0, "local_addr must report the bound port");
+
+        let server = async {
+            let (mut stream, _peer) = listener.accept().await.expect("accept");
+            // `tokio::io::AsyncWrite` / `AsyncRead` on the bare miniss stream:
+            // no `Compat`, no facade newtype.
+            stream.write_all(b"pong").await.expect("server write");
+            stream.flush().await.expect("server flush");
+            let mut echoed = [0u8; 4];
+            stream.read_exact(&mut echoed).await.expect("server read");
+            assert_eq!(&echoed, b"ping");
+        };
+
+        let client = async move {
+            let mut stream = AsyncTcpStream::connect(addr).await.expect("connect");
+            stream.write_all(b"ping").await.expect("client write");
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await.expect("client read");
+            assert_eq!(&buf, b"pong");
+        };
+
+        timer::timeout(BOUND, async { futures::future::join(server, client).await })
+            .await
+            .expect("the native tokio::io roundtrip must complete within the bound");
+    });
+}
+
+#[test]
+fn native_tcp_stream_shutdown_sends_eof_to_the_peer() {
+    let (mut stream, mut peer) = connected_pair();
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        timer::timeout(BOUND, async {
+            stream
+                .write_all(b"bye")
+                .await
+                .expect("write before shutdown");
+            stream.flush().await.expect("flush");
+            stream
+                .shutdown()
+                .await
+                .expect("poll_shutdown must map to shutdown(SHUT_WR)");
+        })
+        .await
+        .expect("write + shutdown must complete within the bound");
+    });
+
+    // Outside the shard: the peer must see the payload and then a real EOF.
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received)
+        .expect("read to EOF must succeed once the half-close lands");
+    assert_eq!(received, b"bye");
+}
+
+#[test]
+fn native_tcp_stream_reports_vectored_writes() {
+    let (mut stream, mut peer) = connected_pair();
+    assert!(
+        tokio::io::AsyncWrite::is_write_vectored(&stream),
+        "AsyncTcpStream implements writev, so the tokio impl must report it"
+    );
+
+    let runtime = Runtime::new();
+    let written = runtime.block_on(async {
+        let written = timer::timeout(
+            BOUND,
+            stream.write_vectored(&[IoSlice::new(b"head"), IoSlice::new(b"body")]),
+        )
+        .await
+        .expect("a vectored write must complete within the bound")
+        .expect("write_vectored");
+        timer::timeout(BOUND, stream.flush())
+            .await
+            .expect("flush must complete within the bound")
+            .expect("flush");
+        written
+    });
+
+    // A single call may report a partial write; the pin is that both slices are
+    // considered, in order, and that the reported count matches the bytes the
+    // peer actually receives.
+    assert!(written > 0, "a 8-byte loopback write must make progress");
+    let mut received = vec![0u8; written];
+    peer.read_exact(&mut received).expect("peer read");
+    assert_eq!(&received[..], &b"headbody"[..written]);
+}
+
+// ─── Listener: the native async fn, not a wrapper ──────────────────────────
+
+#[test]
+fn native_tcp_listener_accept_returns_a_connected_stream() {
+    let runtime = Runtime::new();
+    let mut listener = AsyncTcpListener::bind(loopback()).expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    assert_ne!(addr.port(), 0, "local_addr must report the bound port");
+
+    let mut client = StdTcpStream::connect(addr).expect("std connect");
+    client.set_read_timeout(Some(BOUND)).expect("read timeout");
+    let client_addr = client.local_addr().expect("client local_addr");
+    std::io::Write::write_all(&mut client, b"hi").expect("std client write");
+
+    runtime.block_on(async {
+        let (mut stream, peer) = timer::timeout(BOUND, listener.accept())
+            .await
+            .expect("accept must complete within the bound")
+            .expect("accept");
+
+        // `accept` reports the peer address when the completion decodes it, and
+        // `None` on the completions that do not (io_uring multishot accept).
+        // When it is reported it must be the connecting socket.
+        if let Some(peer) = peer {
+            assert_eq!(peer, client_addr, "accept must report the peer address");
+        }
+
+        let mut buf = [0u8; 2];
+        timer::timeout(BOUND, stream.read_exact(&mut buf))
+            .await
+            .expect("read on the accepted stream must complete within the bound")
+            .expect("accepted-stream read");
+        assert_eq!(&buf, b"hi");
+
+        // The accepted stream is a plain `AsyncTcpStream`: tokio traits apply.
+        timer::timeout(BOUND, stream.write_all(b"ok"))
+            .await
+            .expect("write must complete within the bound")
+            .expect("accepted-stream write");
+        timer::timeout(BOUND, stream.flush())
+            .await
+            .expect("flush must complete within the bound")
+            .expect("flush");
+    });
+
+    let mut echoed = [0u8; 2];
+    client.read_exact(&mut echoed).expect("std peer read");
+    assert_eq!(&echoed, b"ok");
+}
+
+// ─── Datagram socket: native async fn, already `Send + Sync` ───────────────
+
+#[test]
+fn native_udp_socket_roundtrip() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let server = AsyncUdpSocket::bind(loopback()).expect("bind server");
+        let client = AsyncUdpSocket::bind(loopback()).expect("bind client");
+        let server_addr = server.local_addr().expect("server local_addr");
+        let client_addr = client.local_addr().expect("client local_addr");
+
+        let receiver = async {
+            let mut buf = [0u8; 64];
+            let (n, from) = timer::timeout(BOUND, server.recv_from(&mut buf))
+                .await
+                .expect("recv_from must complete within the bound")
+                .expect("recv_from");
+            assert_eq!(&buf[..n], b"datagram");
+            assert_eq!(from, client_addr);
+        };
+        let sender = async {
+            let sent = timer::timeout(BOUND, client.send_to(b"datagram", server_addr))
+                .await
+                .expect("send_to must complete within the bound")
+                .expect("send_to");
+            assert_eq!(sent, b"datagram".len());
+        };
+
+        timer::timeout(BOUND, async {
+            futures::future::join(receiver, sender).await
+        })
+        .await
+        .expect("the datagram roundtrip must complete within the bound");
+    });
+}
+
+#[test]
+fn native_udp_socket_truncates_a_long_datagram() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let server = AsyncUdpSocket::bind(loopback()).expect("bind server");
+        let client = AsyncUdpSocket::bind(loopback()).expect("bind client");
+        let server_addr = server.local_addr().expect("server local_addr");
+
+        let sender = async {
+            client
+                .send_to(b"01234567", server_addr)
+                .await
+                .expect("first datagram");
+            client
+                .send_to(b"ok", server_addr)
+                .await
+                .expect("second datagram");
+        };
+        let receiver = async {
+            let mut small = [0u8; 4];
+            let (n, _from) = timer::timeout(BOUND, server.recv_from(&mut small))
+                .await
+                .expect("recv_from must complete within the bound")
+                .expect("recv_from");
+            assert_eq!(n, 4, "a short buffer truncates the datagram");
+            assert_eq!(&small, b"0123");
+            // Truncation is discard, not deferral: the tail of the first
+            // datagram is gone and the next receive starts at the next
+            // datagram boundary (`recvfrom(2)` framing).
+            let mut next = [0u8; 64];
+            let (n, _from) = timer::timeout(BOUND, server.recv_from(&mut next))
+                .await
+                .expect("second recv must complete within the bound")
+                .expect("second recv");
+            assert_eq!(&next[..n], b"ok", "the truncated tail must be discarded");
+        };
+
+        timer::timeout(BOUND, async {
+            futures::future::join(sender, receiver).await
+        })
+        .await
+        .expect("a truncated receive must still complete within the bound");
+    });
+}
+
+// ─── Time: miniss names, no tokio re-export namespace ──────────────────────
+
+#[test]
+fn native_timer_sleep_completes_under_a_bounded_deadline() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        timer::timeout(BOUND, timer::sleep(Duration::from_millis(1)))
+            .await
+            .expect("timer::sleep must resolve on the miniss timer wheel");
+    });
+}
+
+#[test]
+fn native_timer_timeout_reports_elapsed() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let outcome = timer::timeout(Duration::ZERO, std::future::pending::<()>()).await;
+        assert!(
+            matches!(outcome, Err(timer::TimeoutError)),
+            "a zero deadline against a pending future must report TimeoutError"
+        );
+    });
+}
+
+#[test]
+fn native_timer_interval_ticks() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let mut interval = timer::Interval::new(Duration::from_millis(1));
+        timer::timeout(BOUND, interval.tick())
+            .await
+            .expect("the first tick must resolve");
+        timer::timeout(BOUND, interval.tick())
+            .await
+            .expect("the second tick must resolve one period later");
+    });
+}
+
+// ─── Sync: the shard-local module under its own name ───────────────────────
+
+#[test]
+fn native_sync_oneshot_resolves_under_a_bounded_deadline() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let (tx, rx) = rust_miniss::sync::oneshot::channel::<u8>();
+        tx.send(42).expect("send");
+        let value = timer::timeout(BOUND, rx)
+            .await
+            .expect("the oneshot must resolve within the bound")
+            .expect("receive");
+        assert_eq!(value, 42);
+    });
+}
+
+// ─── Task: on-core spawn, no cross-core shipping ───────────────────────────
+
+#[test]
+fn native_spawn_local_runs_on_a_worker_shard() {
+    let runtime = MultiCoreRuntime::new(Some(1)).expect("runtime");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = runtime.clone();
+    runtime
+        .start_on(0, move || async move {
+            let shard_thread = std::thread::current().id();
+            let sender = tx;
+            handle
+                .spawn_local(async move {
+                    // `!Send` state is legal here and nowhere else: the future
+                    // is built and polled on the shard that admitted it.
+                    let local = std::rc::Rc::new(7_u8);
+                    sender
+                        .send((*local, shard_thread, std::thread::current().id()))
+                        .expect("report from the spawned task");
+                })
+                .expect("spawn_local on a worker shard must be admitted");
+        })
+        .expect("start_on");
+
+    let (value, shard_thread, task_thread) = rx
+        .recv_timeout(BOUND)
+        .expect("the spawned task must run within the bound");
+    assert_eq!(value, 7);
+    assert_eq!(
+        task_thread, shard_thread,
+        "the spawned future must be polled on the admitting shard"
+    );
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn native_spawn_local_rejects_a_non_worker_thread() {
+    let runtime = MultiCoreRuntime::new(Some(1)).expect("runtime");
+    let result = runtime.spawn_local(async {});
+    assert!(
+        matches!(result, Err(RuntimeError::TaskFailed(_))),
+        "spawn_local outside a worker shard must fail fast, never wait: {result:?}"
+    );
+    runtime.shutdown().expect("shutdown");
+}
