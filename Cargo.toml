@@ -23,6 +23,10 @@ crossbeam-queue = "0.3"
 once_cell = "1.19"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
+# Shard-local (!Send) async primitives from the monoio ecosystem, wrapped by
+# src/sync.rs. Waker-only, reactor-agnostic, no locks and no atomics: the
+# thread-per-core shape of AGENTS.md MUST #1-#3.
+local-sync = "0.1"
 
 # System programming
 nix = { version = "0.27", features = ["signal", "time", "sched", "fs"] }
