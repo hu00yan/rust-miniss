@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use pin_project_lite::pin_project;
 
-use crate::hyper_rt::{MinissHyperExecutor, MinissHyperTimer};
+use crate::hyper_rt::{MinissHyperExecutor, MinissHyperTimer, MinissLocalHyperExecutor};
 use crate::multicore::MultiCoreRuntime;
 
 // ---------------------------------------------------------------------------
@@ -64,12 +64,100 @@ pub struct EchoResponse {
     pub message: String,
 }
 
+/// Boxed server-streaming response body of the streaming `echo.Echo` methods.
+///
+/// The type is named (instead of an `impl Stream`) because Tonic's
+/// `ServerStreamingService`/`StreamingService` require an associated
+/// `ResponseStream` type, and because it lets both flavors share one shape. It
+/// is exactly the erasure Tonic's **generated** code performs
+/// (`Pin<Box<dyn Stream<Item = Result<M, Status>> + Send>>`).
+pub type EchoResponseStream =
+    Pin<Box<dyn futures::Stream<Item = Result<EchoResponse, tonic::Status>> + Send>>;
+
 /// Service trait for Echo RPC handlers.
+///
+/// `echo` is the unary method (`/echo.Echo/Echo`). The three streaming methods
+/// have default bodies so an existing unary-only implementation keeps working;
+/// they exist so this repository can exercise the client leg of Tonic's
+/// **generated** streaming surface end to end without a `protoc` dependency
+/// (see `docs/grpc-compatibility.md`):
+///
+/// | Method | RPC shape | Path | Default semantics |
+/// | --- | --- | --- | --- |
+/// | `echo` | unary | `/echo.Echo/Echo` | reply with the request message |
+/// | `echo_expand` | server-streaming | `/echo.Echo/EchoExpand` | one response per character of the request message |
+/// | `echo_collect` | client-streaming | `/echo.Echo/EchoCollect` | one response holding every received message concatenated in order |
+/// | `echo_chat` | bidirectional | `/echo.Echo/EchoChat` | echo each received message back as it arrives |
 pub trait Echo: Send + Sync + 'static {
     fn echo(
         &self,
         request: tonic::Request<EchoRequest>,
     ) -> impl Future<Output = Result<tonic::Response<EchoResponse>, tonic::Status>> + Send;
+
+    /// Server-streaming echo: one `EchoResponse` per character.
+    //
+    // `clippy::result_large_err`: the `Err` type is `tonic::Status` (176 bytes),
+    // which is the wire-level error type of the generated-code contract. Boxing
+    // it would change the shape every Tonic service and client expects, so the
+    // lint is allowed here rather than worked around.
+    #[allow(clippy::result_large_err)]
+    fn echo_expand(
+        &self,
+        request: tonic::Request<EchoRequest>,
+    ) -> impl Future<Output = Result<tonic::Response<EchoResponseStream>, tonic::Status>> + Send
+    {
+        async move {
+            let message = request.into_inner().message;
+            let mut responses: Vec<Result<EchoResponse, tonic::Status>> =
+                Vec::with_capacity(message.chars().count());
+            for character in message.chars() {
+                responses.push(Ok(EchoResponse {
+                    message: character.to_string(),
+                }));
+            }
+            let stream: EchoResponseStream = Box::pin(futures::stream::iter(responses));
+            Ok(tonic::Response::new(stream))
+        }
+    }
+
+    /// Client-streaming echo: concatenate every received message into one.
+    fn echo_collect(
+        &self,
+        request: tonic::Request<tonic::codec::Streaming<EchoRequest>>,
+    ) -> impl Future<Output = Result<tonic::Response<EchoResponse>, tonic::Status>> + Send {
+        async move {
+            use futures::StreamExt;
+
+            let mut inbound = request.into_inner();
+            let mut collected = String::new();
+            while let Some(message) = inbound.next().await {
+                collected.push_str(&message?.message);
+            }
+            Ok(tonic::Response::new(EchoResponse { message: collected }))
+        }
+    }
+
+    /// Bidirectional echo: each received message is echoed back as it arrives.
+    //
+    // `clippy::result_large_err`: same reason as `echo_expand` — the item type
+    // is `Result<EchoResponse, tonic::Status>`, Tonic's own stream item shape.
+    #[allow(clippy::result_large_err)]
+    fn echo_chat(
+        &self,
+        request: tonic::Request<tonic::codec::Streaming<EchoRequest>>,
+    ) -> impl Future<Output = Result<tonic::Response<EchoResponseStream>, tonic::Status>> + Send
+    {
+        async move {
+            use futures::StreamExt;
+
+            let outbound: EchoResponseStream = Box::pin(request.into_inner().map(|message| {
+                message.map(|request| EchoResponse {
+                    message: request.message,
+                })
+            }));
+            Ok(tonic::Response::new(outbound))
+        }
+    }
 }
 
 /// Default echo implementation that returns the incoming message unmodified.
@@ -117,6 +205,61 @@ impl<T: Echo + Clone> tonic::server::UnaryService<EchoRequest> for EchoUnary<T> 
     }
 }
 
+struct EchoExpand<T> {
+    inner: T,
+}
+
+impl<T: Echo + Clone> tonic::server::ServerStreamingService<EchoRequest> for EchoExpand<T> {
+    type Response = EchoResponse;
+    type ResponseStream = EchoResponseStream;
+    type Future = Pin<
+        Box<dyn Future<Output = Result<tonic::Response<EchoResponseStream>, tonic::Status>> + Send>,
+    >;
+
+    fn call(&mut self, request: tonic::Request<EchoRequest>) -> Self::Future {
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.echo_expand(request).await })
+    }
+}
+
+struct EchoCollect<T> {
+    inner: T,
+}
+
+impl<T: Echo + Clone> tonic::server::ClientStreamingService<EchoRequest> for EchoCollect<T> {
+    type Response = EchoResponse;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<tonic::Response<EchoResponse>, tonic::Status>> + Send>>;
+
+    fn call(
+        &mut self,
+        request: tonic::Request<tonic::codec::Streaming<EchoRequest>>,
+    ) -> Self::Future {
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.echo_collect(request).await })
+    }
+}
+
+struct EchoChat<T> {
+    inner: T,
+}
+
+impl<T: Echo + Clone> tonic::server::StreamingService<EchoRequest> for EchoChat<T> {
+    type Response = EchoResponse;
+    type ResponseStream = EchoResponseStream;
+    type Future = Pin<
+        Box<dyn Future<Output = Result<tonic::Response<EchoResponseStream>, tonic::Status>> + Send>,
+    >;
+
+    fn call(
+        &mut self,
+        request: tonic::Request<tonic::codec::Streaming<EchoRequest>>,
+    ) -> Self::Future {
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.echo_chat(request).await })
+    }
+}
+
 impl<T> tower_service::Service<http::Request<tonic::body::BoxBody>> for EchoServer<T>
 where
     T: Echo + Clone + Send + Sync + 'static,
@@ -140,6 +283,24 @@ where
                     let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
                     let method = EchoUnary { inner };
                     let response = grpc.unary(method, req).await;
+                    Ok(response)
+                }
+                "/echo.Echo/EchoExpand" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    let method = EchoExpand { inner };
+                    let response = grpc.server_streaming(method, req).await;
+                    Ok(response)
+                }
+                "/echo.Echo/EchoCollect" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    let method = EchoCollect { inner };
+                    let response = grpc.client_streaming(method, req).await;
+                    Ok(response)
+                }
+                "/echo.Echo/EchoChat" => {
+                    let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                    let method = EchoChat { inner };
+                    let response = grpc.streaming(method, req).await;
                     Ok(response)
                 }
                 _ => {
@@ -438,6 +599,223 @@ where
     let builder = grpc_http2_builder(runtime);
     let service = TonicRoutesService::new(routes);
     builder.serve_connection(io, service)
+}
+
+// ---------------------------------------------------------------------------
+// MinissGrpcTransport (client leg)
+// ---------------------------------------------------------------------------
+
+/// Default bound for establishing a [`MinissGrpcTransport`] (TCP connect plus
+/// the Hyper HTTP/2 client handshake).
+pub const DEFAULT_GRPC_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Failures of the gRPC client leg.
+///
+/// Every variant is a bounded, immediate answer: connecting, handshaking and
+/// admitting the connection driver all finish or fail within the caller's
+/// bound, so a wrong address or a wedged peer never turns into a hang.
+#[derive(Debug, thiserror::Error)]
+pub enum MinissGrpcClientError {
+    /// The client was created outside a worker shard. The connection task owns
+    /// the (shard-affine) stream, so it can only live on the shard that would
+    /// poll it; there is no legal place to put it otherwise.
+    #[error(
+        "gRPC client connections are shard-affine: create them on a worker shard \
+         (MultiCoreRuntime::start_on / spawn_local), never on the control plane"
+    )]
+    NotOnWorkerShard,
+
+    /// The connect + handshake did not complete within the caller's bound.
+    #[error("gRPC client connect to {addr} did not complete within {timeout:?}")]
+    ConnectTimeout {
+        addr: std::net::SocketAddr,
+        timeout: Duration,
+    },
+
+    /// The TCP connect failed (refused, unreachable, …).
+    #[error("gRPC client connect to {addr} failed: {source}")]
+    Connect {
+        addr: std::net::SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The HTTP/2 client handshake failed.
+    #[error("gRPC HTTP/2 client handshake failed: {0}")]
+    Handshake(#[from] hyper::Error),
+
+    /// The connection driver task could not be admitted on this shard (bounded
+    /// local queue exhausted, or the runtime is shutting down).
+    #[error("gRPC client connection driver was not admitted on this shard: {0}")]
+    Admission(String),
+}
+
+/// A shard-local gRPC client connection.
+///
+/// One TCP stream, one Hyper HTTP/2 client connection, one Tonic dispatcher —
+/// **no Tokio runtime anywhere**. The stream is a plain
+/// [`crate::net::AsyncTcpStream`], which already implements `hyper::rt::Read`
+/// and `hyper::rt::Write`; Hyper's client handshake bounds are `Read + Write +
+/// Unpin` with **no `Send`**, so the connection task is `!Send` and is driven by
+/// [`MinissLocalHyperExecutor`] on the shard that created it.
+///
+/// Use it directly with [`tonic::client::Grpc`], or hand it to a Tonic
+/// **generated** client (`EchoClient::new(transport)`) — the `GrpcService` impl
+/// below completes the relative request URI Tonic produces when it has no
+/// origin, so the generated `new(inner)` path needs no endpoint URI.
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use rust_miniss::grpc::{EchoRequest, EchoResponse, MinissGrpcTransport};
+/// # use rust_miniss::MultiCoreRuntime;
+/// # async fn run(runtime: Arc<MultiCoreRuntime>, addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+/// let transport = MinissGrpcTransport::connect(&runtime, addr).await?;
+/// let mut grpc = tonic::client::Grpc::new(transport);
+/// // Naming both message types is what lets `Grpc::unary`'s `Decode` be inferred.
+/// let codec: tonic::codec::ProstCodec<EchoRequest, EchoResponse> = Default::default();
+/// let response = grpc
+///     .unary(
+///         tonic::Request::new(EchoRequest { message: "hi".into() }),
+///         "/echo.Echo/Echo".parse()?,
+///         codec,
+///     )
+///     .await?;
+/// assert_eq!(response.into_inner().message, "hi");
+/// # Ok(()) }
+/// ```
+///
+/// # Semantics mapping (AGENTS.md MUST #10)
+///
+/// | Source semantics (`tonic::transport::Channel`) | miniss semantics ([`MinissGrpcTransport`]) | Blocking/wait difference | Pin |
+/// | --- | --- | --- | --- |
+/// | `Endpoint::connect()` dials lazily, retries per balance policy, keeps a background connection task | Dial once, no retry, no balancing; the HTTP/2 connection task runs on the calling shard from the moment `connect` returns | `connect` is an `async fn` bounded by the caller's timeout; it never blocks the shard thread | `tonic_client_unary_echo_runs_without_a_tokio_runtime` |
+/// | `Channel` is `Clone + Send + Sync` and usable from any task | Transport is `Clone` but **`!Send`**: it belongs to one shard (the connection task holds that shard's stream) | Cloning does not spawn or block; it duplicates Hyper's `SendRequest` handle | `grpc_client_transport_is_shard_affine_not_send` |
+/// | Requests multiplex over one HTTP/2 connection | Same — Hyper's h2 client multiplexes on the same connection | One boxed future per call, no lock | `concurrent_unary_calls_share_one_connection` |
+/// | `Channel` reports transport errors as `tonic::Status` (`Unavailable`) | [`tonic::client::Grpc`] maps the same `hyper::Error` to `Status` through `GrpcService::Error`, and a gRPC trailer status arrives as `Err(Status)` | No difference | `unimplemented_method_reports_a_tonic_status_not_a_hang` (gRPC status) + `connect_to_a_closed_port_reports_the_connect_error` (transport) |
+/// | DNS resolution, TLS, retries, timeouts, load balancing | **Out of scope** (see `docs/grpc-compatibility.md`): dial a numeric `SocketAddr`, terminate TLS elsewhere, wrap calls in [`crate::timer::timeout`] | — | — |
+#[derive(Clone)]
+pub struct MinissGrpcTransport {
+    sender: hyper::client::conn::http2::SendRequest<tonic::body::BoxBody>,
+    origin: http::Uri,
+    /// The connection task owns a `!Send` stream on the creating shard, so the
+    /// handle is deliberately `!Send` too (same marker as `AsyncTcpStream`):
+    /// moving it to another core would turn every request into a cross-shard
+    /// wakeup of a task that can never run there (AGENTS.md MUST #3/#4).
+    _shard_affine: PhantomData<std::rc::Rc<()>>,
+}
+
+impl MinissGrpcTransport {
+    /// Connects to `addr` with [`DEFAULT_GRPC_CLIENT_CONNECT_TIMEOUT`].
+    ///
+    /// Must be called from a worker shard ([`MultiCoreRuntime::start_on`] or a
+    /// `spawn_local` task); the connection task is admitted with `spawn_local`.
+    pub async fn connect(
+        runtime: &Arc<MultiCoreRuntime>,
+        addr: std::net::SocketAddr,
+    ) -> Result<Self, MinissGrpcClientError> {
+        Self::connect_with_timeout(runtime, addr, DEFAULT_GRPC_CLIENT_CONNECT_TIMEOUT).await
+    }
+
+    /// Connects to `addr`, bounding the whole establish (TCP connect + HTTP/2
+    /// handshake) with the miniss timer wheel.
+    ///
+    /// On success the HTTP/2 connection future is admitted on the calling shard
+    /// and keeps running; dropping every clone of the transport closes Hyper's
+    /// dispatch channel and the connection task then finishes on its own.
+    pub async fn connect_with_timeout(
+        runtime: &Arc<MultiCoreRuntime>,
+        addr: std::net::SocketAddr,
+        timeout: Duration,
+    ) -> Result<Self, MinissGrpcClientError> {
+        if crate::cpu::current_core_id().is_none() {
+            return Err(MinissGrpcClientError::NotOnWorkerShard);
+        }
+
+        let establish = async {
+            let stream = crate::net::AsyncTcpStream::connect(addr)
+                .await
+                .map_err(|source| MinissGrpcClientError::Connect { addr, source })?;
+            let (sender, connection) = hyper::client::conn::http2::handshake(
+                MinissLocalHyperExecutor::new(runtime.clone()),
+                stream,
+            )
+            .await?;
+            Ok::<_, MinissGrpcClientError>((sender, connection))
+        };
+
+        // The bound covers the connect and the handshake together: the miniss
+        // timer wheel cancels the pending establish instead of parking the
+        // shard thread (no `block_on`, no `spawn_blocking`).
+        let (sender, connection) = match crate::timer::timeout(timeout, establish).await {
+            Ok(established) => established?,
+            Err(_elapsed) => return Err(MinissGrpcClientError::ConnectTimeout { addr, timeout }),
+        };
+
+        // Hyper only makes progress while the connection future is polled; it
+        // holds the stream, so it is a shard-local task, never a shipped one.
+        runtime
+            .spawn_local(async move {
+                let _ = connection.await;
+            })
+            .map_err(|error| MinissGrpcClientError::Admission(error.to_string()))?;
+
+        Ok(Self {
+            sender,
+            origin: format!("http://{addr}")
+                .parse()
+                .expect("a socket address always forms a valid HTTP origin"),
+            _shard_affine: PhantomData,
+        })
+    }
+
+    /// The endpoint origin (`http://host:port`) every request URI is completed
+    /// with.
+    pub fn origin(&self) -> &http::Uri {
+        &self.origin
+    }
+
+    /// Hyper's h2 client needs an authority to emit `:authority`. Tonic's
+    /// origin-less path (`Grpc::new`) leaves the request URI relative, so fill
+    /// the scheme and authority in from the endpoint we dialed.
+    fn complete_uri(
+        &self,
+        mut request: http::Request<tonic::body::BoxBody>,
+    ) -> http::Request<tonic::body::BoxBody> {
+        if request.uri().scheme().is_some() && request.uri().authority().is_some() {
+            return request;
+        }
+        let path = request
+            .uri()
+            .path_and_query()
+            .cloned()
+            .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
+        let mut parts = self.origin.clone().into_parts();
+        parts.path_and_query = Some(path);
+        if let Ok(uri) = http::Uri::from_parts(parts) {
+            *request.uri_mut() = uri;
+        }
+        request
+    }
+}
+
+impl tonic::client::GrpcService<tonic::body::BoxBody> for MinissGrpcTransport {
+    type ResponseBody = hyper::body::Incoming;
+    type Error = hyper::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<http::Response<hyper::body::Incoming>, hyper::Error>>>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.sender.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<tonic::body::BoxBody>) -> Self::Future {
+        let request = self.complete_uri(request);
+        // Hyper's `send_request` future type is opaque, so the tonic
+        // `GrpcService::Future` associated type has to box it. The box is
+        // deliberately not `Send`: the response future is polled on the shard
+        // that owns the connection.
+        Box::pin(self.sender.send_request(request))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,7 +1710,11 @@ struct ShardLimitState {
 #[derive(Debug)]
 pub struct ShardConcurrencyLimit<S> {
     inner: Option<S>,
-    max: usize,
+    /// `None` is the facade's "unlimited" configuration: bypass the permit
+    /// machinery entirely (no shard-local registry access, no waiter
+    /// bookkeeping, no permit state). Replaces the retired `usize::MAX`
+    /// sentinel (AGENTS.md 2026-11-08 audit item).
+    max: Option<usize>,
     state: ShardLocal<ShardLimitState>,
     has_permit: bool,
 }
@@ -1354,15 +1736,15 @@ impl<S> ShardConcurrencyLimit<S> {
         assert!(max > 0, "max concurrency must be greater than zero");
         Self {
             inner: Some(inner),
-            max,
+            max: Some(max),
             state: ShardLocal::new(ShardLimitState::default()),
             has_permit: false,
         }
     }
 
     /// Construct a limiter sharing an existing shard-local state handle.
-    fn with_state(inner: S, max: usize, state: ShardLocal<ShardLimitState>) -> Self {
-        assert!(max > 0, "max concurrency must be greater than zero");
+    fn with_state(inner: S, max: Option<usize>, state: ShardLocal<ShardLimitState>) -> Self {
+        assert_ne!(max, Some(0), "max concurrency must be greater than zero");
         Self {
             inner: Some(inner),
             max,
@@ -1376,14 +1758,14 @@ impl<S> ShardConcurrencyLimit<S> {
         self.state.with(|state| state.current.get())
     }
 
-    /// Maximum concurrency allowed on this shard.
-    pub fn max(&self) -> usize {
+    /// Maximum concurrency allowed on this shard; `None` when unlimited.
+    pub fn max(&self) -> Option<usize> {
         self.max
     }
 
-    /// Available concurrency slots on this shard.
-    pub fn available(&self) -> usize {
-        self.max.saturating_sub(self.current())
+    /// Available concurrency slots on this shard; `None` when unlimited.
+    pub fn available(&self) -> Option<usize> {
+        self.max.map(|max| max.saturating_sub(self.current()))
     }
 
     pub fn get_ref(&self) -> &S {
@@ -1621,20 +2003,20 @@ where
     type Future = ShardConcurrencyFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // `usize::MAX` is the facade's "unlimited" configuration: bypass the
+        // `None` is the facade's "unlimited" configuration: bypass the
         // permit machinery entirely (no shard-local registry access, no
         // waiter bookkeeping, no permit state).
-        if self.max == usize::MAX {
+        let Some(max) = self.max else {
             return self
                 .inner
                 .as_mut()
                 .expect("service already consumed")
                 .poll_ready(cx);
-        }
+        };
         if !self.has_permit {
             let acquired = self.state.with_mut(|state| {
                 let cur = state.current.get();
-                if cur >= self.max {
+                if cur >= max {
                     let mut queue = state.waiters.borrow_mut();
                     if !queue.iter().any(|w| w.will_wake(cx.waker())) {
                         queue.push_back(cx.waker().clone());
@@ -1667,7 +2049,7 @@ where
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
-        if self.max == usize::MAX {
+        if self.max.is_none() {
             let inner_fut = self
                 .inner
                 .as_mut()
@@ -1699,7 +2081,7 @@ where
 /// Tower layer creating [`ShardConcurrencyLimit`] middleware sharing shard-local state.
 #[derive(Debug)]
 pub struct ShardConcurrencyLimitLayer {
-    max: usize,
+    max: Option<usize>,
     state: ShardLocal<ShardLimitState>,
 }
 
@@ -1716,7 +2098,7 @@ impl ShardConcurrencyLimitLayer {
     pub fn new(max: usize) -> Self {
         assert!(max > 0, "max concurrency must be greater than zero");
         Self {
-            max,
+            max: Some(max),
             state: ShardLocal::new(ShardLimitState::default()),
         }
     }
@@ -1728,7 +2110,7 @@ impl ShardConcurrencyLimitLayer {
         // The registry entry is unused on the request path; it exists only
         // so `Layer::layer` can hand [`ShardConcurrencyLimit`] a state handle.
         Self {
-            max: usize::MAX,
+            max: None,
             state: ShardLocal::new(ShardLimitState::default()),
         }
     }
@@ -1737,12 +2119,14 @@ impl ShardConcurrencyLimitLayer {
         self.state.with(|state| state.current.get())
     }
 
-    pub fn max(&self) -> usize {
+    /// Maximum concurrency per shard; `None` when unlimited.
+    pub fn max(&self) -> Option<usize> {
         self.max
     }
 
-    pub fn available(&self) -> usize {
-        self.max.saturating_sub(self.current())
+    /// Available concurrency slots on this shard; `None` when unlimited.
+    pub fn available(&self) -> Option<usize> {
+        self.max.map(|max| max.saturating_sub(self.current()))
     }
 }
 
@@ -1866,14 +2250,14 @@ mod tests {
         runtime.block_on(async {
             let mut svc = ShardConcurrencyLimit::new(MockService, 2);
             assert_eq!(svc.current(), 0);
-            assert_eq!(svc.available(), 2);
+            assert_eq!(svc.available(), Some(2));
 
             // Reserve slot 1
             assert!(futures::future::poll_fn(|cx| svc.poll_ready(cx))
                 .await
                 .is_ok());
             assert_eq!(svc.current(), 1);
-            assert_eq!(svc.available(), 1);
+            assert_eq!(svc.available(), Some(1));
 
             // Call consumes reserved slot into the returned future
             let fut1 = svc.call("call1");
@@ -1884,7 +2268,7 @@ mod tests {
                 .await
                 .is_ok());
             assert_eq!(svc.current(), 2);
-            assert_eq!(svc.available(), 0);
+            assert_eq!(svc.available(), Some(0));
             let fut2 = svc.call("call2");
 
             // Slot capacity is full: poll_ready must return Pending
@@ -1898,7 +2282,7 @@ mod tests {
             // Complete fut1: drops guard and frees 1 slot
             assert_eq!(fut1.await.unwrap(), "mock: call1");
             assert_eq!(svc.current(), 1);
-            assert_eq!(svc.available(), 1);
+            assert_eq!(svc.available(), Some(1));
 
             // Now poll_ready can succeed
             assert!(futures::future::poll_fn(|cx| svc.poll_ready(cx))
@@ -1910,12 +2294,12 @@ mod tests {
             // Drop fut2 without polling: drops guard and frees slot
             drop(fut2);
             assert_eq!(svc.current(), 1);
-            assert_eq!(svc.available(), 1);
+            assert_eq!(svc.available(), Some(1));
 
             // Drop fut3
             drop(fut3);
             assert_eq!(svc.current(), 0);
-            assert_eq!(svc.available(), 2);
+            assert_eq!(svc.available(), Some(2));
         });
     }
 
@@ -1934,7 +2318,7 @@ mod tests {
             svc1.ready().await.unwrap();
             let fut1 = svc1.call("first");
             assert_eq!(layer.current(), 1);
-            assert_eq!(layer.available(), 0);
+            assert_eq!(layer.available(), Some(0));
 
             // svc2 should see capacity exhausted
             let is_pending = futures::future::poll_fn(|cx| match svc2.poll_ready(cx) {

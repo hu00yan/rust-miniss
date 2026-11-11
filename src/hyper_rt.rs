@@ -101,6 +101,55 @@ where
     }
 }
 
+/// Executor for Hyper connection futures that hold **`!Send` I/O**.
+///
+/// [`MinissHyperExecutor`] implements `Executor<F>` only for `F: Send`, because
+/// Hyper's *server* per-stream task (`H2Stream`) does not own the stream — only
+/// the service future does. Hyper's HTTP/2 **client** connection task is
+/// different: `H2ClientFuture` carries the connection I/O (`T`) inside it, so
+/// with a shard-local `AsyncTcpStream` (`!Send`) the whole task is `!Send` and
+/// no `Send` executor can accept it. Rust coherence forbids adding a second,
+/// overlapping `Executor<F>` impl to one type, so the `!Send` case gets this
+/// distinct executor rather than a relaxed `MinissHyperExecutor`.
+///
+/// Everything is admitted with [`MultiCoreRuntime::spawn_local`]: the future was
+/// built on the shard that owns the stream, is polled on that shard, and never
+/// crosses a core boundary. No shared state, lock, atomic, runtime creation or
+/// cross-core traffic is added. Used by [`crate::grpc::MinissGrpcTransport`].
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+/// | --- | --- | --- | --- |
+/// | `hyper::rt::Executor::execute` runs a child task on the runtime | `spawn_local` on the shard that built the future | Never blocks; admission is a bounded local queue push | `tonic_client_unary_echo_runs_without_a_tokio_runtime` (a refused shard admission would leave the RPC unanswered) |
+#[derive(Clone, Debug)]
+pub struct MinissLocalHyperExecutor {
+    runtime: Arc<MultiCoreRuntime>,
+}
+
+impl MinissLocalHyperExecutor {
+    pub fn new(runtime: Arc<MultiCoreRuntime>) -> Self {
+        Self { runtime }
+    }
+}
+
+impl<F> Executor<F> for MinissLocalHyperExecutor
+where
+    F: Future<Output = ()> + 'static,
+{
+    fn execute(&self, fut: F) {
+        // A `!Send` future has exactly one legal home: the shard that built it.
+        // There is no fallback transport (shipping it would move a future that
+        // may hold the connection's `Rc`-shaped state across cores), so an
+        // admission failure must be loud instead of silently dropping the task.
+        if let Err(e) = self.runtime.spawn_local(fut) {
+            tracing::error!(
+                error = %e,
+                "hyper local (non-Send) child task admission failed; the owning request will not \
+                 make progress"
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MinissHyperTimer;
 
