@@ -12,6 +12,18 @@
 //!   dropping the lease safely quarantines the buffer or descriptor in shard-local storage
 //!   until the terminal CQE arrives, rather than prematurely freeing it.
 //!
+//! # Readiness registrations
+//!
+//! Readiness arms carry no payload, so they do not need the quarantine pools —
+//! but they need the same *linearity*: an arm is a descriptor lease with no
+//! completion to reclaim it. [`crate::io::readiness`] applies this module's
+//! philosophy to them: `arm_readiness` returns a [`crate::io::ReadinessArm`]
+//! guard, drop = cancel-and-record through the owning shard's single
+//! terminal-reclaim point, and a foreign-thread drop routes back to the owner
+//! (AGENTS.md MUST #9). That makes the D24 / findings #43 abandonment — an armed
+//! registration holding a lease that nothing will ever release —
+//! unrepresentable rather than detectable.
+//!
 //! # Quarantine Reclaim Contract
 //!
 //! The quarantine pools are shard-local (thread-per-core compliant) and

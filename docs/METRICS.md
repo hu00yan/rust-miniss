@@ -66,3 +66,109 @@ unlabelled runtime-wide value. Counters merge by sum. Gauges use the merge rule
 of each descriptor: additive gauges sum, while high-water marks use max. Users
 who need a different naming, label, registry, or exposition format can consume
 the generic snapshot values and implement that mapping in their application.
+
+## Resource-balance diagnostics (debug builds)
+
+`CoreMetricsSnapshot` is the request-path metric surface: plain shard-local
+counters, published at the event-loop boundary, read by a scrape. Shutdown
+*accounting* is a separate, narrower surface with different consumers — gate
+tests and lifecycle regressions, not telemetry pipelines. It lives in
+`RuntimeTerminationSnapshot::cores[i].resources`
+([`ResourceBalanceSnapshot`] in `rust_miniss::io`), published once per worker on
+exit from the same owner thread that mutated the tables.
+
+### What is counted
+
+Two resource families, the pair the forensics review
+(`docs/review/defect-forensics-2026-10.md`, pattern P3) identified as
+structurally error-prone because their acquire and release paths live in
+different functions, files, and completion arms:
+
+| Resource | Acquired | Released | Live (ground truth) |
+|---|---|---|---|
+| descriptor leases | entry installed in the backend lease table (submit / registration arm) | entry removed at terminal reclaim | `descriptor_leases_held` — owner-thread scan of the lease table |
+| pending operations | entry admitted into the backend pending set (slab for io_uring, slot table for mio) | entry removed (terminal CQE, cancel, submission failure) | `pending_ops_live` — owner-thread occupancy count |
+
+### The invariant is a balance equation, not "always zero"
+
+```text
+released == acquired - in_flight        asserted at every drain/park tail
+released == acquired  and  in_flight == 0   asserted at quiescence
+```
+
+`in_flight` is read from the backend's own table — the ground truth — not from
+a third counter, so the equation catches a release path that clears the table
+without counting, a count with no table transition, and a pending entry that is
+removed and neither counted nor recycled. It deliberately does **not** catch a
+resource that is never released at all: that entry stays in the table, the
+equation still balances, and only the quiescence half (`held == 0`,
+`live == 0`) reports it. Between those two halves every legitimate in-flight
+set is allowed; nothing here requires the counters to be zero mid-run.
+Assertion sites (all on the owning thread, all inside the debug gate): mio
+drain tail, mio poll-error tail, mio park entry, mio park tail; io_uring fused
+drain tail, io_uring plain drain tail, io_uring park entry, io_uring park tail.
+
+### Cost in a release build
+
+The counter mutations and the assertion table scans are gated on
+`cfg!(any(test, debug_assertions))`, which is a compile-time constant: a
+release build contains none of them, and the hot path is byte-identical to a
+build without this module. What survives is the once-per-worker-exit
+publication, which reads the real table occupancy.
+
+Consequence for readers in a release build: the four `*_acquired` / `*_released`
+fields read `0` while `*_held` / `*_live` remain accurate, so
+`is_balanced_and_empty()` degrades to the quiescence half (`held == 0 &&
+live == 0`) and `CoreTerminationSnapshot::is_zero()` still reports a retained
+lease or a live pending op. A consumer that wants the full equation (for
+example a test asserting that an operation *was* admitted) must run in the
+debug/test profile — every `just` gate recipe does.
+
+### Test-side oracle
+
+`tests/common/quiescent.rs` exposes `QuiescenceGuard` and `assert_quiescent!`,
+which run a body against a fresh runtime and then assert both halves:
+
+1. the post-`join` termination snapshot `all_zero()` — now including
+   `resources.is_balanced_and_empty()`; and
+2. process open-fd count growth ≤ `FD_TOLERANCE` (2) after the runtime is
+   dropped (`/proc/self/fd` on Linux, `/dev/fd` on macOS), with a bounded
+   settle window.
+
+`assert_quiescent!` is meant to be the last line of any runtime-constructing
+test. Migration is incremental: `tests/shutdown_quiescence.rs` holds the
+initial guarded set (loaded shutdown with timer tasks, pending UDP socket
+leases), plus `tests/readiness_guard_cross_thread.rs` (a readiness arm dropped
+on a foreign thread, retired through the owner shard's bounded inbox), curated
+from `just stress` into `test-regular` so the oracle runs on
+every commit. Known limitation: the fd half counts the whole process, so two
+tests in one binary holding runtimes concurrently can see each other's
+descriptors — recorded as finding #49 in
+`docs/review/runtime-safety-findings.md`; guarded tests pass
+`--test-threads=1`, and the assertion must not be loosened to hide it.
+
+### Readiness arms contribute no counters
+
+The readiness-arm guard (`rust_miniss::io::arm_readiness`, see
+`src/io/readiness.rs`) adds **no** ledger counters. Its only effect is to force
+an abandoned arm through the backend's existing single release point, so one arm
+is one `lease_acquired` + `op_acquired` at submit and exactly one of each at
+retirement — that is what keeps the equation exact rather than double-counted.
+The one number it does maintain,
+`rust_miniss::io::unrouted_readiness_arm_releases()`, is a **drop-path
+diagnostic**, not telemetry: a thread-local count of arms this thread dropped
+with no route back to their owner shard (MUST #9's "routing failure must be
+observable"). It is zero on every clean thread and is never read by the data
+plane. The shard-side oracle for the same event is the quiescence half above:
+an unroutable drop leaves the arm in the backend tables, so `held` / `live`
+report it at shutdown.
+
+The opt-in reserved route (`arm_readiness_reserved` +
+`RetirementReservation`, used by the QUIC poller) also adds no ledger counter.
+It changes only *which* bounded owner lane receives a foreign-thread token — the
+pre-reserved retirement lane instead of the ordinary inbox — and the terminal
+reclaim is the same backend release point. The reservation itself is admission
+capacity, not a resource: it is visible through
+`CoreHandle::io_retirement_counts()` as `(queue_len, reservations)` and is
+released exactly once (in place on completion/owner-thread retirement, or by the
+owner after it processes a reserved hand-off).

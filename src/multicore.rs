@@ -1372,6 +1372,33 @@ impl CpuCore {
         let _ = self.termination_report.set(self.termination_snapshot());
     }
 
+    /// Arm this shard's own parking poll.
+    ///
+    /// # Why this is not a [`crate::io::ReadinessArm`]
+    ///
+    /// The readiness-arm guard owns a registration whose completion is consumed
+    /// by the guard's own `Future` and whose retirement is the guard's `Drop`.
+    /// This registration is different in both halves, by design:
+    ///
+    /// - Its completion is consumed by the event loop's drain, not by a future.
+    ///   `process_io_completions` recognises the token as the parking poll and
+    ///   retires the slot itself (`recycle_unprepared_slot`); the poll never
+    ///   prepares a cpu-side slot, so it has no waker or pending task to store.
+    /// - Its retirement is deliberately *not* eager. Findings #40 fixed a
+    ///   shutdown stall whose root cause was cancelling this poll and then
+    ///   counting it as still pending: `cancel` only asks the kernel, and the
+    ///   slot leaves `pending_ops` at the terminal CQE. `retire_wakeup_poll`
+    ///   therefore leaves the token installed through the bounded reap so the
+    ///   drain recognises that CQE and retires the bookkeeping in the same turn.
+    ///   A guard's `Drop` would retire eagerly through `cancel_and_discard`,
+    ///   which is exactly the accounting moment findings #40 moved away from.
+    ///
+    /// The abandonment class the guard exists for (D24 / findings #43) is a
+    /// *future owner* going away while its registration is still armed. This
+    /// poll's owner is the shard's event loop, which is also the drain that
+    /// retires it; there is no separate owner to abandon it. The pairing is
+    /// therefore kept here, with the drain's special treatment documented at
+    /// both ends (`process_io_completions` and `retire_wakeup_poll`).
     #[cfg(target_os = "linux")]
     fn arm_wakeup_poll(&mut self) {
         if self.wakeup_poll_armed {

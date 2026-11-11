@@ -1120,12 +1120,13 @@ impl UringBackend {
         Some((handle, ptr, capacity))
     }
 
-    /// Debug-build balance assertion over the shard's lease table and pending
-    /// slab. Runs at every drain/park boundary; in release builds the whole
-    /// body (including the table scans) is compiled out.
+    /// Debug/test-build balance assertion over the shard's lease table and
+    /// pending slab. Runs at every drain/park boundary; in release builds the
+    /// whole body (including the table scans) is compiled out, matching the
+    /// `cfg!(any(test, debug_assertions))` gate on the counters themselves.
     #[inline]
     fn assert_ledger_balanced(&self, context: &'static str) {
-        if cfg!(debug_assertions) {
+        if cfg!(any(test, debug_assertions)) {
             // SAFETY: owner-thread-only tables; this runs on the backend's
             // owning runtime thread at a drain/park boundary.
             let live_leases = unsafe { &*self.descriptor_leases.get() }

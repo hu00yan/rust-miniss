@@ -1,5 +1,7 @@
 use crate::cpu::{current_core_id, current_task_id, with_io_state};
 use crate::io::IoToken;
+#[cfg(not(target_os = "macos"))]
+use crate::io::{arm_readiness_reserved, ReadinessArm, RetirementReservation};
 use crate::multicore::{current_core_handle, CoreHandle, MultiCoreRuntime};
 use crate::timer::SleepFuture;
 use libc;
@@ -136,6 +138,19 @@ impl AsyncTimer for MinissSleep {
 pub struct MinissUdpSocket {
     inner: UdpSocket,
     state: quinn::udp::UdpSocketState,
+    /// The receive readiness arm's token, stored as an atomic rather than as a
+    /// [`ReadinessArm`] guard.
+    ///
+    /// This arm deliberately does **not** use the readiness-arm guard: quinn's
+    /// `AsyncUdpSocket::poll_recv` takes `&self` on a `Send + Sync` shared
+    /// socket, so a linear guard has no lock-free home here. Storing it behind a
+    /// `Mutex`/`RwLock` would put a lock on the data-plane hot path (AGENTS.md
+    /// MUST NOT #1), and a `RefCell`/`Cell` would make the socket non-`Sync` and
+    /// break the trait. The token is therefore paired by hand in exactly two
+    /// places — `poll_recv` (completion take) and `Drop` (retirement) — and the
+    /// retirement uses the reserved lane so a foreign-thread drop cannot be lost
+    /// to ordinary inbox pressure. The writable arm in `MinissUdpPoller` *does*
+    /// fit the guard (it has `&mut self` access) and is migrated.
     recv_token: AtomicU64,
     retirement_reserved: AtomicBool,
     owner_core: AtomicUsize,
@@ -173,6 +188,27 @@ fn reserve_retirement(owner_shard: &OnceLock<CoreHandle>) -> io::Result<CoreHand
         ));
     }
     Ok(handle)
+}
+
+/// Reserve a retirement slot for an arm that the guard will own.
+///
+/// Same admission control as [`reserve_retirement`], but the reservation is
+/// handed to [`arm_readiness_reserved`] so the guard — not this module — owns
+/// the release. The poller's writable arm is the one QUIC registration that
+/// fits the guard shape: it is a one-shot readiness poll owned by a value with
+/// `&mut self` access, so the linear guard can live in a plain field.
+#[cfg(not(target_os = "macos"))]
+fn reserve_arm_retirement(owner_shard: &OnceLock<CoreHandle>) -> io::Result<RetirementReservation> {
+    let handle = owner_shard
+        .get()
+        .cloned()
+        .ok_or_else(|| io::Error::other("QUIC owner shard was not captured"))?;
+    RetirementReservation::reserve(handle).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "QUIC pending-operation retirement capacity is full",
+        )
+    })
 }
 
 fn release_retirement(owner_shard: &OnceLock<CoreHandle>, reserved: &AtomicBool) {
@@ -397,10 +433,18 @@ impl AsyncUdpSocket for MinissUdpSocket {
 #[doc(hidden)]
 pub struct MinissUdpPoller {
     socket: Arc<MinissUdpSocket>,
+    /// The writable readiness arm, owned by the guard.
+    ///
+    /// This is the one QUIC registration that fits the readiness-arm guard: the
+    /// poller is polled through `Pin<&mut Self>` and dropped through `&mut self`,
+    /// so a linear guard can live in a plain field with no lock. The guard's
+    /// `Drop` replaces the hand-written cancel/route pair, and its `Future`
+    /// replaces the hand-written completion-take/store-waker pair. The socket's
+    /// receive arm is deliberately *not* migrated: `poll_recv` takes `&self` on a
+    /// `Send + Sync` shared socket, so a linear guard has no lock-free home there
+    /// (see the note on `MinissUdpSocket::recv_token`).
     #[cfg(not(target_os = "macos"))]
-    token: AtomicU64,
-    #[cfg(not(target_os = "macos"))]
-    retirement_reserved: AtomicBool,
+    arm: Option<ReadinessArm>,
     #[cfg(target_os = "macos")]
     retry_timer: Option<MinissSleep>,
     owner_core: AtomicUsize,
@@ -414,36 +458,12 @@ impl MinissUdpPoller {
         Self {
             socket,
             #[cfg(not(target_os = "macos"))]
-            token: AtomicU64::new(0),
-            #[cfg(not(target_os = "macos"))]
-            retirement_reserved: AtomicBool::new(false),
+            arm: None,
             #[cfg(target_os = "macos")]
             retry_timer: None,
             owner_core: AtomicUsize::new(UNOWNED_CORE),
             owner_shard: OnceLock::new(),
         }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn load_token(&self) -> Option<IoToken> {
-        let id = self.token.load(Ordering::Acquire);
-        if id == 0 {
-            None
-        } else {
-            Some(IoToken::from_id(id))
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn store_token(&self, token: IoToken) {
-        self.token.store(token.id(), Ordering::Release);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn clear_token(&self, token: IoToken) -> bool {
-        self.token
-            .compare_exchange(token.id(), 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
     }
 
     #[doc(hidden)]
@@ -469,27 +489,10 @@ impl MinissUdpPoller {
     }
 }
 
-impl Drop for MinissUdpPoller {
-    fn drop(&mut self) {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let owner = self.owner_core.load(Ordering::Acquire);
-            let Some(token) = self.load_token() else {
-                return;
-            };
-            if current_core_id() == Some(owner) {
-                // SAFETY: the `owner` check puts us on the owning shard, and
-                // `token` is this poller's own live token.
-                with_io_state(|state| unsafe {
-                    state.cancel_and_discard(token);
-                });
-                release_retirement(&self.owner_shard, &self.retirement_reserved);
-                return;
-            }
-            retire_token(&self.owner_shard, &self.retirement_reserved, token);
-        }
-    }
-}
+// No `Drop` impl: the writable arm's guard owns retirement. Dropping the poller
+// drops `arm`, whose `Drop` retires the registration in place on the owning
+// shard or hands it to the reserved retirement lane from another thread — the
+// same two routes the hand-written `Drop` used, now with no pairing to forget.
 
 impl UdpPoller for MinissUdpPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -541,58 +544,62 @@ impl UdpPoller for MinissUdpPoller {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            with_io_state(|state| {
-                if let Some(token) = self.load_token() {
-                    // See poll_recv: io_uring fused completions wake the owner
-                    // task with a result that is not stored in the shared table.
-                    // SAFETY: `state` is this thread's own shard; `token` is this poller's
-                    // live in-flight token, so the owner-completion slot is ours to take.
-                    if let Some(result) = unsafe { state.take_owner_completion(token) }
-                        // SAFETY: same live shard-local token; this is the shared-table fallback.
-                        .or_else(|| unsafe { state.take_completed(token) })
-                    {
-                        if self.clear_token(token) {
-                            release_retirement(&self.owner_shard, &self.retirement_reserved);
-                        }
-                        return match result {
+            let this = self.get_mut();
+            // The guard owns the arm: its `Future` is the completion consumer and
+            // its `Drop` is the retirement path. Polling it here is the whole
+            // hand-written take-completion / store-waker pair, and dropping the
+            // poller drops the arm, which retires it in place or hands it to the
+            // reserved retirement lane.
+            if this.arm.is_some() {
+                let polled = {
+                    let arm = this.arm.as_mut().expect("checked above");
+                    Future::poll(Pin::new(arm), cx)
+                };
+                return match polled {
+                    Poll::Ready(result) => {
+                        // The guard consumed the completion (or reported an
+                        // error); dropping the released arm is a no-op.
+                        this.arm = None;
+                        match result {
                             Ok(_) => Poll::Ready(Ok(())),
                             Err(err) => Poll::Ready(Err(err.into())),
-                        };
+                        }
                     }
-                    // SAFETY: `token` is this poller's live in-flight token on this shard;
-                    // `store_waker_and_pending_task` needs exactly that.
-                    unsafe {
-                        state.store_waker_and_pending_task(token, cx.waker(), current_task_id());
-                    }
-                    return Poll::Pending;
-                }
+                    Poll::Pending => Poll::Pending,
+                };
+            }
 
-                let op = crate::io::Op::PollAdd {
-                    fd: self.socket.inner.as_raw_fd(),
-                    events: libc::POLLOUT as u32,
-                    multishot: false,
-                };
-                let reservation = match reserve_retirement(&self.owner_shard) {
-                    Ok(handle) => handle,
-                    Err(error) => return Poll::Ready(Err(error)),
-                };
-                let token = match state.io_backend.submit(op) {
-                    Ok(token) => token,
-                    Err(error) => {
-                        reservation.release_io_retirement();
-                        return Poll::Ready(Err(error.into()));
-                    }
-                };
-                self.retirement_reserved.store(true, Ordering::Release);
-                self.store_token(token);
-                // SAFETY: `token` was just returned by `submit` on this same shard and
-                // has no completion yet, so no slot reuse can race the store.
-                unsafe {
-                    state.store_waker_and_pending_task(token, cx.waker(), current_task_id());
+            let reservation = match reserve_arm_retirement(&this.owner_shard) {
+                Ok(reservation) => reservation,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            let fd = this.socket.inner.as_raw_fd();
+            let mut arm = match with_io_state(|state| {
+                arm_readiness_reserved(state, fd, libc::POLLOUT as u32, reservation)
+            }) {
+                Ok(arm) => arm,
+                Err(error) => return Poll::Ready(Err(error.into())),
+            };
+            with_io_state(|state| state.io_backend.flush());
+            // Store the waker now, exactly as the hand-written path did after
+            // submit. The first poll may also observe an already-terminal
+            // registration; that is a valid `poll_writable` outcome and the guard
+            // consumes it exactly once.
+            let first = Future::poll(Pin::new(&mut arm), cx);
+            match first {
+                Poll::Pending => {
+                    this.arm = Some(arm);
+                    Poll::Pending
                 }
-                state.io_backend.flush();
-                Poll::Pending
-            })
+                Poll::Ready(result) => {
+                    // `arm` is already released; dropping it is a no-op.
+                    drop(arm);
+                    match result {
+                        Ok(_) => Poll::Ready(Ok(())),
+                        Err(err) => Poll::Ready(Err(err.into())),
+                    }
+                }
+            }
         }
     }
 }

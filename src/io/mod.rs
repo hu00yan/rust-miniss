@@ -237,6 +237,17 @@ mod descriptor_lease_tests {
 /// in flight (`*_held == *_live == 0`). Mid-stream, `acquired − released`
 /// is the legitimate in-flight set; it is asserted, not zeroed, at every
 /// drain/park boundary in debug builds.
+///
+/// # Debug builds only (the release shape)
+///
+/// The acquire/release counters are maintained under
+/// `cfg!(any(test, debug_assertions))`; release builds do not touch them, so
+/// the data-plane hot path pays nothing for this oracle. In a release build the
+/// two `*_acquired`/`*_released` pairs therefore read `0`, while `*_held` and
+/// `*_live` are still the real owner-thread table counts published at worker
+/// exit. `is_balanced_and_empty()` then reduces to `held == 0 && live == 0`,
+/// which is still the meaningful quiescence half. Debug/test builds carry the
+/// full equation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResourceBalanceSnapshot {
     /// Lease installs counted on this shard.
@@ -304,6 +315,17 @@ impl ResourceBalanceSnapshot {
 ///   io_uring, slot table for mio). Multishot accepts stay one pending op
 ///   while armed; their queued-but-unconsumed results are accounted by the
 ///   existing `pending_operation_count`, not by this ledger.
+///
+/// # Cost
+///
+/// Every mutation site below is a compile-time-gated increment, so release
+/// builds contain no ledger code at all — not the increments, not the
+/// boundary table scans, not the asserts. Only the once-per-worker-exit
+/// snapshot survives (see [`Self::snapshot`]): it takes the real table counts
+/// and reports the debug counters as zero. This is the AGENTS.md MUST #6
+/// shape — shard-local counters, aggregated off the hot path — with the
+/// additional property that the debug-only half disappears from the release
+/// binary instead of costing two `Cell` updates per I/O operation.
 #[derive(Debug, Default)]
 pub(crate) struct ResourceLedger {
     leases_acquired: Cell<u64>,
@@ -313,36 +335,52 @@ pub(crate) struct ResourceLedger {
 }
 
 impl ResourceLedger {
+    // Each counter mutation is gated on `cfg!(any(test, debug_assertions))`.
+    // That is a compile-time constant, so the release build folds the branch
+    // away and the four `Cell` fields are never written — the call sites keep
+    // one uniform shape while the release hot path stays byte-identical to a
+    // build without this module. `cfg(test)` keeps the counters live for a
+    // `cargo test --release --lib` run, where `debug_assertions` is off but the
+    // test-gated asserts still want a populated ledger.
+
     /// Count one lease installed into the backend lease table.
     #[inline]
     pub(crate) fn lease_acquired(&self) {
-        self.leases_acquired.set(self.leases_acquired.get() + 1);
+        if cfg!(any(test, debug_assertions)) {
+            self.leases_acquired.set(self.leases_acquired.get() + 1);
+        }
     }
 
     /// Count one lease removed from the backend lease table.
     #[inline]
     pub(crate) fn lease_released(&self) {
-        self.leases_released.set(self.leases_released.get() + 1);
+        if cfg!(any(test, debug_assertions)) {
+            self.leases_released.set(self.leases_released.get() + 1);
+        }
     }
 
     /// Count one operation admitted into the backend pending set.
     #[inline]
     pub(crate) fn op_acquired(&self) {
-        self.ops_acquired.set(self.ops_acquired.get() + 1);
+        if cfg!(any(test, debug_assertions)) {
+            self.ops_acquired.set(self.ops_acquired.get() + 1);
+        }
     }
 
     /// Count one operation removed from the backend pending set.
     #[inline]
     pub(crate) fn op_released(&self) {
-        self.ops_released.set(self.ops_released.get() + 1);
+        if cfg!(any(test, debug_assertions)) {
+            self.ops_released.set(self.ops_released.get() + 1);
+        }
     }
 
     /// Assert both balance equations against the backend's live table counts.
     ///
-    /// Debug-build only and free in release: `cfg!(debug_assertions)` is a
-    /// compile-time constant, so callers pass live counts produced by
-    /// table scans inside the same gated block and the scans are eliminated
-    /// entirely from release builds.
+    /// Debug/test-build only and free in release: `cfg!(any(test,
+    /// debug_assertions))` is a compile-time constant, so callers pass live
+    /// counts produced by table scans inside the same gated block and the
+    /// scans are eliminated entirely from release builds.
     #[inline]
     pub(crate) fn assert_balanced(
         &self,
@@ -350,7 +388,7 @@ impl ResourceLedger {
         live_ops: usize,
         context: &'static str,
     ) {
-        if cfg!(debug_assertions) {
+        if cfg!(any(test, debug_assertions)) {
             let (acquired, released) = (self.leases_acquired.get(), self.leases_released.get());
             debug_assert!(
                 acquired as i128 - released as i128 == live_leases as i128,
@@ -376,6 +414,81 @@ impl ResourceLedger {
             pending_ops_released: self.ops_released.get(),
             pending_ops_live: live_ops as u64,
         }
+    }
+}
+
+/// Pins the balance equation itself — the oracle half of the live invariant.
+///
+/// These are pure `Cell` arithmetic: no socket, fd, thread, sleep or clock, so
+/// they stay inside the Tier 1 negative list while still pinning the exact
+/// failure mode the equation exists for (a release path that mutates the
+/// backend table without counting, or a count with no table transition).
+#[cfg(all(test, debug_assertions))]
+mod resource_ledger_tests {
+    use super::ResourceLedger;
+
+    #[test]
+    fn snapshot_quiescence_requires_balance_and_emptiness() {
+        let ledger = ResourceLedger::default();
+        ledger.lease_acquired();
+        ledger.op_acquired();
+
+        // Mid-stream: one lease and one op in flight is the *legal* in-flight
+        // set, so the equation holds and must not fire.
+        ledger.assert_balanced(1, 1, "unit-test mid-stream");
+        let mid = ledger.snapshot(1, 1);
+        assert_eq!(mid.descriptor_leases_acquired, 1);
+        assert_eq!(mid.descriptor_leases_released, 0);
+        assert_eq!(mid.descriptor_leases_held, 1);
+        assert_eq!(mid.pending_ops_acquired, 1);
+        assert_eq!(mid.pending_ops_live, 1);
+        assert!(
+            !mid.is_balanced_and_empty(),
+            "a live in-flight set is not quiescence: {mid:?}"
+        );
+
+        // Terminal reclaim of both resources is quiescence.
+        ledger.lease_released();
+        ledger.op_released();
+        ledger.assert_balanced(0, 0, "unit-test quiescent");
+        let done = ledger.snapshot(0, 0);
+        assert_eq!(done.descriptor_leases_acquired, 1);
+        assert_eq!(done.descriptor_leases_released, 1);
+        assert_eq!(done.pending_ops_released, 1);
+        assert!(
+            done.is_balanced_and_empty(),
+            "expected quiescence: {done:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "descriptor lease ledger imbalance at unit-test drain tail")]
+    fn release_path_that_clears_the_table_without_counting_trips_the_equation() {
+        let ledger = ResourceLedger::default();
+        ledger.lease_acquired();
+        ledger.lease_acquired();
+        ledger.lease_released();
+        // Two installs, one counted reclaim, one entry still in the table:
+        // exactly the legal same-shape state, so this must be silent.
+        ledger.assert_balanced(1, 0, "unit-test drain tail");
+        // The second entry is gone from the table but was never counted as a
+        // release — the pairing drift this oracle exists to catch.
+        ledger.assert_balanced(0, 0, "unit-test drain tail");
+    }
+
+    #[test]
+    #[should_panic(expected = "pending op ledger imbalance at unit-test park tail")]
+    fn counted_release_without_an_admission_trips_the_equation() {
+        let ledger = ResourceLedger::default();
+        ledger.op_released();
+        ledger.assert_balanced(0, 0, "unit-test park tail");
+    }
+
+    #[test]
+    #[should_panic(expected = "pending op ledger imbalance at unit-test park tail")]
+    fn pending_set_entry_added_without_counting_trips_the_equation() {
+        let ledger = ResourceLedger::default();
+        ledger.assert_balanced(0, 1, "unit-test park tail");
     }
 }
 
@@ -952,6 +1065,16 @@ pub enum Op {
         fd: i32,
         addr: SocketAddr,
     },
+    /// Pure readiness arm: register interest in `fd` and report the first event.
+    ///
+    /// Carries no payload, so it has no completion-scoped owner — which is
+    /// exactly why it needs the RAII/type-state guard: arm it through
+    /// [`crate::io::arm_readiness`] and you get a [`crate::io::ReadinessArm`]
+    /// whose `Drop` retires the registration instead of abandoning it (D24 /
+    /// findings #43). Submitting this variant directly is the unguarded escape
+    /// hatch and must pair the token with an explicit cancel by hand; existing
+    /// manual call sites are listed in `docs/review/runtime-safety-findings.md`
+    /// #43 as the migration follow-up.
     PollAdd {
         fd: i32,
         events: u32,
@@ -1237,6 +1360,18 @@ pub(crate) mod fixed_file;
 pub(crate) mod fixed_buf;
 
 pub mod future;
+
+/// Readiness-arm ownership: the guard that makes an abandoned readiness
+/// registration unrepresentable (D24 / findings #43, forensics item 10).
+/// Backend-independent: it arms through [`IoProvider::submit`] and retires
+/// through [`CpuIoState::cancel_and_discard`](crate::cpu::CpuIoState), so both
+/// readiness backends share one guard shape.
+pub mod readiness;
+
+pub use readiness::{
+    arm_readiness, arm_readiness_reserved, unrouted_readiness_arm_releases, ReadinessArm,
+    ReleaseRoute, RetirementReservation,
+};
 
 #[cfg(any(io_backend = "epoll", all(unix, not(target_os = "linux"))))]
 pub use mio_poll::MioBackend;
