@@ -1,0 +1,109 @@
+id: quic-sim-drain-findings-64
+title: Fix QUIC sim drain residue (findings #64) with deterministic pin
+status: done
+baseline: main
+
+# Design / grill
+# - Deterministic repro already exists: `cargo test --test quic_lifecycle_props
+#   sim_flavor_schedule_integrity_and_drain -- --test-threads=1` fails with the
+#   shrunk Schedule recorded in docs/review/runtime-safety-findings.md finding
+#   #64 (connections: 3, streams_per_conn: 4, payload: 3227, use_retry: true,
+#   faults seed 5161815419672434033, loss 0.1723148341700197,
+#   dup 0.0825411506396733, delay (3ms,1ms), mtu 1482, ops [IdleAdvanceMs(202)]):
+#   12 tasks spawned, only 5 completed; sim world left residue.
+# - Steps: (1) reproduce with the exact Schedule; (2) isolate which connection
+#   or stream is never driven to completion and why (loss+dup+retry interaction
+#   suspected — handshake or retry token path abandoning an endpoint task);
+#   (3) fix the sim-driver ownership (NOT by weakening assert_sim_drained,
+#   NOT by skipping the case, NOT by rerunning — MUST NOT #9);
+#   (4) check the shrunk case into tests/ as a permanent regression pin
+#   (proptest regression file or a hardcoded named test);
+#   (5) update findings #64 disposition to fixed.
+# Architecture audit: sim-only fix expected; no production shared state, locks,
+# atomics, runtime creation, or cross-core traffic. If the root cause turns out
+# to be in production quic adapter code, stop and re-grill before changing it.
+#
+# Emergent-concept registration: none planned; any new type/channel/constant
+# must be registered here before landing (MUST NOT #10).
+#
+# Registered during implementation (2026-11-11, all sim/test-layer):
+# - `sim_client_endpoint_with_transport(net, cert, Option<TransportConfig>)`
+#   (tests/common/quic_sim): variant of the existing endpoint helper, needed
+#   because the transport is a *scenario* decision. `sim_client_endpoint` stays
+#   as a None-delegating wrapper so the canary/acceptor binaries are untouched.
+#   Necessity: the scenario's idle bound could only be set on the server end,
+#   which is the direct cause of findings #64's 30 s stall.
+# - `tests/common/quic_sim/sim_test_cert.der` + `sim_test_key.der`: fixed
+#   ed25519 self-signed fixture replacing rcgen-at-runtime. Necessity: a random
+#   cert makes the same Schedule produce a different world (packet lengths →
+#   segmentation → RNG draw alignment), so no single-run pin is possible.
+# - `sim_endpoint_config(tag)` (sim-internal): seeds quinn-proto's per-endpoint
+#   RNG so CIDs / retry tokens / stateless-reset padding are replayable.
+# - `SIM_DRIVE_BUDGET` (tests/quic_lifecycle_props.rs): the drive budget becomes
+#   a named, documented constant (25 s, deliberately below quinn's 30 s default
+#   idle timeout) instead of a bare `30s`, plus a new `!report.timed_out`
+#   assertion that separates "still busy" from "left residue".
+# - `findings64_faults` / `findings64_schedule` (test helpers) and the three
+#   `findings64_*` pin tests.
+# - `tests/quic_lifecycle_props.proptest-regressions`: checked in as the task
+#   card already anticipated; it records the books off-by-one shrink.
+
+allowed_files:
+  - tasks/quic-sim-drain-findings-64.yaml
+  - tests/quic_lifecycle_props.rs
+  - tests/quic_lifecycle_props.proptest-regressions
+  - tests/common
+  - tests/common.rs
+  - docs/review/runtime-safety-findings.md
+  - docs/DECISION_LOG.md
+
+validation:
+  - cargo test --test quic_lifecycle_props -- --test-threads=1
+  - just fast
+
+## 落地结果（2026-11-11）
+
+**根因（三层，全在 sim/test 层，生产 src/ 未改）**
+
+1. 先决问题：世界不可重放。`sim_certs()` 每次用 rcgen 现生成 ECDSA 证书
+   （DER 签名长度逐次不同 → TLS 记录长度 → 分段 → 每个 `submit` 的 RNG 抽取
+   整体错位），且 quinn-proto 每个 endpoint 的 `StdRng` 从 OS 播种。同一
+   Schedule 实测提交 127/132/156/176 个数据报 —— 原 finding 里"首次重放 127、
+   其余逐字相同"即此。修复：checked-in ed25519 fixture
+   (`sim_test_{cert,key}.der`) + `EndpointConfig::rng_seed`。修复后同 Schedule
+   跨进程 3/3、进程内 20/20 counters 逐字段相同。
+2. residue 直接机制：client endpoint 用 `quinn::TransportConfig::default()`
+   （`max_idle_timeout` = 30s），场景的 `IDLE_TIMEOUT`(1500ms) 只设在 server
+   侧；idle timeout 两端取 min 是在握手换来 TP 之后，故"握手重传被 loss+dup
+   全吃"的那条连接在拿到 peer TP 前持有自己的 30s timer，而 `run_sim` 只推进
+   30s 且不看 `timed_out` → 最后事件落在 30.007s/33.9s → `is_quiescent()` 假
+   → `assert_sim_drained` 报 residue（12 spawned / 4–5 completed）。证据：预算
+   加到 40s/60s 同 Schedule 全部自然静止 ⇒ 不是泄漏，是"在等默认 30s 定时器"。
+   修复：`sim_client_endpoint_with_transport` 让 client 与 server 同用
+   `bounded_transport(IDLE_TIMEOUT)`；`SIM_DRIVE_BUDGET = 25s`（< 30s，故"靠
+   默认 idle timeout 收敛"仍算失败）+ 新增 `assert!(!report.timed_out)`。
+3. 同 oracle 家族的 books off-by-one：`take_due_events` 把目的 socket 已消失的
+   数据报同时计入 `packets_delivered` 与 `dropped_unreachable`（恒差
+   `dropped_unreachable`）。改为只记 drop。顺带 hardening：
+   `SimUdpSocket::may_fragment()` 回到 trait 默认 `true`（= 关闭 MTUD），此前
+   返回 `false` 会让 quinn-proto `mtud.rs:88` debug_assert 触发并经 poisoned
+   mutex 变成 `panic in a destructor` → 整个 test binary SIGABRT。
+
+**改动文件**：`tests/quic_lifecycle_props.rs`、`tests/common/quic_sim/mod.rs`、
+`tests/common/quic_sim/sim_test_cert.der`、`tests/common/quic_sim/sim_test_key.der`、
+`tests/quic_lifecycle_props.proptest-regressions`（纳入 git）、
+`docs/review/runtime-safety-findings.md`(#64 处置改 fixed)、
+`docs/DECISION_LOG.md`(2026-11-11 条目)、本卡。`assert_sim_drained` 逐字未改，
+用例未跳过、未用重跑换绿。
+
+**留驻 pin**：`findings64_recorded_schedule_drains`（收缩用例逐字）、
+`findings64_lost_handshake_is_bounded_by_the_scenario_idle_timeout`
+（seed 182/77；撤掉 client 侧 bounded transport 即失败）、
+`findings64_unreachable_datagram_closes_the_packet_books`（seed 174；恢复旧双
+计数即失败）。
+
+**验证**：`cargo test --test quic_lifecycle_props -- --test-threads=1` 7/7（干净
+跑 10–19s）；`just fast` GREEN（含 Tier-1 负清单）；`quic_sim_canary` 3/3、
+`quic_acceptor_props` 8/8（共用 sim 模块）；sim-flavor property 600 case 扫描
+0 residue、最大虚拟耗时 15.7s；`cargo clippy --test`（三个相关二进制）
+`-D warnings` 干净。

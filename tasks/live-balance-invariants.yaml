@@ -1,0 +1,44 @@
+id: live-balance-invariants
+title: Live acquire/release balance invariants + assert_quiescent! in test-regular
+status: active
+baseline: main
+
+# Design / grill
+# - Highest-leverage validation fix per docs/review/defect-forensics-2026-10.md
+#   section 5 items 3-4: turn the "acquire/release pairing by convention" class
+#   (findings #40/#43, D24/D25/D26b) from flaky hangs into same-second
+#   deterministic failures.
+# - Scope: per-shard debug/test-build counters for descriptor leases
+#   (acquired/released), pending I/O ops, and runtime fd count delta
+#   (/proc/self/fd on Linux, libproc on macOS). Assert the balance equation
+#   `released == acquired - in_flight` at drain/park boundaries where the
+#   executor already knows the in-flight set; assert all-zero at shutdown and
+#   publish into RuntimeTerminationSnapshot.
+# - assert_quiescent!: a test macro asserting zeroed termination snapshot +
+#   fd delta; mandatory last line of every runtime-constructing test (start
+#   with tests that already construct Runtime; migrate incrementally).
+# - Invariant is a balance equation, not "always zero": the legal in-flight
+#   set must be modelled explicitly or the oracle becomes noise.
+# Architecture audit: counters are shard-local Cells, not global atomics
+# (MUST #6). Counter maintenance lives behind cfg(any(test, debug_assertions))
+# or an explicit feature; zero cost in release hot path. No new channels.
+#
+# Emergent-concept registration: the counter registry (shard-local) and the
+# assert_quiescent! macro are the two planned new concepts; anything else must
+# be registered here first (MUST NOT #10).
+
+allowed_files:
+  - tasks/live-balance-invariants.yaml
+  - src/lease.rs
+  - src/multicore.rs
+  - src/executor.rs
+  - src/io
+  - tests/common
+  - tests/common.rs
+  - docs/review/runtime-safety-findings.md
+  - docs/DECISION_LOG.md
+  - docs/METRICS.md
+
+validation:
+  - just fast
+  - just check

@@ -1,0 +1,78 @@
+id: findings-66-probe
+title: Isolate and fix the quic_shutdown_props accept/drain flake (findings #66)
+status: active
+baseline: main
+
+# Design / grill
+# - Finding #66: tests/quic_shutdown_props.rs::guard_drop_reports_drain_outcome
+#   fails intermittently under full-suite load: `connection not accepted`, then
+#   drain outcome not published within its bound (~10.15-10.17 s). Observed 3
+#   times across two independent batches' full `just check` runs; always green
+#   standalone. Upgraded from one-off to recurring flake on 2026-11-11.
+# - MUST NOT #9 discipline: isolate the mechanism -> write a deterministic
+#   single-run probe -> fix -> keep the probe. No rerun-until-green, no
+#   timeout raising, no skipping.
+# - Candidate directions (from the finding): (a) the real leg's accept bound
+#   compressed under load while the drain-publication bound keeps ticking —
+#   check whether accept timeout and drain-outcome publication share a clock
+#   budget; (b) findings #64 proved the sim leg lacked client-side
+#   idle-timeout bounds — check the real leg for the same asymmetry;
+#   (c) full-suite load delays the accepting shard's turn past the client
+#   handshake timeout — check whether the bound is wall-clock (load-sensitive)
+#   vs turn-count (deterministic).
+# - The fix may tighten the TEST's construction (e.g. deterministic handshake
+#   receipt ordering like the metrics_aggregation two-phase probe) or expose a
+#   real accept-path defect; if the latter touches production src/, stop and
+#   re-grill before changing it.
+# Architecture audit: test-layer work expected; no production shared state,
+# locks, atomics, runtime creation, or cross-core traffic.
+#
+# Emergent-concept registration: the deterministic probe is planned; anything
+# else must be registered here first (MUST NOT #10).
+
+allowed_files:
+  - tasks/findings-66-probe.yaml
+  - tests/quic_shutdown_props.rs
+  - tests/common
+  - tests/common.rs
+  - docs/review/runtime-safety-findings.md
+  - docs/DECISION_LOG.md
+
+validation:
+  - cargo test --test quic_shutdown_props -- --test-threads=1
+  - cargo test --test quic_shutdown_props
+  - just fast
+
+# Resolution (implementation sub-agent, 2026-11-12)
+# - Mechanism (one defect, not two symptoms): the drop leg treated the CLIENT's
+#   handshake completion as the SERVER's accept receipt. Closing the endpoint
+#   while the server-side accept is still in flight means the connection can
+#   only drain after quinn's 3xPTO closing timer (~3.07 s at the default
+#   initial RTT) > the 2 s guard bound, so the drop publishes TimedOut and the
+#   accept point's next `endpoint.accept()` returns None ("connection not
+#   accepted"). No production defect: TimedOut is the truthful outcome there.
+# - Evidence: 9/20 failures under six CPU hogs before; receipt/no-receipt A/B:
+#   6/6 Drained 90-125 ms vs 3/6 in-flight with 3.073-3.081 s teardown;
+#   12/12 green after (plus 6/6 with default test threads), drop leg 27/27.
+# - Fix: server-side accept receipt (acceptor's shard-local AcceptorCounters
+#   snapshot, asserted as (accepted, active) == (1, 1)) before drop(guard); the
+#   acceptor's invisible shard-task `assert!` is removed.
+# - Kept probe (MUST NOT #9):
+#   quic_shutdown_props::drop_with_accept_in_flight_publishes_timed_out —
+#   client on its own one-core runtime, accept hand-driven to "tracked but
+#   Connecting unpolled", client shard frozen with the existing
+#   common/probe.rs::busy_spin_poll primitive, then drop(guard) must publish
+#   TimedOut inside the bound. Deterministic: 14/14 runs, 2.01-2.03 s each.
+#
+# Emergent-concept registration (MUST NOT #10) — final:
+#   * NEW types: none. NEW channels: none beyond reusing a `futures::oneshot`
+#     to carry the existing `AcceptorCounters` (the receipt) and oneshot
+#     release/done handshakes for the probe. NEW sentinel constants: none
+#     (DRAIN_TIMEOUT/BOUND reused).
+#   * Reused existing primitive `tests/common/probe.rs::busy_spin_poll` to
+#     freeze the client shard; its consuming-binary comment was extended (no
+#     behaviour change).
+#   * The second one-core runtime exists only in the probe's test assembly
+#     (client shard must be freezable without freezing the server shard); it is
+#     shut down and joined before the quiescence oracle measures. Not a
+#     production runtime-creation path (MUST #2 untouched, src/ unchanged).

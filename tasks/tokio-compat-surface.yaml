@@ -1,0 +1,128 @@
+id: tokio-compat-surface
+title: Tokio-ecosystem compatibility surface — sync primitives, tokio facade, gRPC client
+status: active
+baseline: main
+
+# Design / grill
+# - Goal (owner direction): replace the Tokio engine only; upper libraries
+#   (tonic, tower, hyper, h3) stay unchanged and unmodified. Every new facade
+#   method needs a semantics mapping table + named failing pin (MUST #10).
+# - Phase 1: shard-local sync primitives module (`src/sync.rs`, public) as a
+#   FACADE over the `local-sync` crate (monoio team's !Send primitives for
+#   thread-per-core runtimes: oneshot / mpsc / Semaphore / Mutex / RwLock,
+#   waker-only, reactor-agnostic). Owner ruling 2026-11-11: reuse vetted
+#   crates, do not hand-roll; the public API is ours so semantics mapping
+#   tables (MUST #10) attach to it. Minimal-complete set (enough for gRPC/HTTP
+#   services, deliberately NOT tokio-identical): oneshot, mpsc::bounded,
+#   watch, Notify, Semaphore, Mutex, RwLock — all shard-local !Send. If
+#   local-sync lacks watch/Notify, implement those two on Rc<RefCell> +
+#   local waker queues. Cross-shard communication is NOT in this set — it
+#   stays the contract-reserved bounded inbox; document that.
+# - Owner rulings 2026-11-11: (a) compat surface stays minimal — native
+#   tokio::io impls only, no broader tokio surface chase; (b) spawn_blocking
+#   batch 6 is RETIRED: no concrete use case exists (fs is already async via
+#   io_uring); documented escape hatch = user spawns their own OS thread and
+#   returns results through the bounded inbox.
+# - Owner ruling 2026-11-11 (supersedes the phase-2 facade shape): NO
+#   `miniss::tokio` pretense module. Rationale: work-stealing vs
+#   thread-per-core means user code can never be identical anyway; the goal
+#   is "users do as little low-level work and worry as little as possible",
+#   not "write tokio verbatim". Instead: implement
+#   `tokio::io::AsyncRead`/`AsyncWrite` DIRECTLY on `rust_miniss::net` types
+#   (orphan rule allows: foreign trait, local type), living in the existing
+#   `src/compat.rs`. time/task/sync keep their own miniss names — no
+#   tokio-shaped re-export namespace.
+# - Owner ruling 2026-11-11 (locks): Mutex/RwLock/Semaphore/Notify are
+#   demoted from crate-root re-exports; they stay in `rust_miniss::sync` for
+#   the rare same-shard shared-mutable case (e.g. tonic service state shared
+#   across per-connection clones), with docs steering users to ownership
+#   transfer / Cell / message passing first.
+# - Phase 2 (delivered shape, owner ruling 2026-11-11): native
+#   `tokio::io::AsyncRead`/`AsyncWrite` impls ON
+#   `rust_miniss::net::AsyncTcpStream`, living in `src/compat.rs` (orphan rule:
+#   foreign trait, local type). No wrapper newtype and NO `miniss::tokio`
+#   namespace: `time`/`task`/`sync` keep their miniss names. The listener and
+#   datagram poll adapters were deleted (no consumer, and `tokio::io` defines no
+#   trait for them); the facade `Rc` around the already-`Send + Sync`
+#   `AsyncUdpSocket` was a narrowing regression.
+# - Phase 3: gRPC client leg — tonic client over hyper::client +
+#   MinissHyperExecutor with phase-2 connector. End-to-end unary + streaming
+#   loopback against MinissGrpcServer. Document what tonic::transport features
+#   remain out of scope (tls via tokio-rustls needing tokio reactor, channel
+#   balancing) in docs/grpc-compatibility.md.
+#
+# - Phase 3 (delivered shape, 2026-11-12). Emergent-concept registration for
+#   MUST NOT #10 — everything below is NEW in this phase and why it exists:
+#   1. `MinissLocalHyperExecutor` (src/hyper_rt.rs): a SECOND Hyper executor
+#      type, not a change to `MinissHyperExecutor`. Forced by Rust coherence:
+#      `impl<F: Future + Send> Executor<F>` and `impl<F: Future> Executor<F>`
+#      cannot coexist on one type, and Hyper's h2 CLIENT connection task carries
+#      the I/O inside it, so with a `!Send` `AsyncTcpStream` that task is `!Send`
+#      (the server's per-stream task does not hold the stream, which is why the
+#      existing executor sufficed there). It dispatches only `spawn_local` and
+#      logs an error when admission fails — no fallback transport, because a
+#      `!Send` future has exactly one legal home.
+#   2. `MinissGrpcTransport` (src/grpc.rs): the `tonic::client::GrpcService`
+#      impl over Hyper's `SendRequest<tonic::body::BoxBody>`. `Clone`, and
+#      deliberately `!Send` (same `PhantomData<Rc<()>>` marker as
+#      `AsyncTcpStream`) because the connection task is shard-affine.
+#   3. `MinissGrpcClientError` (src/grpc.rs): typed, bounded failure surface
+#      (NotOnWorkerShard / ConnectTimeout / Connect / Handshake / Admission).
+#      Needed because every one of those is a distinguishable outcome the pins
+#      assert on; an opaque boxed error would make the pins untestable.
+#   4. `DEFAULT_GRPC_CLIENT_CONNECT_TIMEOUT` (5 s): the default bound for
+#      `connect`, so the cheapest call is still bounded.
+#   5. Streaming server methods on the existing `Echo` trait —
+#      `echo_expand` (server-streaming), `echo_collect` (client-streaming),
+#      `echo_chat` (bidi) — plus `EchoResponseStream`. There was nothing to CALL
+#      from the client leg: the repo's Echo service was unary-only and this
+#      repo ships no `protoc` codegen. They are default methods (existing
+#      implementors keep compiling) and are implemented with the exact trait
+#      shapes generated code emits (`ServerStreamingService` /
+#      `ClientStreamingService` / `StreamingService`), on paths
+#      `/echo.Echo/EchoExpand` `/EchoCollect` `/EchoChat`.
+#   6. Three bidi/server/client-streaming arms in `EchoServer::call`. No new
+#      channel, no new queue, no new runtime, no shared state: the streaming
+#      bodies are boxed streams the same way tonic's generated code boxes them.
+#   Rejected registrations: a `Grpc` wrapper type (tonic's own
+#   `tonic::client::Grpc`/generated clients already accept the transport, so a
+#   wrapper would only duplicate its API — and MUST #10 asks for fewer public
+#   methods, not more); a public test seam for the connect bound (the bound is
+#   pinned through the public `connect_with_timeout` plus a session watchdog
+#   instead); a `tonic::transport` connector shim (the `Send` bounds make it
+#   impossible without an unsafe lie).
+# - spawn_blocking: explicitly out of scope for the hot path; if added later it
+#   is a control-plane thread pool with its own task card.
+# Architecture audit: all new state shard-local; cross-shard still only
+# bounded inbox + StartTask recipes + SPMR slots (MUST NOT #11). No new global
+# queue. Facade methods each get semantics mapping tables (tokio semantics →
+# miniss semantics → blocking/wait difference → pinning test name).
+#
+# Emergent-concept registration: sync module primitives and the tokio facade
+# namespace are planned; anything beyond them must be registered here first.
+
+allowed_files:
+  - tasks/tokio-compat-surface.yaml
+  - src/sync.rs
+  - src/compat.rs
+  - src/lib.rs
+  - src/net.rs
+  - src/net
+  - src/hyper_rt.rs
+  - src/grpc.rs
+  - tests/sync_*.rs
+  - tests/tokio_io_native.rs
+  # Compile-time fallout of implementing both `futures::io` and `tokio::io` on
+  # `AsyncTcpStream`: this test imported both ext-trait families (the futures
+  # one aliased and unused), which becomes E0034 ambiguity. One unused import
+  # deleted; zero behavior change. Registered here per MUST NOT #10.
+  - tests/tokio_compat_tests.rs
+  - tests/tonic_grpc_client.rs
+  - docs/grpc-compatibility.md
+  - docs/PLAN-tokio-compat-and-validation.md
+  - docs/DECISION_LOG.md
+
+validation:
+  - just fast
+  - just check
+  - cargo test --test tonic_grpc_client

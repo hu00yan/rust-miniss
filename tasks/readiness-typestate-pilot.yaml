@@ -1,0 +1,45 @@
+id: readiness-typestate-pilot
+title: Readiness-arm RAII/typestate guard pilot — make abandonment unrepresentable
+status: active
+baseline: main
+
+# Design / grill
+# - Forensics item 10 (docs/review/defect-forensics-2026-10.md section 5) and
+#   the owner ruling 2026-11-11: extend the lease typestate approach to
+#   readiness registrations. Submit returns a guard; Drop = cancel-and-record
+#   via the unified affine-release route (MUST #9); an abandoned armed
+#   registration becomes unrepresentable. This is the structural extinction
+#   of the D24 / findings #43 class, not detection.
+# - Scope is deliberately the pilot: readiness arms only (they carry no
+#   payload — b0a31f2's own observation). Completion-scope DescriptorLease
+#   for payload ops stays as-is. Do not widen scope mid-task.
+# - DECISION_LOG 2026-10-17 deferred this with an explicit overturn
+#   condition ("real load repeatedly abandons never-completing
+#   registrations"); findings #43's residual activates it. The DECISION_LOG
+#   entry for this task must reference that overturn condition firing.
+# - Hot-path risk: the guard's Drop runs on the owner shard or routes via the
+#   unified affine-release mechanism; routing failure must be observable
+#   (ledger/counter/log — MUST #9). No new unbounded channel, no new global
+#   queue, no new coordinator (MUST NOT #11).
+# - The ResourceLedger balance equation (live since c304ec4) must keep
+#   passing: guard-based reclaim counts exactly once. Any counter that becomes
+#   double-counted or uncounted is a design error in the guard, not a reason
+#   to weaken the oracle.
+# Architecture audit: shard-local guard state; cross-thread drop routes via
+# the existing affine-release mechanism; no locks/atomics/runtime creation.
+#
+# Emergent-concept registration: the readiness guard type and its drop-route
+# are the planned new concepts; anything beyond must be registered here first.
+
+allowed_files:
+  - tasks/readiness-typestate-pilot.yaml
+  - src/io
+  - src/lease.rs
+  - tests/readiness_guard_*.rs
+  - docs/DECISION_LOG.md
+  - docs/review/runtime-safety-findings.md
+  - docs/METRICS.md
+
+validation:
+  - just fast
+  - just check

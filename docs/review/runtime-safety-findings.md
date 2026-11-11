@@ -19,7 +19,26 @@ are not silently mixed into the implementation batch.
    requires matching host/workload metadata, and compares throughput plus p99.
    A fresh same-host Linux baseline still has to be measured before the gate can
    make a performance claim.
-7. Resolved: `RuntimeTerminationSnapshot` reports owner-local task, ready, timer, message, completion, submission, operation, and descriptor counts after worker exit. `multicore::tests::termination_snapshot_is_zero_after_join` and loaded-shutdown regressions assert the snapshot is all-zero; this is post-join evidence, not a live quiescence oracle.
+7. Resolved: `RuntimeTerminationSnapshot` reports owner-local task, ready, timer, message, completion, submission, operation, and descriptor counts after worker exit. `multicore::tests::termination_snapshot_is_zero_after_join` and loaded-shutdown regressions assert the snapshot is all-zero; at the time of writing this was post-join evidence, not a live quiescence oracle.
+
+    **Live half added** (card `tasks/live-balance-invariants.yaml`, 2026-11-11;
+    forensics §5 items 3+4). The post-join snapshot is no longer the only
+    oracle. Each backend now keeps `cfg!(any(test, debug_assertions))`-gated
+    shard-local counters (plain `Cell<u64>`, owner thread only) for
+    descriptor-lease and pending-op acquires/releases, and asserts
+    `released == acquired − in_flight` against its own live tables at every
+    drain/park tail — mio: drain tail, poll-error tail, park entry, park tail;
+    io_uring: fused drain tail, plain drain tail, park entry, park tail. The
+    in-flight term is the backend's own table occupancy (ground truth), not a
+    third counter, so the equation detects *pairing* drift in the same second
+    rather than surfacing later as a hang. `CoreTerminationSnapshot::resources`
+    (`ResourceBalanceSnapshot`) publishes the counts, and `is_zero()` now
+    includes `is_balanced_and_empty()`, so the entry above stays valid and
+    becomes evidence-bearing. The integration oracle is `assert_quiescent!`
+    (`tests/common/quiescent.rs`: zeroed snapshot + open-fd delta), promoted
+    into `test-regular` through `tests/shutdown_quiescence.rs`. Release shape
+    and counter semantics: `docs/METRICS.md` section "Resource-balance
+    diagnostics".
 8. Two legacy cancellation integration files raced immediately completing
    tasks and expected fire-and-forget success for nonexistent ids. They were
    removed: owner acknowledgement is already covered deterministically by
@@ -284,6 +303,20 @@ are not silently mixed into the implementation batch.
     `parked_shards_shut_down_and_join` regression test asserts each shard is parked
     (via `CoreWakeup::is_sleeping`) before 16 shutdown+join cycles. No timeout was
     raised and no test was skipped, ignored or deleted.
+
+    **Live oracle for this class** (card `tasks/live-balance-invariants.yaml`,
+    2026-11-11): the pathology here was an exit predicate the shard could never
+    satisfy — a self-armed parking poll kept `pending_operation_count()` above
+    zero, so the ledger *balanced* while `pending_ops_live` never reached zero.
+    That is exactly the half the balance equation cannot see and the quiescence
+    half must: `tests/shutdown_quiescence.rs::
+    loaded_shutdown_with_timer_tasks_reclaims_state_quiescently` runs the
+    loaded drain/retire path under `assert_quiescent!`, which bounds shutdown
+    (`shutdown_with_timeout` + `join`) and fails on a non-zero
+    `CoreTerminationSnapshot` (`pending_ops_live` / `descriptor_leases_held`
+    included) or on open-fd growth, so a reintroduced unsatisfiable predicate
+    fails in the same second instead of stalling the gate for minutes. The
+    original `stress_test` regression above is unchanged.
 41. `quic::tests::dropping_owner_socket_drains_pending_receive` is racy by
     construction, on every backend. The test body releases the socket's last
     `Arc` from two places: inside the task on the owning worker shard, and on
@@ -441,6 +474,74 @@ are not silently mixed into the implementation batch.
     `tasks/vectored-writev-armed-registration-fd-leak.yaml`. Review follow-up #5
     ("io_uring terminal cleanup is duplicated across completion paths") is the
     same hazard seen from the other side.
+
+    **Pinned deterministically** (card `tasks/live-balance-invariants.yaml`,
+    2026-11-11). This finding was 33-60% flaky because the only oracle was an
+    `Arc::strong_count` probe that no longer exists. Two permanent oracles now
+    cover it: (a) mid-stream, the descriptor-lease ledger equation fires at
+    every drain/park tail in debug builds (a terminal path that clears
+    `descriptor_leases[slot]` without the paired release count fails
+    immediately); (b) at quiescence,
+    `tests/shutdown_quiescence.rs::
+    pending_udp_shutdown_reclaims_socket_leases_quiescently` runs a
+    pending-UDP-socket shutdown through `assert_quiescent!` and fails on
+    `descriptor_leases_held != 0` / `pending_ops_live != 0` or on open-fd
+    growth after the runtime is dropped. The mechanism was proved by mutation
+    in both directions before landing: removing the mio drain take's
+    `op_released()` count -> `pending op ledger imbalance at mio drain tail:
+    acquired=1 released=0 in_flight=0` on the first completed op; removing
+    `release_descriptor_lease` from the io_uring fused drain -> the quiescence
+    test fails with `descriptor_leases_acquired=8 released=4 held=4`. The
+    residual recorded above (a never-completing abandoned registration holds
+    its lease until runtime drop) stays *invisible* to the mid-stream equation
+    by design — the entry remains in the table — and is caught only by the
+    shutdown half; that asymmetry is documented next to the counters.
+
+    **Residual closed structurally** (card `tasks/readiness-typestate-pilot.yaml`,
+    2026-11-12). The residual recorded two paragraphs up — "a registration whose
+    completion never arrives still holds its lease until the runtime itself is
+    dropped" — is the DECISION_LOG 2026-10-17 row's own overturn clause firing
+    ("a real workload abandons never-completing registrations repeatedly within
+    one runtime's life"). It is now closed by making the abandonment
+    unrepresentable instead of mitigated: `rust_miniss::io::arm_readiness`
+    returns a linear `ReadinessArm` guard that *is* the registration, and
+    dropping it without awaiting it retires the arm through the backend's single
+    terminal-reclaim point (`CpuIoState::cancel_and_discard`), or — off the
+    owning shard — through the owner's bounded inbox
+    (`CoreMessage::CancelIoToken`, whose sender this card supplies). The guard
+    adds no counters of its own, so one arm stays one `lease_acquired` +
+    `op_acquired` and exactly one of each at retirement. Pins:
+    `tests/readiness_guard_abandon.rs` (drop-without-await retires: mutation
+    "drop no longer retires" fails on `lease reclaims left: 0 right: 1`; a
+    backend double-count mutation fails the drain-tail equation with
+    `acquired=1 released=2 in_flight=0`; awaiting a ready arm releases exactly
+    once) and `tests/readiness_guard_cross_thread.rs` (foreign-thread drop routed
+    through the owner shard under `assert_quiescent!`; mutation "remove the
+    owner-shard route" fails the bounded shard-side wait with `held: 1,
+    live: 1`; an unroutable drop is counted, not silent). Both legs were run, not
+    just the host one: kqueue 8/8 and Linux 7.2.12/io_uring 10/10 consecutive
+    `--test-threads=1` runs (container needs `seccomp=unconfined` for
+    `io_uring_setup`), and the io_uring leg earned its keep on the first run — it
+    rejected an instantaneous post-drop ledger assertion that only holds for the
+    readiness backend, because io_uring releases at the cancellation CQE. The
+    observation became a bounded wait (`wait_for_arm_release`) plus a
+    `keep_shard_awake` sibling, since a Linux worker's own parking wakeup poll
+    shares the same ledger and would otherwise make the exactly-once window
+    framable only by luck. `mio_poll` and `uring` share one guard implementation —
+    there is no per-backend guard code to drift. **Migration follow-up
+    (2026-11-12):** the QUIC poller's POLLOUT arm is now migrated to the guard
+    (`src/quic.rs::MinissUdpPoller`), with an opt-in `RetirementReservation`
+    route that preserves its pre-submit retirement-lane admission control; the
+    poller's hand-written `Drop` is gone. The two remaining production
+    `submit(Op::PollAdd)` sites are recorded as **non-fitting, with the argument
+    in code and DECISION_LOG**: `src/multicore.rs::arm_wakeup_poll` (its
+    completion is consumed by the event loop's drain, and findings #40 requires
+    the token to stay installed through the bounded reap so the drain retires it
+    — a guard `Drop` would move that accounting moment) and
+    `src/quic.rs::MinissUdpSocket`'s POLLIN recv arm (`poll_recv` takes `&self`
+    on a `Send + Sync` shared socket, so a linear guard has no lock-free home).
+    The pilot's seam is therefore no longer the only guarded path, and the two
+    exceptions are explicit rather than silent.
 
 44. PR #3's macOS SIGPIPE regression
     (`io::mio_poll::mio_regression_tests::disconnected_socket_write_returns_error_without_sigpipe`)
@@ -865,11 +966,80 @@ are not silently mixed into the implementation batch.
     而该树在不带该文件时 `--test-threads=1` 4/4 通过 —— 即 12 个 spawn 的
     任务里只有 5 个终结（模拟世界里残留未完成连接/流），是 QUIC sim 层的
     既有缺陷，与本分支无关。
-    处置：**open**（本分支不修 QUIC sim 静止性，属跨子系统）；探针=上面的
-    精确 `Schedule`，修复后应把该回归文件正式纳入 `tests/` 作为留驻 pin。
-    按合同纪律：不以"多跑几次绿"结案，不放宽 `assert_sim_drained`、不跳过
-    用例；`work/io-uring` 分支的 `just check` 绿跑是"本用例未被抽中"的结果，
-    不代表该缺陷消失。
+    处置：**fixed**（2026-11-10，任务卡 `tasks/quic-sim-drain-findings-64.yaml`；
+    首版处置为 open，本次落地修复并留三条 pin，见下）。
+
+    ### #64 修复记录（2026-11-11）
+
+    修复过程先推翻了一个前提：**这个用例此前不可"单跑确定"地重放**。
+    `common/quic_sim` 宣称的 "same seed + schedule = identical world" 不成立，
+    两个来源都在 harness 里：
+    (a) `sim_certs()` 每次现生成 rcgen 自签证书——ECDSA 签名是 DER 整数编码，
+    字节长度每次不同 → TLS 记录大小不同 → 分段/包数不同 → 后续每个
+    `submit` 的 RNG 抽取整体错位（同一 `Schedule` 实测提交
+    127/132/156/176 个数据报，这也是原条目里"首次重放 127、其余逐字相同"的
+    真因）；
+    (b) quinn-proto 每个 endpoint 的 `StdRng` 默认 `from_os_rng()` 播种
+    （connection ID、retry token、stateless-reset padding）。
+    修复：`tests/common/quic_sim/sim_test_{cert,key}.der` 作为固定 fixture
+    （ed25519，签名定长；SAN=DNS:localhost 才能过 webpki），两个 endpoint 都走
+    `EndpointConfig::rng_seed`。修复后同一 `Schedule` 连跑 20 次 counters
+    逐字段相同 —— 确定性 pin 由此才可能。
+
+    **residue 的机制（不是生命周期泄漏）**：`run_sim` 只推进固定 30s 且只断言
+    `!exhausted`；client endpoint 用 `quinn::TransportConfig::default()`
+    （`max_idle_timeout` = 30s），而场景的 `IDLE_TIMEOUT`(1500ms) 只设在
+    server 侧。idle timeout 取两端 min 是在**握手交换 transport parameters
+    之后**才生效，所以"握手重传被 loss+dup 全吃掉"的那条连接在拿到 peer TP
+    之前一直持有自己的 30s idle timer；`sim_client_run` 的
+    `connecting.await` 又没有上界（real leg 的每个 await 都套了
+    `timeout(REAL_BOUND, ..)`）。于是整个调度被那一条连接卡住，最后事件落在
+    30.007s / 33.9s → 越过 30s 预算 → `is_quiescent()` 为假 →
+    `assert_sim_drained` 报 residue（12 spawned / 4–5 completed）。
+    **证据**：同 `Schedule` 把预算加到 40s/60s 全部自然静止（seed 182 在
+    30.007s、seed 77 在 33.9s），即残留任务是"在等默认 30s 定时器"，不是永不
+    终结。修复：client 与 server 同样设 `bounded_transport(IDLE_TIMEOUT)`
+    （新增 `sim_client_endpoint_with_transport`），推进预算具名为
+    `SIM_DRIVE_BUDGET = 25s`（刻意低于 quinn 默认 30s，让"靠默认 idle timeout
+    才收敛"仍然算失败），并新增 `assert!(!report.timed_out)` 把"预算用完仍在
+    跑"单独报出来，不被误读成 residue。`assert_sim_drained` 一字未改。
+
+    **同一 oracle 家族的第二处缺陷（3000 case 扫描检出）**：
+    `take_due_events` 把"目的 socket 已消失"的数据报**同时**计入
+    `packets_delivered` 与 `dropped_unreachable`，于是
+    `submitted + duplicates == delivered + dropped_*` 恒差
+    `dropped_unreachable`（实测 193 vs 194）。改为目的地不存在只记
+    `dropped_unreachable`（+ `TraceEvent::Dropped{reason:"unreachable"}`），
+    交付计数只在真正入队时递增。
+
+    **顺带 hardening（同一扫描暴露，非本次 residue 成因）**：
+    `SimUdpSocket::may_fragment()` 曾返回 `false`，等于让 quinn 在内存管道上
+    做 path-MTU 探测；探测包被 `mtu` 旋钮/普通丢包打掉后，quinn-proto 的
+    `mtud.rs:88` debug_assert（"MTUD 只在握手完成后激活"）会 panic，再经
+    poisoned mutex 变成 `panic in a destructor` → **整个 test binary abort**
+    （SIGABRT，不可被 proptest 捕获）。改为返回 trait 默认 `true`
+    （= 不做 MTUD），与真实 UDP socket 的常见行为一致，模拟器也不再假装能测
+    path MTU。
+
+    **留驻 pin**（`tests/quic_lifecycle_props.rs`）：
+    `findings64_recorded_schedule_drains`（上面收缩用例，逐字）、
+    `findings64_lost_handshake_is_bounded_by_the_scenario_idle_timeout`
+    （seed 182/77：撤掉 client 侧 bounded transport 即失败）、
+    `findings64_unreachable_datagram_closes_the_packet_books`
+    （seed 174：恢复旧双计数即失败）。
+    `tests/quic_lifecycle_props.proptest-regressions` 正式纳入 git，其 `cc`
+    记录正是 books 用例的收缩结果（现重放通过，作为历史输入保留）。
+
+    **验证**：`cargo test --test quic_lifecycle_props -- --test-threads=1`
+    7/7；共用 sim 模块的 `quic_sim_canary`(3)/`quic_acceptor_props`(8) 全绿；
+    sim-flavor property 600 case 扫描 0 residue，最大虚拟耗时 15.7s（预算 25s
+    留 9s 余量）；`just fast` GREEN。
+
+    **推翻条件**：若 `SIM_DRIVE_BUDGET` 被抬到 > 30s，"靠 quinn 默认 idle
+    timeout 收敛"会重新变成绿——届时必须保留 `!timed_out` 断言或改成按场景
+    推导的 deadline；若将来要在 sim 里真正覆盖 path-MTU 行为，需先给
+    quinn-proto 的 mtud debug_assert 做最小复现并单独立项，不能靠
+    `may_fragment()=false` 顺带触发。
 
 65. **一次未复现的 `cargo test --lib` 单例失败（macOS，重建后）**
     (2026-11-08, io_uring salvage 验证期): 216/1 出现一次（重建后立即），
@@ -877,3 +1047,263 @@ are not silently mixed into the implementation batch.
     机制为已登记的 #54（fd-table 复用竞态）或 #63（publication 顺序竞态），
     无证据指向新 diff。处置：open-but-dormant——若复现即升级为工作项，
     按 MUST NOT #9 走机制隔离；不以“没复现”结案。
+
+66. **`quic_shutdown_props::guard_drop_reports_drain_outcome` 一次性失败**
+    (2026-11-11, sync-facade phase-1 批次 agent 在 `just check` 全量中观察到):
+    `connection not accepted`，随后 drain outcome 未在界内发布（10.17 s）。
+    后续 5 次复跑（4 单跑 / 1 全量 revert / 1 全量 just check）均未复现，
+    与该 diff 无因果路径（sync 模块不触 QUIC）。处置：**open**——按 MUST NOT #9
+    升级为工作项：隔离 accept 超时与 drain 发布的竞态机制，写确定性单跑探针；
+    禁止以“没复现”结案。候选方向：#64 已证 client 端 idle-timeout/accept 界
+    曾在 sim 腿缺失，检查真实腿同类界是否在负载下被压缩。
+
+    **升级（2026-11-11）**：tokio-native-impl 批次的 3 次全量 `just check`
+    中该用例再中 2 次（10.15–10.16 s），另有 1 次
+    `metrics_aggregation::aggregation_is_the_arithmetic_fold_of_every_shard`
+    （`left: 0, right: 4`，:153）。两者单跑均绿，与触发 diff 无因果路径。
+    #66 从“一次性”升级为反复 flake，机制隔离已派工；metrics fold 失败
+    若再出现一次即立独立条目。
+
+    ### #66 修复记录（2026-11-12）
+
+    **机制（不是"负载敏感"，是一条确定的测试排序缺陷）**：drop 腿把**客户端**
+    握手完成当成了**服务端** accept 回执。客户端 `connect_client(...)` 返回只证明
+    client 侧握手完成；服务端 accept 点是否已经把连接 `Incoming::accept()` 进来，
+    是另一件事。关闭落在服务端 accept 仍在飞行时（`Connecting` 尚未完成），该连接
+    只能等 quinn 的 3×PTO closing timer（默认 initial RTT 333ms ⇒ ≈3.07s）才排空，
+    超过 guard 的 2s 界，于是：
+    (a) drop 侧发布 `TimedOut` 而不是 `Drained`（:237 断言失败，整例耗时 ≈10.15s
+    由 4s 等待 + 2s shutdown + 2s fd settle 组成）；
+    (b) accept 点随后一轮 `endpoint.accept()` 返回 `None`，任务里
+    `assert!(accepted.is_some(), "connection not accepted")` 打日志（shard 任务
+    panic 被 `catch_unwind` 吞掉，所以只看到这一条消息、看不到它影响主断言）。
+    两件观测是**同一个** lost race，不是两个缺陷。
+
+    **证据（负载下确定性复现，非“多跑几次”）**：6 个 CPU hog 下跑
+    `--exact guard_drop_reports_drain_outcome --test-threads=1`，修复前 **9/20 失败**，
+    失败形态与原记录逐字一致（`connection not accepted` + `left: TimedOut`）。
+    在 drop 前插入/不插入 accept 回执各 6 次对照：有回执 ⇒ 6/6 `Drained`，耗时
+    90–125ms；无回执 ⇒ 3/6 accept 输掉竞争且排空耗时 3.073–3.081s（有回执的其余
+    3 次仍 ~100ms）。即失败率由"关闭是否落在 accept 飞行窗口内"决定，与 3×PTO
+    vs 2s 界的固定关系决定后果，与时序抖动无关。
+
+    **修复**：`guard_drop_reports_drain_outcome` 增加**服务端 accept 回执**：acceptor
+    在 `next_connection()` 返回后把自身 shard-local 计数快照
+    （`AcceptorCounters{accepted, active}`）发回，测试**等回执并断言
+    `(accepted, active) == (1, 1)`** 之后才 `drop(guard)`（形状同
+    `guard_drains_bounded_and_visible` 的 accepted verdict 与
+    `metrics_aggregation::publication_is_visible_without_any_sampler_pass`
+    的两阶段回执）。回执用计数而不是 `Option::is_some`，所以"连接被 accept 点跟踪"
+    本身也成了被断言的对象；acceptor 里那条会自杀的 `assert!` 随之删除（shard 任务
+    panic 不可见，正是 #66 第一次被误读成两个现象的原因）。
+
+    **留驻确定性探针**（MUST NOT #9）：
+    `tests/quic_shutdown_props.rs::drop_with_accept_in_flight_publishes_timed_out`
+    —— 单跑确定，不需要负载：
+    客户端跑在**自己的单核 runtime** 上，只 `connect` 不 await；服务端 accept 点手工
+    驱动（`endpoint.accept()` → `Incoming::accept()` 使连接进入
+    `recv_state.connections`，与 `QuicAcceptor` 的 accept 点同形，`Connecting` 从不
+    poll）；收到 tracked 回执后用 `common/probe.rs::busy_spin_poll`（既有原语，本轮
+    只扩了它的消费方注释）把客户端 shard 冻在一个 poll 里 3s，使握手确定性地
+    无法完成；随后 drop guard。断言 drop 路径在界内发布**真话**
+    `TimedOut`（既不是静默 `Drained`，也不是挂死）。实测 8/8 + 之后 6/6 均为
+    `TimedOut`，界内 2.01–2.03s。
+
+    **变异自检（承诺被删必须失败而不是挂死，MUST #10）**：
+    (i) 把 drop 腿 accept 点的 `max_connections` 改成 0（accept 能力被拿走）⇒
+    2.02s 内 `FAILED`（客户端握手被拒，不是挂死）；(ii) 回执通道不发送（sender
+    直接 drop）⇒ oneshot 立即 `Err`，`.expect("accept receipt delivered")` 立刻失败；
+    (iii) 探针里不冻结客户端 shard（让握手能完成）⇒ 排空 ~100ms 发布 `Drained`，
+    探针的 `TimedOut` 断言失败 —— 即探针只在"accept 确实在飞行"时才成立，不是
+    无条件通过。
+
+    **验证**：`cargo test --test quic_shutdown_props -- --test-threads=1` 4/4；
+    `cargo test --test quic_shutdown_props` 4/4；`just fast` GREEN（rc=0）；
+    `just arch-audit` rc=0（列出的 needs-justification 项全部是既有条目，本 diff
+    没有新增锁/原子/runtime 创建）。负载回归：6 个 CPU hog 下整文件
+    `--test-threads=1` **12/12 绿**（修复前同条件 9/20 失败），默认 test-threads 下
+    再 6/6 绿。修复前那次 15 次负载回归里 drop 腿已 15/15 绿（当轮唯一失败是我第一版
+    探针自己的错断言，见下），即 drop 腿合计 27/27。
+
+    **本轮推翻的两个错误前提**（避免下次再猜）：
+    1. "app 仍持有 `Connection` 句柄会阻止 `wait_idle`"——错：回执后 acceptor 一直
+       持着连接句柄，排空仍 ~100ms；quinn 的 `wait_idle` 只看
+       `recv_state.connections.senders`，与 app 句柄无关。
+    2. "把客户端 endpoint 丢掉就能确定性地冻结服务端握手"——错：8/8 全绿之后又
+       出现 1/5 `Drained`（客户端在被丢掉前可能已经把 Handshake 飞行发出去了）；换成冻结
+       客户端 shard 才真正确定。断言 "accept 跨 close 必然返回 Err" 也是错的：握手
+       已完成时 `incoming.accept()` 合法地交出连接。
+
+    **未合并的相邻条目**：同一批记录里的
+    `metrics_aggregation::aggregation_is_the_arithmetic_fold_of_every_shard`
+    （`left: 0, right: 4`）本次未再复现，仍按原判"再出现一次即立独立条目"；
+    #66 的修复与本轮探针不覆盖它。
+
+    **架构审计**：纯测试层改动。无共享可变状态、无锁、无原子、无运行时创建
+    （仅在**测试**里额外建一个单核 runtime 供客户端冻结，属测试装配）、无跨核任务
+    投递、无生产代码路径变化；`src/` 一行未动。
+
+    **推翻条件**：若 quinn 把"未 accept 完成的连接"在 close 后的排空改成 < 2s，
+    探针会发布 `Drained` 并**故意失败**，届时必须重新裁定 drop 路径的 `Drained`
+    承诺（而不是放宽断言）；若将来真实服务端确实会在 accept 飞行期 drop guard，
+    则应把那一次的 `TimedOut` 当作语义正确性证据记录，而不是把它当 flake 修掉。
+
+67. **`tests/metrics_aggregation.rs::aggregation_is_the_arithmetic_fold_of_every_shard` 第二次复发（`left: 0, right: 4`）** —
+    这条按 #66 末尾的既定判据"再出现一次即立独立条目"立项，不是新发现。
+
+    **观测：** 2026-11-12 跑 `just check`（readiness-arm pilot 的验证腿，
+    `cargo test --lib --tests --examples -- --test-threads=1`）时，
+    `metrics_aggregation` 5 passed / 1 failed，失败行是
+    `tests/metrics_aggregation.rs:153`：
+    `assert_eq!(spawned[&Some(1)], (TASKS - TASKS_ON_SHARD_0) as u64)` →
+    `left: 0, right: 4`，即 shard 1 的 `miniss_tasks_spawned_total` 读到 0。
+    同一个 shard 0 的断言（第 152 行，期望 5）先通过了。
+
+    **未复现，且不是本卡的 diff：** 同一次 check 里排在它前后的二进制全部通过；
+    该测试单独连跑 6/6 绿（0.61–0.64s），在两个 `yes > /dev/null` 抢核下再跑
+    6/6 绿。本卡（readiness-arm guard）的 diff 只碰
+    `src/io/readiness.rs`、`src/io/mod.rs`（导出 + 文档）、`src/lease.rs`（模块文档）
+    与 `tests/readiness_guard_*.rs`，与 metrics 发布路径无交集；测试二进制之间是
+    独立进程，本卡新增的两个 pin 不可能影响它。
+
+    **假说（未证实，明确标注）：** `metrics_refresh` 忽略 timeout 直接读 slot
+    （`src/multicore.rs:3247-3253`），而发布发生在事件循环边界
+    （`publish_metrics_if_due`）；测试在最后一个 ack 到达后立刻读 slot，若该 turn 的
+    发布尚未发生、且 shard 1 的 4 个任务恰好都在最后一批 poll 里完成，读到的就是
+    上一轮的 0。**这条没有被证实**：按假说应当"读得越早越容易失败"，而抢核实验
+    6/6 通过，说明要么窗口比假说更窄，要么机制在别处（例如 slot 的发布代际/读取
+    顺序）。在没有单跑探针之前不宣称机制。
+
+    **处置（已完成，见下节「#67 修复记录（2026-11-12）」）：** 开着的项，不是归档。
+    所需的是单跑确定性探针（把"ack 到齐"与"发布
+    追上"两件事分开观察：例如在 reader 侧等到 slot 的发布代际前进一次再断言），
+    修在 `tests/metrics_aggregation.rs`（或 `metrics_refresh` 的语义）。该文件不在
+    `tasks/readiness-typestate-pilot.yaml` 的 `allowed_files` 内，故本卡只记录不改。
+    **不得**以"再跑一次绿"结案（AGENTS.md MUST NOT #9），本次也没有这么做：第二次
+    `just check` 是取 leg 证据，失败样本与复现实验一并留在这里供后续卡片接手。
+
+    **推翻条件：** 若后续 3 次全量 `just check` 都干净且探针无法把窗口放大，则按
+    #65 的"未复现"形态收口并注明假说未证实；若探针证明 `metrics_refresh` 的"忽略
+    timeout 直接读"就是缺陷本身，则修复落在语义上（读端要么等一代发布、要么文档
+    明确读的是"最近一次发布"），而不是调大测试里的 sleep。
+
+### #67 修复记录（2026-11-12）
+
+**机制（已证实，不是"负载敏感"）：发布是 turn 边界事件，不是 task 事件。**
+worker 的一轮里，`drain_inbox` 收到 `CoreMessage::StartTask` 就把
+`self.metrics.tasks_spawned += 1`（`src/multicore.rs::drain_inbox` 的 `StartTask`
+分支）、把任务推进 ready 队列，紧接着同一轮的 `tick_tasks` 里 poll 它——测试收到的
+ack 就在这一刻发出。而计数器进 slot 只发生在**该轮结束**的
+`publish_metrics_if_due`（`src/multicore.rs`，`publish_ready_hint` 之后）。
+`metrics_refresh`/`metrics_view` 直接读 slot 且忽略 timeout。因此"ack 到齐 → 立刻
+按精确值断言"存在一个确定的竞态：读数可能落在该轮发布之前，读到的就是**上一轮**的
+快照——新起的 shard 上一轮还是 0，于是 `left: 0, right: 4`。计数一次都没丢。
+
+**为什么是（a）而不是（b）/（c）：** ack 由任务 body 里的 `tx.send` 发出，而
+`tasks_spawned` 在 drain 阶段（poll 之前、同一线程）就已经 `+= 1`，所以
+"4 个任务都 ack 了"已经证明 shard 本地计数是 4；(b)"任务还没跑"被 ack 排除。
+slot 里的值只会是该 drain **之前**某轮的完整快照，所以读到 0 只可能是
+"没有更晚的发布落到 slot 上"（= (a)）。而 (c)（丢增量）会表现为 4→3 之类的
+**确定性**偏差且永远不自愈，与"单独跑必绿、全量偶发"不符；下面的探针把两者在一次
+单跑里分开：中途读 0、退出发布后精确为 1（含探针自身），即增量始终在，只是发布未到。
+
+**诊断实验（确定性复现原失败签名，非"多跑几次"）：** 在 shard 1 的 4 个计数任务
+之后追加一个"入轮后自报 + 持轮"任务（FIFO 有界 inbox + FIFO ready 队列 ⇒ 同一轮里
+排在这 4 个之后被 poll），测试在 9 个 ack 全部到手、且 shard 1 已被证明卡在该轮
+中间时读 slot：
+`MID-TURN (all 9 acks in hand, shard 1 in-turn): spawned0=Some(5) spawned1=Some(0)`，
+然后释放、shutdown、join：
+`FINAL: spawned0=Some(5) spawned1=Some(5) completed=Some(10)`。
+单跑 1/1，4 个 CPU hog 下 15/15 逐字相同——**这正是 :152 通过、:153
+`left: 0, right: 4`** 的那一对观测，一次运行即可复现。
+
+**修复前的读法在自然窗口下的失手率（放大测量，解释"单独跑必绿"）**：用**未修复的
+读法**（9 个 ack 后立刻读、按精确值比对）重复 150 轮（每轮新建 2-shard runtime）：
+空闲机 150 轮里 shard 0 失手 1、shard 1 失手 2~5；6 个 CPU hog 下 150 轮里
+失手 1~3 / 1~3。失手值全部是 `0`（偶见 `1`，即更早的部分轮），从不是"多"或"少一个
+增量"。也就是说每次运行约 0.7%–3%/shard 的概率踩中，与"全量偶发两次、单独 12/12
+绿"完全吻合（0.98^12≈0.79）。
+
+**修复（测试层，不改 `src/`）：** 精确值的读点搬到**能证明包含这批流量的发布**
+之后——
+1. `aggregation_is_the_arithmetic_fold_of_every_shard`：ack 之后的那次 scrape 改为
+   **只在任意一轮都成立**的断言（`cores`/`core_id`/`consecutive_failures`、38 个
+   descriptor 的"合并值 = 同一次视图的 shard 折叠"、以及"这一轮永不超过流量"
+   `spawned <= TASKS`）；随后 `shutdown_with_timeout` + `join`，再读冻结 slot 做
+   **精确**的 per-shard 断言与文本导出折叠断言，并加"live 轮是 final 的前缀"
+   （`live <= final`）。理由：worker 的退出路径在 `core.run()` 返回后
+   **无条件** `publish_metrics()`（不经 rate limit），`CoreExitGuard` 在闭包返回时
+   才 `store(core_exited, Release)`，`join` 又是线程句柄 join——这是一条硬
+   happens-before，不是等待。
+2. `concurrent_scrapes_during_worker_activity_stay_consistent` 的"收敛"精确断言有
+   同一条隐含假设（quiesce ≠ published），一并搬到 join 之后；并发 scrape 期间的
+   活体断言（折叠恒等、单调、`spawned >= completed`）原样保留。
+3. `publication_is_visible_without_any_sampler_pass` 不用改：它已经用 #63 的两阶段
+   turn-boundary 探针，且只断言 `>= TASKS`，该论证仍然成立（phase-2 消息必定在
+   phase-1 那一轮结束后才被 drain）。
+
+**留驻确定性探针（MUST NOT #9）**：
+`tests/metrics_aggregation.rs::findings67_mid_turn_receipt_does_not_imply_publication`
+——1 个 shard、1 个任务：任务在**自己的 poll 内**发回执，然后用
+`tests/common/probe.rs::busy_spin_poll` 按 10 ms 切片反复冻结（**gate 驱动，不是固定
+时长**：固定时长的冻结会让断言重新依赖"读端要多久"，即又变回负载敏感），直到测试
+读完并置位 release。断言：
+(i) 回执到手（当前轮已 drain、已计数、已 poll）时读 slot ⇒ `spawned{shard="0"} == 0`
+且 total == 0（上一轮快照），且该陈旧轮仍然满足折叠恒等；
+(ii) release → shutdown → join 后 ⇒ `spawned{shard="0"} == 1`、`completed == 1`、
+`polled >= 1`（增量没丢，只是发布顺序在后）。
+读、release、断言三者的顺序是刻意的：断言允许 panic，panic 的测试线程不得把 shard
+留在自旋里（首次版本把断言放在 release 之前，变异实验里表现为 10 s 后才退出）。
+
+**变异自检（承诺被删必须失败而不是挂死）：**
+(i) 把中途断言改成"读到新值 `Some(1)`" ⇒ 立刻 `FAILED`（`left: Some(0)`，
+0.02 s），证明中途读**确实是陈旧的**，断言不空转；
+(ii) 删掉冻结循环（任务发完回执就返回）⇒ 同一测试在 6 个 hog 下 9/10 `FAILED`、
+1/10 侥幸通过，即**冻结正是确定性的来源**，没有它这条 pin 又变成一个 flake；
+(iii) 把 release 放在断言之前（现状）后，任何断言 panic 都在 0.02 s 内结束，不再
+留 10 s 自旋。
+
+**验证：** `cargo test --test metrics_aggregation` 默认 7/7、`--test-threads=1`
+7/7；空闲机各 10 次全绿；6 个 CPU hog 下默认 10/10、`--test-threads=1` 10/10
+（合计 40/40 次整套运行，0 失败）；8 个 hog（8 核 1:1 超订）下 `--test-threads=1`
+8/8；pin 单独在 hog 下重复 20 次全绿。`rustfmt --check` 干净。期间有 6 次运行输出
+里没有 `test result` 行，经核对是**另一个 agent 当时正在改 `src/multicore.rs`
+/`src/quic.rs`**（文件 mtime 01:50:26 / 01:54:29，落在该窗口内）导致的瞬时构建失败，
+与本 diff 无关；该窗口之外 20/20 与 40/40 均绿。`cargo clippy --test
+metrics_aggregation -- -D warnings` 当前被同一个 agent 未收口的
+`src/io/readiness.rs:262`（`needless_option_as_deref`，`src/lib.rs` 的
+`#![deny(warnings)]`）挡住，本 diff 未新增 lint。
+
+**未复现/未覆盖：** 本轮没有在 `just check` 全量里重放原始失败样本（那是取证，
+不是修复条件）；上表的 0.7%–3%/shard 是同一读法在放大轮次下的失手率，不是全量
+套件里的观测率。
+
+**架构审计：** 纯测试层改动（`tests/metrics_aggregation.rs`），`src/` 一行未动。
+无共享可变状态、无锁、无原子计数器（测试里的 `Arc<AtomicBool>` release gate 是
+测试装配，既有同形用法）、无生产路径 runtime 创建、无热路径阻塞调用、无无界/全局
+队列、无跨核任务投递；探针的"冻结"复用 `tests/common/probe.rs::busy_spin_poll`
+而非另造第二套冻结机制。
+
+**涌现概念登记（MUST NOT #10）：** 本 diff **没有新增生产类型/通道/哨兵常量**。
+新增的测试层件只有：`assert_merged_total_is_the_shard_fold`（把原本内联在 fold 测试
+里的折叠断言提成一个 helper，供 live/final/mid-turn 三处共用，避免三份拷贝）与
+"gate 驱动的冻结"这一**用法**（组合既有 `Arc<AtomicBool>` + 既有 `busy_spin_poll`，
+按切片复投以实现 gate 语义，不引入新原语）。已知缺口：`tests/common/probe.rs` 的
+模块文档列出的消费方仍是三个二进制，本文件是第四个——该文件不在
+`tests/metrics_aggregation.rs` 本卡的 `allowed_files` 内，故未改其文档，留给拥有
+`tests/common/**` 的卡片补一行。
+
+**推翻条件：**
+- 若将来"发布"改成逐计数 mid-turn 写（每改一个计数器就写 slot），本 pin 的
+  `Some(0)` 会失败——那是**有意的**：mid-turn 发布把原子写带回请求路径
+  （AGENTS.md MUST #6），必须先改这一行语义记录而不是放宽断言。
+- 若 worker 退出路径不再无条件 `publish_metrics()`（例如改成也受 rate limit），
+  fold 测试的 join 后精确断言会变成"冻结在更早一轮"，届时必须重新裁定"退出发布"
+  这条承诺（`final_publication_fires_regardless_of_the_publication_interval` 会先失败），
+  正确做法是恢复无条件发布，而不是把精确断言挪回活体读。
+- 若有人把精确断言重新挪回 ack 之后（活体读），本 pin **不会**失败——竞态 fix
+  无法被"删掉就红"钉住。约束手段是本节与模块文档的规则条目 + review 检查；
+  若要更强的钉子，需要 `CoreMetricsSlot` 暴露"发布代际"给测试（读端等代际前进），
+  那属于 `src/` 语义变更，需另开卡。
+- 若探针里"drain 与 poll 同一轮"的前提变了（例如 ready 队列改成跨轮延迟调度），
+  第一段断言会失败；届时机制变成"ack 也可能在更晚一轮"，该 pin 需按新机制重写。

@@ -933,3 +933,890 @@ control-plane 永久阻塞，改为显式返回 `Err(Undrained)` 而不是重新
 - 若注册表长期持有 `Arc<OwnedFd>` 使 fd 数在长连接高并发下逼近上限（隔离区
   回收被表槽阻塞），需要按 shard 记账并把 idle 回收挂到事件循环边界，而不是
   只在表满时回收。
+
+## 2026-11-11 活体资源收支不变量 + `assert_quiescent!` 进入 test-regular
+
+forensics 第一梯队第 3+4 项（`docs/review/defect-forensics-2026-10.md` §5）：
+把"获取/释放配对靠约定维持"这一类（P3：findings #40/#43、D24/D25/D26b）
+从 flaky 挂死变成同秒确定性失败。
+
+**选择了什么：**
+
+1. **每后端 shard-local `ResourceLedger`**（`src/io/mod.rs`）：四个
+   `Cell<u64>` —— descriptor lease acquired/released、pending op
+   acquired/released，只由后端 owner 线程写（AGENTS MUST #3/#6：与
+   `CoreMetrics`、`MioBackend::park_left_events` 同一纪律），无原子、无锁、
+   无跨核流量。计数与断言统一 gate 在 `cfg!(any(test, debug_assertions))`：
+   release 构建里连 `Cell` 写都不存在，热路径与没有本模块的构建等价。
+2. **不变量是收支方程，不是"永远为零"**：`released == acquired - in_flight`，
+   其中 `in_flight` 取后端自己的表占用（lease 表扫描 / pending slab·slot
+   占用）作为 ground truth，不引入第三个计数器。断言点在各 drain/park 尾部：
+   mio drain tail、mio poll-error tail、mio park entry、mio park tail；
+   io_uring fused drain tail、plain drain tail、park entry、park tail。
+   quiescence 形 `acquired == released ∧ held == live == 0` 由
+   `ResourceBalanceSnapshot::is_balanced_and_empty()` 表达，并进入
+   `CoreTerminationSnapshot::is_zero()`。
+3. **两个半场各覆盖一类缺陷**：方程抓"配对漂移"（清表不计数、计数无表变动、
+   槽位既未回收也未复位）；quiescence 半场抓"永不释放"（条目仍在表里，方程
+   依然平衡——D24 残差正是这一类）。二者缺一都不是 oracle。
+4. **退役后发布一次**：`termination_snapshot().cores[*].resources`；reader 只在
+   `join` 之后读，不引入运行中读端。
+5. **`assert_quiescent!`**（`tests/common/quiescent.rs` 的 `QuiescenceGuard`）
+   = 归零 termination snapshot + 进程 fd 计数差（Linux `/proc/self/fd`、macOS
+   `/dev/fd`，容差 +2，有限 settle 窗口，`Drop` 里 bounded cleanup）。作为
+   runtime-constructing 测试的最后一行；初批落在
+   `tests/shutdown_quiescence.rs` 两个用例（loaded shutdown with timer tasks、
+   pending UDP socket leases），从 `just stress` 提升进 `test-regular`，原
+   `stress_test` 用例不动，迁移按增量推进。
+6. **方程自身另加 Tier-1 pin**（`io::resource_ledger_tests`，纯 `Cell` 算术，
+   无 socket/fd/thread/sleep/时钟）：合法在途集不报错、quiescence 判定、以及
+   两个漂移方向（清表不计数 → 断言；无准入却计数 → 断言）。
+
+**拒绝了什么：**
+
+- 全局原子计数器（MUST #6：per-request 原子就是 cache line 乒乓）；把计数放进
+  运行中可读的 metrics slot 让读端在数据面聚合。
+- "不变量 = 永远为零"：会把所有合法在途 I/O 变成噪声，并且恰好看不见 D24 类
+  "永不释放"（条目仍在表里，方程平衡）。
+- 在 `src/executor.rs` 里断言：executor 手里没有表，只能看自己记账的借还，
+  "表格真相"不可见；backend 的 drain/park 尾部同时握有借还点与表，是唯一能
+  验证方程两侧的位置（这也是本卡允许 executor.rs 但最终没用它的理由）。
+- 让 release 构建也维护计数（原实现的两条无条件 `Cell` 加法）：每 I/O 多两次
+  写与"MUST #6 热路径零成本"相悖。改为 debug-only 后 release 只保留
+  `held`/`live` 真值，`is_balanced_and_empty()` 退化为半点仍能报出泄漏。
+  **已知代价（显式记录）**：release 构建里四个 acquire/release 字段读 `0`，
+  因此"断言准入发生过"的测试必须在 debug/test profile 跑（所有 `just` gate
+  命令都是）；例如 `tests/chaos_cancellation_storm.rs` 的
+  `pending_ops_acquired > 0` 属这一类，它不在任何 gate 配方里，且该文件不在本
+  卡 `allowed_files` 内，故只记录不改。
+- 放宽 fd 半场容差 / 忽略并行失败来"解决" finding #49：并行同二进制互相看到
+  对方 runtime 的 fd 是 oracle 缺陷（应按测试隔离或二进制内串行化解决），不以
+  放松断言冒充绿灯（MUST NOT #9）。
+
+**证据：**
+
+- 两个方向的确定性变异（landing 前做过并复原）：mio drain take 里去掉
+  `op_released()` → 首个完成的 op 即报
+  `pending op ledger imbalance at mio drain tail: acquired=1 released=0
+  in_flight=0`；io_uring fused drain 去掉 `release_descriptor_lease` →
+  `pending_udp_shutdown_reclaims_socket_leases_quiescently` 以
+  `descriptor_leases_acquired=8 released=4 held=4` 失败。
+- 新增四个方程 pin：`io::resource_ledger_tests::
+  snapshot_quiescence_requires_balance_and_emptiness`、
+  `release_path_that_clears_the_table_without_counting_trips_the_equation`、
+  `counted_release_without_an_admission_trips_the_equation`、
+  `pending_set_entry_added_without_counting_trips_the_equation`
+  （`cargo test --lib` 4/4 通过，同批 lib 221 测试全绿；`cargo check
+  --release --lib` 与 `cargo clippy --lib -D warnings` 干净）。
+- `just fast` 与 `just check`（macOS/kqueue，Tier 1/2）绿。
+- 文档：`docs/METRICS.md`「Resource-balance diagnostics」记载计数口径、方程、
+  断言点、release 形状与已知 limit；findings #7/#40/#43 回填本 oracle 的定性。
+
+**推翻条件：**
+
+- 若 release 构建也需要收支证据（例如生产中要抓 D24 类残差），把 gate 换成显式
+  cargo feature（`--features resource-ledger`），并在该 feature 下用同机 A/B
+  承认热路径成本，而不是静默恢复无条件计数。
+- 若出现第三种资源族（buffer ring、timer slot、registry slot）同样以"借还靠
+  约定"维持，必须并入同一账本（或统一 OwnerMailbox 账本）而不是另起一套
+  计数器；否则本行不覆盖它。
+- 若 fd 半场在 `--test-threads>1` 下持续产生 finding #49 式噪声，改为
+  shard-local fd 记账或二进制内串行化 guard，不放宽容差。
+- 若某个后端新增 completion 路径却既不改表也不走既有 terminal 回收点，方程会
+  在首个走该路径的 op 上失败——那是本 oracle 工作正常，撤回条件是"该路径合法
+  且表不再是真相"，不是"放宽断言"。
+
+**架构审计：** 新增状态全部是 shard-local `Cell<u64>`（owner 线程独占写），
+无原子、无锁、无跨核流量、无 runtime 创建、无热路径阻塞调用。唯一跨线程可见
+面是既有的 `OnceLock<CoreTerminationSnapshot>`（worker 退出时写一次，`join`
+之后读）。fd 计数 helper 只跑在测试线程上。
+
+## 2026-11-11 QUIC sim 可重放性与排空语义：fixture 证书 / 播种 endpoint RNG / 双向 bounded transport（findings #64）
+
+**选择了什么：**
+
+1. **世界必须可重放，否则没有 pin**。`common/quic_sim` 的确定性契约
+   （same seed + schedule = identical world）此前不成立：自签证书每次现生成
+   （ECDSA 签名是 DER 整数编码，长度逐次不同 → TLS 记录长度 → 分段 → 每个
+   `submit` 的 RNG 抽取整体错位），且 quinn-proto 每个 endpoint 的 `StdRng`
+   从 OS 播种。改为：`tests/common/quic_sim/sim_test_{cert,key}.der`（ed25519，
+   签名定长，SAN=DNS:localhost）作为 checked-in fixture；两个 endpoint 都走
+   `EndpointConfig::rng_seed`。实测同一 `Schedule` 连跑 20 次 counters 逐字段
+   相同。
+2. **排空预算与场景 bound 分开表达**。`run_sim` 推进预算具名为
+   `SIM_DRIVE_BUDGET = 25s`，并新增 `assert!(!report.timed_out)`；场景的
+   `IDLE_TIMEOUT`(1500ms) 同时施加于 client 与 server transport
+   （`sim_client_endpoint_with_transport`）。判据是：世界只允许因**场景自己
+   声明的 bound** 收敛，不允许因 quinn 默认 30s idle timeout 收敛。
+3. **模拟器不假装能测 path MTU**：`SimUdpSocket::may_fragment()` 回到 trait
+   默认 `true`（= quinn 关闭 MTUD），与真实 UDP socket 常见行为一致。
+4. **`assert_sim_drained` 不动**：books 方程 + `is_quiescent()` 逐字保留；
+   off-by-one（unreachable 同时计 delivered）在计数器侧修正，不在断言侧放宽。
+
+**拒绝了什么：**
+
+- **把预算抬到 40–60s 让它变绿**：残留任务确实会在 30.007s/33.9s 自然终结，
+  但那意味着"一条握手全丢的连接把整个调度拖住 30s"继续存在，只是被更大的
+  窗口掩盖（MUST NOT #9 的另一种形式：用放宽阈值换绿）。
+- **给 `sim_client_run` 的每个 await 套 `sim_timeout`**（real leg 的形状）：
+  正确但不是本次的因——瓶颈是 client transport 的 30s idle timeout，套 await
+  上界只是绕过它；先修 transport 对称性，必要时再补 await 上界。
+- **在 `assert_sim_drained` 里容忍 `timed_out`**：把"仍在跑"与"有残留"混成
+  一个信号，等于放弃区分 hang 与泄漏。
+- **为 MTUD 断言加 quinn-proto 版本 pin**：assert 是 quinn-proto 内部的 debug
+  断言，模拟器不该靠"能触发它"来测 path MTU；关掉 MTUD 是建模选择，不是绕过
+  一个已定位的上游缺陷（触发条件未最小化，故不下"上游 bug"结论）。
+- **用随机证书 + 固定 seed 硬凑"看起来稳定"**：同一 Schedule 会给出不同世界，
+  任何 pin 都只是偶尔通过。
+
+**证据：**
+
+- 修复前：同一 `Schedule` 提交 127/132/156/176 个数据报；seed 182 在 30s 预算
+  下 `tasks_spawned: 12 / tasks_completed: 4`，`timers=[30007ms]`，
+  `report.timed_out: true`；把预算加到 40s/60s 同 Schedule 静止。
+- 修复后：同一 `Schedule` 20/20 次 counters 逐字段相同；seed 182/77 在 25s
+  预算内静止。
+- 反向验证（landing 前做过并复原）：撤掉 client 侧 bounded transport →
+  `findings64_lost_handshake_is_bounded_by_the_scenario_idle_timeout` 以
+  `world still busy after 25s`（`leftovers=tasks=8`）失败；恢复旧的双计数 →
+  `findings64_unreachable_datagram_closes_the_packet_books` 以 books 方程失败。
+- `cargo test --test quic_lifecycle_props -- --test-threads=1` 7/7；
+  sim-flavor property 600 case 扫描 0 residue（最大虚拟耗时 15.7s）；
+  `quic_sim_canary` 3/3、`quic_acceptor_props` 8/8（共用 sim 模块的两个
+  二进制）；`just fast` GREEN。
+
+**推翻条件：**
+
+- 若 `SIM_DRIVE_BUDGET` 被抬到 > 30s（或 quinn 默认 idle timeout 降到预算以下），
+  第 2 条的判据失效：必须改为按场景推导的 deadline，或保留 `!timed_out` 并在
+  fixture 之外再加"虚拟总耗时上界"断言。
+- 若 rustls/quinn 后续把更多随机量引入 packet 长度（例如新的 PQ key share
+  长度可变），fixture 证书 + 播种 endpoint RNG 不足以保证可重放——届时改用
+  `TransportConfig::initial_mtu` 固定分段，或在 harness 里对 `submit` 长度做
+  记录式回归（比对整条 trace）而不是只比 counters。
+- 若确需在 sim 中覆盖 path-MTU 行为，先给 `mtud.rs:88` 的 debug_assert 做最小
+  复现并单独立项（可能是上游缺陷），再打开 `may_fragment()=false`。
+- 若将来出现 QUIC 之外的协议仿真需要"虚拟世界可重放"，本条的 fixture 证书
+  + 播种 RNG 两条做法应抽成 `common/` 的共用约定，而不是每处各自实现。
+
+**架构审计：** 全部改动在 `tests/common/quic_sim/`（测试仿真器）与
+`tests/quic_lifecycle_props.rs`（属性测试）+ 两个 `.der` fixture + 文档。没有
+触碰生产 `src/`：无新增共享状态、无锁、无原子、无 runtime 创建、无跨核流量、
+无热路径阻塞调用。仿真器自身的 `parking_lot::Mutex`（世界锁）保持既有形状
+（只在叶子状态访问期间持有，不跨 poll/waker）。
+
+## 2026-11-11 shard-local sync 原语（批次 3 phase 1）：facade 复用 `local-sync`，缺口三个手写
+
+**选择了什么：**
+
+1. **新公开模块 `src/sync.rs`，最小完备集全部 `!Send`**：`oneshot`、
+   `mpsc::bounded`（**只有** bounded，无 unbounded）、`watch`、`Notify`、
+   `Semaphore`、`Mutex`、`RwLock`。每个原语在模块文档里带语义映射表
+   （tokio 语义 → miniss 语义 → 等待/阻塞差异 → pin 测试名，AGENTS.md
+   MUST #10），测试固定在 `tests/sync_primitives.rs`。
+2. **`local-sync` 0.1.1（monoio 团队）承担 oneshot / mpsc::bounded /
+   Semaphore**，我们只包一层 facade（`src/sync.rs` 里的 newtype + 转发）。
+   业主裁定 2026-11-11："复用经过验证的 crate，不要手搓"。
+3. **`watch` / `Notify` / `Mutex` / `RwLock` 手写**，构造与 `local-sync`
+   同构：`Rc`/`Cell`/`RefCell` + 每个原语一条本地 waker FIFO 队列
+   （`WaitQueue`，`Weak<WaitSlot>` + 唤醒时清理死槽）。手写的理由不是偏好，
+   而是事实：**`local-sync` 0.1.1 没有这三个/四个原语**（crate 只导出
+   `oneshot` / `mpsc` / `semaphore` / `OnceCell`），`watch`、`Notify` 是任务卡
+   明确授权手写的两项，`Mutex`/`RwLock` 是同一授权精神下的最小补齐。
+4. **跨核通信明确不在本模块**：模块文档开头即写清，跨 shard 只有有界
+   inbox（含 `CoreMessage::StartTask` 构造配方）+ SPMR 槽位
+   （MUST NOT #11）。本模块不提供任何 `Send` 原语。
+5. **值所有权语义两处刻意的简化**（均进语义映射表，均有用例）：
+   - `Mutex` 的 guard 在加锁期间**持有值**（`Option<T>` 搬入/搬回），
+     因此 `Deref`/`DerefMut` 不需要 `RefCell` 借用，不会 poison；
+   - `RwLock` 读者拿 `Rc<T>` 快照，写者取走快照并在解锁时发布回去，
+     代价是每次写获取搬一次值、分配一次 `Rc`，收益是读 guard 无借用、
+     无 panic 路径。
+6. **`Notify` 的通知是真实交接**：`notify_one` 把槽位标记 `notified` 后唤醒，
+   被唤醒的 `Notified` 在 `Drop` 时若尚未消费则 `hand_off()` 转交（tokio 兼容），
+   不会静默丢失。
+
+**拒绝了什么：**
+
+- **手搓 oneshot / mpsc / Semaphore**（业主裁定已排除；这些正是 `local-sync`
+  覆盖且被 monoio 生产使用的那三个）。
+- **重新引入 unbounded mpsc**：AGENTS.md MUST NOT #5，槽位与语义表都只给
+  bounded。
+- **为对齐 tokio 加 `try_send` / `capacity()` / `len()` / `acquire_many` /
+  `send_modify`**：`local-sync` 内部无这些钩子，硬造会在热路径重复实现
+  permit 记账；本相位记成已知缺口（写进语义映射表），留给真正需要它的
+  phase 2/3 调用方立项。
+- **在 `src/sync/` 目录里拆多文件**：任务卡 `allowed_files` 只放行
+  `src/sync.rs` 单文件，不越界。
+- **测试用 `tokio::time::timeout` / 线程 / sleep 做上界**：见证据（MUST #10
+  的变异教训）。
+
+**证据：**
+
+- **`local-sync` 的 `!Send` 主张先在源码里核实，再依赖**：`oneshot::{Sender,
+  Receiver}` 持 `Rc<Inner>`；`mpsc::bounded::{Tx, Rx}` 持 `Rc` 通道状态；
+  `semaphore::Semaphore` 是 `RefCell` 内部状态 + `NonNull` 链表。整个 crate
+  只有内部 `LinkedList`/`Pointers` 辅助类型有 `unsafe impl Send/Sync`（且带
+  `T: Send`/`T: Sync` 约束），**没有任何公开类型被手动标记 `Send`**。
+- **`!Send` 是编译期 pin**：`tests/sync_primitives.rs::
+  sync_primitives_are_not_send_or_sync` 用
+  `static_assertions::assert_not_impl_any!` 钉住 7 个原语 + 3 个 guard。
+- **变异实验（MUST #10 要求的"删掉承诺必须失败而不是挂死"）**：逐个删掉
+  `Mutex` 解锁唤醒、`watch::send` 唤醒、`RwLock` 读 guard 释放唤醒、facade
+  `Semaphore::add_permits` 转发、`watch::send` 的 receiver 计数检查、
+  oneshot facade 的 `send` 转发 —— 每一处都让对应 pin 以 `rc=101` **失败**
+  （`future is pending with no wake source` / 断言失败），**没有一次挂死**。
+  过程中还抓到自己的一处假 pin：`mutex_unlock_wakes_waiter` 最早写成
+  同一 `join!` 里先释放后等待，删掉唤醒它照样通过（与 MUST #10 记录的 M2
+  同一机制）；已改成"先注册 `Probe`（自带 waker 计数）→ 再释放 → 断言收到
+  1 次唤醒"的机制探针，重跑变异后才失败。
+- **测试 harness 是确定性的**：`run_bounded` 用单一 future 的 wake 计数驱动，
+  pending 且计数未增即 panic（"promise is not redeemable"），并有 256 次
+  poll 预算；`Probe` 给单个 waiter 独立 waker 计数。零 socket / fd / thread /
+  sleep / wall clock。
+- 验证：`just fast` 全绿（223 lib 测试 + 6 模型测试 + arch-audit
+  `NEEDS JUSTIFICATION`(既有 `unsafe`/`SeqCst`) + Tier-1 负清单 GREEN）；
+  `just check` 全绿（fmt、no-ignored、clippy `-D warnings`、`--all-targets
+  --all-features`、后端编译矩阵、`test-regular`、`docs-audit`）。
+- **诚实记录一次一次性 flake**：某次 `just check` 里
+  `tests/quic_shutdown_props.rs::guard_drop_reports_drain_outcome` 失败
+  （`connection not accepted` + `drop-path drain outcome not published within
+  the bound`，耗时 10.17s 刚好触到 bound）。该用例随后单跑 4 次全绿、
+  把我的改动整体回退后单跑也绿、再跑完整 `just check` 也绿。本 diff 到
+  QUIC 路径没有因果链接（不共享状态、不加原子、不改进程内时序），故记为
+  **已观察到但未复现的负载敏感 flake**，未改 timeout、未跳过，留给该用例的
+  归属批次按 MUST NOT #9 立机制探针（本 card 的 `allowed_files` 不含
+  findings 文件，故记录在本行 + 计划文档）。
+
+**推翻条件：**
+
+- 若 `local-sync` 后续版本自带 `watch`/`Notify`/`Mutex`/`RwLock`，手写实现应
+  被删除并让位（公开 API 不变，只换内部）。
+- 若 phase 2/3（`miniss::tokio` 门面、tonic client 腿）真的需要
+  `try_send`/`capacity`/`acquire_many`/`send_modify` 或 owned-watch
+  `send_replace`，则为这些方法单独立项，并优先用 `local-sync` 上游能力而不是
+  在本模块重造 permit 记账。
+- 若真实负载下 `RwLock` 的"写获取搬值 + 一次 `Rc` 分配"出现在 profile 里，
+  改为读者持 `Ref`（自引用代价）或改用别的形状需要新证据。
+
+**架构审计：** 全部新增状态都是 shard-local：`Rc`/`Cell`/`RefCell` +
+`Weak` waker 队列，`src/sync.rs` 内 **无** `Arc`、无 `Mutex`/`RwLock` 同步
+原语（名字只是公开 API 的借用）、无原子、无 `unsafe`、无 runtime 创建、无
+阻塞系统调用、无跨核流量、无全局队列；`local-sync` 依赖同样只引入
+`Rc`/`RefCell` 状态。`tests/sync_primitives.rs` 的 `Arc<AtomicUsize>` 只存在于
+测试 waker 计数（非生产路径）。涌现概念登记：新增 `WaitQueue`/`WaitSlot`
+（本模块内部唯一新增抽象，服务于四个手写原语，不是平行半成品系统）；
+`Probe`/`run_bounded`/`WakeCounter` 是测试脚手架，属于 MUST #10 的 pin 机制，
+不是产品概念。
+
+## 2026-11-11 `miniss::tokio` 门面（批次 3 phase 2）：最小表面 + 原生 `tokio::io`，适配器只持有 in-flight future
+
+> **2026-11-11 撤销（业主裁定）：** 本条的门面形态已被同日后续条目「Tokio
+> 兼容形态修正：原生 impl 落在自家类型上，删除 `miniss::tokio`」取代。原生
+> `tokio::io` impl 的结论保留（改落 `src/compat.rs` 的 `AsyncTcpStream` 上）；
+> namespace、newtype 与 listener/UDP 适配器删除。
+
+**选择了什么：** 新增公开模块 `src/tokio.rs`（`pub mod tokio;`），形态是
+**门面而不是分叉**——每个条目要么是既有 miniss 类型的 newtype，要么是重导出：
+
+- `tokio::net::TcpStream` 包 `AsyncTcpStream`，**原生**实现
+  `tokio::io::AsyncRead`/`AsyncWrite`（`poll_read` 直接委托 `futures::io` 的
+  `poll_read`，`poll_flush`→`poll_flush`，`poll_shutdown`→`poll_close`
+  = `shutdown(SHUT_WR)`，`is_write_vectored`=true），用户不再写 `.compat()`。
+- `tokio::net::{TcpListener, UdpSocket}` 用**每个方向一个装箱 future** 的
+  shard-local 适配器桥接 miniss 的 future 形状 API。
+- `tokio::time` 重导出 `sleep`/`timeout`/`Interval`/`Sleep`/`Timeout`/
+  `Elapsed`(= `TimeoutError`)/`Instant`/`Duration`。
+- `tokio::task::spawn_local(&runtime, fut) -> Result<TaskId>` 映射到
+  `MultiCoreRuntime::spawn_local`。
+- `tokio::sync` 再导出 `crate::sync`（phase 1）。
+- 按业主 2026-11-11 裁定保持最小：**没有** `process`/`signal`/`fs`/`rt`
+  表面，没有多线程 `spawn`，没有 `spawn_blocking`，没有 `JoinHandle`。
+
+**拒绝了什么：**
+
+- **在门面内部用 `tokio_util::compat`**：任务卡明确要求原生 impl；compat 会把
+  `futures::io` 再包一层，且用户仍要 `Unpin`/`AsyncRead` 两套概念。
+- **给 `TcpListener::poll_accept(&self)` 造自引用 future**：`accept` 是
+  `&mut self` 的 async fn，把它的 future 存回同一个结构就是自引用（需要
+  unsafe 或 `Rc<RefCell<>>`+guard 搬移）。改为把监听器**移进** future、完成时
+  移回，`local_addr` 在 bind 时缓存 —— 零 unsafe、零锁。
+- **给 UDP 复制 miniss 的后端提交流程**（直接构 `Op::UdpRecv`）：那会绕过
+  `src/net.rs` 的 rent 语义并在门面里复制一份后端调用，且需要给
+  `AsyncUdpSocket` 新开 pub 方法。改为 `Rc<AsyncUdpSocket>` 克隆进 future +
+  既有的 `recv_from_rent`/`send_to_rent`（future 自带 buffer，不自引用）。
+- **`TcpStream::connect` 接受 `ToSocketAddrs`/字符串**：域名解析是阻塞系统
+  调用（AGENTS.md MUST NOT #7 禁止在 shard 上做），保持 `Into<SocketAddr>`，
+  文档写明“控制在控制面解析”。
+- **`spawn_local` 隐式找当前 runtime**（tokio 的 thread-local runtime 形状）：
+  miniss 的 shard 上没有 runtime 句柄 TLS（只有 `CoreHandle` 消息 inbox），
+  凭空加一个 runtime TLS 注册表就是新的全局可变态。改为显式传
+  `&MultiCoreRuntime`，签名差异写进表；`JoinHandle` 也不提供（需要完成通知
+  就用 `sync::oneshot`）。
+- **`ReadBuf::unfilled_mut()` 的 unsafe 路线**：tokio 的 `ReadBuf` 未填区可能
+  未初始化，而 miniss 的借式读只接受初始化过的 `&mut [u8]`；用
+  `initialize_unfilled()`（tokio 自己的默认 `poll_read` 也这么做），代价是
+  慢路径上一次 memset，写进语义表。
+
+**证据：**
+
+- 语义映射表（AGENTS.md MUST #10）：`src/tokio.rs` 模块文档是总索引，`net`/
+  `time`/`task` 三个子模块各自一张四列表（tokio 语义 → miniss 语义 → 等待/
+  阻塞差异 → pin 测试名）；`sync` 沿用 `src/sync.rs` 的单一真相源。
+- Pin：`tests/tokio_facade_net.rs`，15 个测试，全部 loopback + 每个等待都套
+  `time::timeout(BOUND=10s)`，无 `#[ignore]`，无无界等待。编译期 pin：
+  `assert_not_impl_any!(…: Send, Sync)`（三个 net 类型）、`Unpin` +
+  `AsyncRead`/`AsyncWrite` 断言、重导出同一性（`time::Sleep` =
+  `timer::SleepFuture`、`tokio::sync::Notify` = `sync::Notify`）。
+- **变异实验（承诺删掉必须失败而不是挂死）**：`poll_read` 丢掉
+  `buf.advance(filled)` → roundtrip 0.01s 失败；`is_write_vectored` 改成 false
+  → 0.00s 失败；`poll_shutdown` 退化成 `poll_flush`（不发 FIN）→ 10.0s 后被
+  peer 的 socket `read_timeout` 抓住失败（有界，非挂死）；`is_armed` 恒 false
+  → 0.01s 失败；`spawn_local` 丢掉 future → 立刻
+  `the spawned task must run within the bound: Disconnected`。另记一条**诚实
+  的无效变异**：把 UDP 回收路径的 `received.min(dst.len())` 去掉、或把 arm
+  容量写死成 64 KiB，两处都**没有**让截断 pin 失败 —— 因为 arm 容量来自
+  `buf.remaining()`，socket 层已经截断，`min` 只是“换更小 `ReadBuf` 再 poll”
+  的防御。该 pin 钉的是**可见承诺**（截断即丢弃：第二个 recv 必须从下一条
+  数据报边界开始），而不是那段防御代码。
+- 验证：`just fast` / `just check`（fmt、no-ignored-tests、clippy -D warnings、
+  `--all-targets --all-features`、后端编译矩阵、test-regular、docs-audit）见
+  任务报告；`just arch-audit` 无新增 hard fail。
+
+**推翻条件：**
+
+- 若 phase 3 的 tonic client 需要 `spawn_local` 的完成通知（`JoinHandle`）或
+  `TcpStream::peer_addr`/`local_addr`，按“有真实调用方再补”补在门面里，而不是
+  提前铺开 tokio 全表面。
+- 若真实调用方（hyper/tower/h3）确实并发 poll 同一个 `TcpListener`
+  （tokio 允许 `&self` 多任务 accept），单 in-flight accept 会丢一次唤醒；届时
+  改成每 listener 一个显式 accept 队列/其它无锁形状需要新证据，而不是加锁。
+- 若 tokio 的 `ReadBuf` 语义需要避免那次 memset（可测的大缓冲区热路径），
+  再评估给 `src/net.rs` 增加一个接受未初始化目标的读入口（那是 net.rs 的
+  设计问题，不是门面的）。
+
+**架构审计：** 全部新增状态都是 shard-local：`TcpListener` 的
+`RefCell<Option<AcceptState>>` + 缓存的 `SocketAddr`、`UdpSocket` 的
+`Rc<AsyncUdpSocket>` + 两个 `RefCell<Option<Pin<Box<dyn Future>>>>`，都只被
+创建它的 shard 触碰，`!Send` 由编译期断言钉住。**没有**锁、原子、`Arc<Mutex>`、
+runtime 创建、热路径阻塞系统调用、无界队列、全局队列或跨核流量；跨核形状仍
+只有有界 inbox + `CoreMessage::StartTask` 配方 + SPMR 槽位（MUST NOT #11）。
+涌现概念登记：`AcceptState`/`ArmedAccept`/`ArmedRecv`/`ArmedSend` 是“持有
+in-flight future 的 poll 适配器”这一**任务卡已授权形状**的四个内部别名
+（不是平行半成品系统）；`TcpListener::is_armed` 是诊断/测试用只读谓词，用来
+pin 适配器自身的形状。唯一 `unsafe` 是 accept `addr: None` 回退里的
+`ManuallyDrop<TcpStream>::from_raw_fd` + `peer_addr()`，带即时 SAFETY 注释。
+
+## 2026-11-11 Tokio 兼容形态修正：原生 impl 落在自家类型上，删除 `miniss::tokio`（业主裁定）
+
+**选择了什么：**
+
+- `tokio::io::AsyncRead` / `AsyncWrite` **直接实现**在
+  `rust_miniss::net::AsyncTcpStream` 上（孤儿规则：外部 trait + 本地类型），
+  落在既有 `src/compat.rs`（该模块本来就是 tokio 生态 compat 的家），不再有
+  newtype 门面。适配机制原样保留：`poll_read` 先
+  `ReadBuf::initialize_unfilled()` 再委托 `futures::io` 的借式读家族
+  （`filled` → `advance`，EOF 为空）；`poll_shutdown` = `poll_close` =
+  `shutdown(SHUT_WR)` 半关；`is_write_vectored()` = true（同一路径真做
+  `writev`）。
+- `time` / `task` / `sync` **不提供**任何 tokio 形状的 re-export：用户写
+  `timer::sleep` / `timer::timeout` / `timer::Interval` /
+  `MultiCoreRuntime::spawn_local` / `rust_miniss::sync`。
+- 语义映射表（MUST #10）搬到 `src/compat.rs` 模块文档：`tokio trait 语义 →
+  miniss 类型语义 → 等待/阻塞差异 → pin 测试名`，另附「用 miniss 名字」对照表
+  （timer / spawn_local / sync / listener / UDP 各给出 pin 名与不提供理由）。
+- 监听器与 UDP **不做适配器**：`tokio::io` 没有 listener/datagram 的 trait 可
+  实现；`AsyncTcpListener::accept` 与 `AsyncUdpSocket::{recv_from, send_to}`
+  本来就是 async fn 形状，且 `AsyncUdpSocket` 本来就 `Send + Sync`（门面的
+  `Rc` 包装反而把这个类型变窄成 `!Send`）。
+
+**拒绝了什么：**
+
+- `miniss::tokio` 门面 namespace（`net::{TcpStream,TcpListener,UdpSocket}`
+  newtype + `time`/`task`/`sync` 再导出）：业主裁定「work-stealing vs
+  thread-per-core 意味着用户代码永远不可能相同；目标是用户少做底层工作、少
+  操心，不是照抄 tokio」。门面只是把「改 import」包装成「改 import」，还额外
+  造出一个与 `rust_miniss::net` 平行的类型家族。
+- **`TcpListener`/`UdpSocket` 的 poll 适配器**（监听器移入 armed accept future
+  再取回；`Rc<AsyncUdpSocket>` + 每方向一个
+  `RefCell<Option<Pin<Box<dyn Future>>>>`）：没有调用方需要
+  `poll_accept(&self)`/`poll_recv_from`——没有 trait 绑定它，也没有只接受
+  listener 的生态 API。把它们塞进生产类型只是为一个假设的消费者付 `RefCell`
+  + 每操作一次装箱的代价（MUST NOT #10：必要性论证不成立的涌现概念不引入）。
+- 门面 15 个 pin 里只钉「重导出同一性」的部分（`time::Sleep` ≡
+  `timer::SleepFuture`、`tokio::sync::Notify` ≡ `sync::Notify` 等）：重导出
+  不存在了，同一性承诺随之消失；剩余承诺改钉真实类型。
+
+**证据：**
+
+- Pin：`tests/tokio_io_native.rs`，13 个测试，全部 loopback + 每个等待都套
+  `timer::timeout(BOUND=10s)`，无 `#[ignore]`，无无界等待。编译期 pin =
+  `assert_not_impl_any!(AsyncTcpStream: Send, Sync)`、
+  `assert_impl_all!(AsyncUdpSocket: Send, Sync)`、
+  `AsyncTcpStream: tokio::io::{AsyncRead,AsyncWrite} + futures::io::{AsyncRead,
+  AsyncWrite} + Unpin`（新增 tokio impl 不取代既有 futures impl）。
+- **变异实验（承诺删掉必须失败而不是挂死，本轮实测）**：`poll_read` 去掉
+  `buf.advance(filled)` → 0.07s 失败（`native_tcp_stream_roundtrip_without_compat`
+  + `native_tcp_listener_accept_returns_a_connected_stream`）；`is_write_vectored`
+  改 false → 0.07s 失败；`poll_shutdown` 退化成 `poll_flush`（不发 FIN）→ 10.1s
+  被 peer 的 socket 读超时抓住失败。三次全部失败，**无一次挂死**。
+- 编译期连带修复（必需且最小）：`tests/tokio_compat_tests.rs` 同时 import 了
+  `futures::io::{AsyncReadExt as …, AsyncWriteExt as …}`（带别名且从未使用）与
+  `tokio::io::{AsyncReadExt, AsyncWriteExt}`；`AsyncTcpStream` 同时实现两套
+  trait 后这些方法调用变成 E0034 二义。修复 = 删除那行未使用的 futures ext
+  import（1 行、零行为变化），已登记进任务卡 `allowed_files`。该二义是「同一
+  类型实现两套 ext trait」的固有后果，已写进 `src/compat.rs` 与
+  `docs/grpc-compatibility.md` 的移植提示。
+- 验证：`just fast` / `just check` 见任务报告。
+
+**推翻条件：**
+
+- 若真实生态调用方要求 listener/datagram 的 poll 形状（有具体库与失败用例为
+  证据），按「有真实调用方才补」加在 `src/net.rs`，而不是恢复门面 namespace。
+- 若 `ReadBuf::initialize_unfilled` 的首次 memset 成为可测的热路径成本（大
+  缓冲区），再评估给 `src/net.rs` 增加接受未初始化目标的读入口（那是 net.rs 的
+  设计问题，不是 compat 层能解的）。
+- 若 tonic 客户端必须走 `tonic::transport::Channel`（而非 `hyper::client`），
+  则要先用显式证据处理其 `C::Response: rt::Read + rt::Write + Send` /
+  `C::Future: Send` 约束（例如专门的 Send 适配 seam），**不得**为「像 tokio」
+  谎报 `Send`。
+- 若跨核任务投递重新立项（MUST NOT #11 被正式推翻），`tokio::task::spawn`
+  形状才可能重新有意义。
+
+**架构审计：** 本变更只增/删 trait impl，**没有新增状态**：impl 逐字段转发到
+既有 shard-local `AsyncTcpStream` 机制（descriptor lease、borrowed read/write
+适配器、shard waker）。无锁、无原子、无 runtime 创建、无热路径阻塞系统调用、
+无无界队列、无全局队列、无跨核流量；`AsyncTcpStream` 仍是 `!Send`，这些 trait
+无法被用来把流带到别的 shard。涌现概念登记：本变更**删除**概念（namespace、
+newtype、poll 适配器、`Rc` 包装），未引入任何新类型/通道/哨兵常量。
+
+## 2026-11-12 gRPC client 腿（批次 3 phase 3）：hyper h2 client + 自有 `GrpcService`，不碰 `tonic::transport`
+
+**选择了什么：**
+
+- 客户端路径固定为 `AsyncTcpStream` → `hyper::client::conn::http2::handshake`
+  → `tonic::client::Grpc`，落在 `src/grpc.rs` 的 `MinissGrpcTransport`
+  （实现 `tonic::client::GrpcService<tonic::body::BoxBody>`）。unary +
+  server-streaming + client-streaming + bidi 四种形状全部端到端跑通，**全程
+  没有 tokio runtime**（pin 在 worker shard 线程上直接断言
+  `tokio::runtime::Handle::try_current()` 为空）。
+- 新增**第二个** hyper executor 类型 `MinissLocalHyperExecutor`
+  （`src/hyper_rt.rs`），只做 `spawn_local`。理由是被 rustc 一致性逼出来的：
+  同一类型上不能同时有 `impl<F: Future + Send> Executor<F>` 与
+  `impl<F: Future> Executor<F>`；hyper 的 h2 **client** 连接任务把 I/O 装在自己
+  体内（server 的 per-stream 任务不持有 stream，所以服务端原来的
+  `MinissHyperExecutor` 够用），配上 `!Send` 的 `AsyncTcpStream` 就是 `!Send`。
+  读卖失败只记 `tracing::error!`，**没有** fallback 传输通道：`!Send` future
+  没有第二个合法的家，不能假装有。
+- `MinissGrpcTransport` 是 `Clone` 但**故意 `!Send`**（与 `AsyncTcpStream` 同一
+  个 `PhantomData<Rc<()>>` 标记）：连接任务存在创建它的 shard 上，把句柄搬到
+  别的核只会把每个请求变成一次「目标核永远跑不了」的跨核唤醒（MUST #3/#4）。
+  在控制面调 `connect` 直接返回 `MinissGrpcClientError::NotOnWorkerShard`。
+- connect 有界：`timer::timeout` 包住「TCP connect + h2 handshake」，超时返
+  `ConnectTimeout`；不用 `block_on`/`spawn_blocking`，不阻塞 shard 线程。
+- 请求 URI 由 transport 补全（tonic 无 origin 路径留相对 URI，hyper h2 要
+  `:authority`），所以生成代码 `EchoClient::new(transport)` 不需要
+  `with_origin`。
+- 服务端补了三种流式方法（`Echo::{echo_expand, echo_collect, echo_chat}`，
+  默认实现 + `EchoResponseStream`），内部用的就是 tonic 生成代码那套
+  `ServerStreamingService`/`ClientStreamingService`/`StreamingService` trait
+  形状。没有它们，客户端腿没有可调用的对象（本仓不做 `protoc` codegen）。
+
+**拒绝了什么：**
+
+- `tonic::transport::Endpoint` / `Channel` / `connect_with_connector`：其
+  `C::Response: rt::Read + rt::Write + **Send**`、`C::Future: Send` 与 shard-local
+  `!Send` stream 结构性冲突；`Channel` 还自带 Send+Sync 句柄、后台连接任务、
+  重试/均衡策略。**不为「像 tokio」谎报 `Send`**（沿用 2026-11-11 条目的同一
+  裁定）。
+- 一个 `Grpc` 包装类型（`MinissGrpcClient`）：tonic 自己的
+  `tonic::client::Grpc` 与生成客户端已经接受任何 `GrpcService`，包装只会复制
+  它的 API 并让 MUST #10 的语义映射表翻倍。公开面收敛为
+  `connect` / `connect_with_timeout` / `origin` + 一个 trait impl。
+- 为 connect 上界开一个公开测试 seam：上界通过公开的
+  `connect_with_timeout` + 会话看门狗钉住，不往生产 API 里塞测试钩子。
+- 把 `MinissHyperExecutor` 的 `Executor` impl 放宽成 `!Send`：那会让「不在
+  worker shard 上」的既有路径（`block_on` 主线程 / 外部运行时）失去
+  `spawn_detached` 这条唯一合法出口，是行为回退。
+- 用 `tokio-rustls` 做 gRPC-over-TLS：需要 tokio reactor（timer + I/O driver），
+  且握手 future 是 `Send` 约束。明确列为 out of scope，不声称支持。
+
+**证据：**
+
+- Pin：`tests/tonic_grpc_client.rs`，12 个测试，全部 loopback + 有界等待
+  （会话内 `timer::timeout(BOUND=20s)`，测试线程 `recv_timeout(BOUND)`），
+  无 `#[ignore]`：unary、三种流式、8 路并发共享一条连接、双核、客户端与服务端
+  分属两个 runtime、控制面拒接、连接拒绝错误映射、连接超时、
+  UNIMPLEMENTED → `Code::Unimplemented`、`!Send`/`Clone`/`GrpcService`
+  编译期断言。整套 0.5s 跑完。
+- **变异实验（承诺删掉必须失败而不是挂死，本轮实测 5 个）**：去掉连接任务的
+  `spawn_local` → 0.03s 失败（`poll_ready: channel closed`）；去掉 connect 的
+  `timer::timeout` → 20s 在会话上界失败（不是挂死）；去掉 URI 补全 → 0.03s
+  失败（h2 protocol error）；去掉服务端 `/EchoExpand` 分支 → 0.03s 失败；
+  去掉 `NotOnWorkerShard` 前置检查 → 0.02s 失败。五次全部失败，无一次挂死。
+- 语义映射表（MUST #10）：`MinissGrpcTransport`（`src/grpc.rs`）与
+  `MinissLocalHyperExecutor`（`src/hyper_rt.rs`）的文档注释；
+  `docs/grpc-compatibility.md` 的「The client leg」节有汇总表与 out-of-scope
+  清单（`Endpoint`/`Channel`、`tokio-rustls`、DNS、重试/对冲、负载均衡）。
+- 验证：`just fast` / `just check` 见任务报告。
+
+**推翻条件：**
+
+- 若真实调用方必须走 `tonic::transport::Channel`（有具体库与失败用例为证据），
+  先为 `Send` 约束做显式设计（例如专门的 Send 适配 seam 或把连接任务搬到
+  独立线程），**不得**用 `unsafe impl Send` 或谎报 `Send` 绕过。
+- 若 hyper 未来把 client 连接任务的 I/O 从任务体内移出（像 server 那样），
+  `MinissLocalHyperExecutor` 就失去存在理由，应合并回 `MinissHyperExecutor`。
+- 若客户端需要跨核共享（一个 transport 服务多个 shard），那要先推翻 MUST #3
+  的 shard 亲和前提，而不是给 transport 加锁。
+- 若 `Box::pin` 的每请求一次装箱成为可测成本，再评估给
+  `GrpcService::Future` 找可命名的具体类型（hyper 的 `send_request` 返回
+  opaque `impl Future`，当前无法命名）。
+
+**架构审计：** 无共享可变状态、无锁、无原子计数器、无 runtime 创建、无热路径
+阻塞系统调用、无无界队列、无全局队列、无跨核流量。连接任务与所有 hyper 子任务
+都走 `spawn_local`（shard 私有）；`MinissGrpcTransport` 是 `!Send`，无法被搬到
+别的核；connect 上界用既有 timer wheel，不新建 runtime。涌现概念登记（MUST NOT
+#10，逐条必要性见 `tasks/tokio-compat-surface.yaml` 的 phase 3 段）：
+`MinissLocalHyperExecutor`、`MinissGrpcTransport`、`MinissGrpcClientError`、
+`DEFAULT_GRPC_CLIENT_CONNECT_TIMEOUT`、`EchoResponseStream`、
+`Echo::{echo_expand, echo_collect, echo_chat}` 与三条流式 RPC 路径。
+
+## 2026-11-12 findings #66 的 drop 路径 flake：修的是测试排序（服务端 accept 回执），不是超时也不是驱动
+
+**选择了什么：** `tests/quic_shutdown_props.rs::guard_drop_reports_drain_outcome`
+在 `drop(guard)` 之前插入**服务端 accept 回执**——acceptor 把 shard-local 计数快照
+`AcceptorCounters{accepted, active}` 发回 owner 线程，测试等回执并断言
+`(accepted, active) == (1, 1)` 之后才关掉 endpoint；acceptor 里那条
+`assert!(accepted.is_some(), "connection not accepted")` 删除（shard 任务 panic 被
+`catch_unwind` 吞掉，只留一条日志，是 #66 被误读成"两个现象"的原因）。同时按
+MUST NOT #9 留驻确定性单跑探针
+`drop_with_accept_in_flight_publishes_timed_out`：客户端跑在自建单核 runtime、只
+`connect` 不 await，服务端 accept 点手工驱动到"连接已 tracked、`Connecting` 未
+poll"，再用既有 `common/probe.rs::busy_spin_poll` 把客户端 shard 冻在一个 poll 里，
+使服务端握手确定性地无法完成，然后 drop guard，断言 drop 路径在界内发布
+`TimedOut`（真话），既非静默 `Drained` 也非挂死。
+
+**拒绝了什么：** (a) 抬 `DRAIN_TIMEOUT`/等待上界——失败不是"界太短"而是"关闭状态
+错了"；(b) 跳过或 `#[ignore]` 该腿；(c) "多跑几次绿就算过"；(d) 把回执写成
+`Option::is_some` 式"任务返回了"——那不能证明连接被 accept 点**跟踪**，故用
+`AcceptorCounters`；(e) 让 acceptor 在 shard 里 `assert!`（panic 不可见，会把可诊断
+失败变成沉默）；(f) 改 `src/quic*` 生产代码——失败形态（accept 飞行期 close ⇒
+3×PTO 排空 ⇒ `TimedOut`）本身就是 guard 的正确语义，不是缺陷。
+
+**证据：** 6 个 CPU hog 下 `--exact guard_drop_reports_drain_outcome`：修复前
+**9/20 失败**，失败文本与原记录逐字一致（`connection not accepted` +
+`left: TimedOut`）；回执有无的 6 次对照：有 ⇒ 6/6 `Drained` 90–125ms，无 ⇒ 3/6
+accept 输掉竞争且排空 3.073–3.081s（3×PTO，> 2s 界）。修复后整文件在同样负载下
+`--test-threads=1` **12/12 绿**（默认 test-threads 再 6/6），drop 腿累计 27/27 绿。
+探针单跑 8/8 + 6/6 均 `TimedOut`（2.01–2.03s，无负载依赖）。`cargo test --test
+quic_shutdown_props -- --test-threads=1` 4/4、默认 4/4、`just fast` rc=0、
+`just arch-audit` rc=0（needs-justification 项全为既有条目）。完整机制、两个被推翻的
+错误前提与推翻条件见 `docs/review/runtime-safety-findings.md` #66 修复记录。
+
+**架构审计：** 测试层改动，`src/` 未动。无共享可变状态、无锁、无原子计数器、
+无生产路径 runtime 创建（测试里额外建一个单核 runtime 供客户端冻结属测试装配）、
+无热路径阻塞调用、无无界/全局队列、无跨核任务投递；回执走 `futures::oneshot`，
+冻结走既有 `busy_spin_poll`。涌现概念登记（MUST NOT #10）：本轮**没有新类型/新通道/
+新哨兵常量**；唯一新增的机制是"用 `AcceptorCounters` 作 accept 回执"（复用既有类型）
+与"用 `busy_spin_poll` 冻结客户端 shard"（复用既有原语，只扩了它的消费方注释）。
+
+**推翻条件：** 若 quinn 让"未 accept 完成的连接"在 close 后 < 2s 排空，探针会发布
+`Drained` 并故意失败——届时重新裁定 drop 路径的 `Drained` 承诺，而不是放宽断言；
+若真实服务端会在 accept 飞行期 drop guard，则那次的 `TimedOut` 应作为语义正确性
+记录保留，不得再当 flake 修掉；若 `AcceptorCounters` 不再能表达"accepted 且 tracked"，
+回执需换成等价的 shard-local 事实，不得退化为"任务返回了"。
+
+## 2026-11-12 readiness arm 的 RAII/typestate 试点：遗弃成为不可表示（D24 / findings #43 结构灭绝）
+
+forensics 第 10 项（`docs/review/defect-forensics-2026-10.md` §5）第一次落地，范围
+按业主裁定收在 pilot：**只做 readiness arm**（它们不携带 payload，
+`b0a31f2` 自己指出的划分），completion 作用域的 `DescriptorLease` 对 payload op
+保持原样。
+
+**选择的推翻条件已触发。** 本行不是"再想一次"，而是执行 2026-10-17 那行写下的
+推翻条款——原文："Overturn if a real workload abandons never-completing
+registrations repeatedly within one runtime's life and the leases accumulate;
+then take alternative (a) or (b) with that workload's measurement"。findings #43
+的残余正是该形态：armed read poll 打在一个永不 ready 的 socket 上、被已完成的
+future 遗弃，lease 一直持有到 runtime 自己被 drop。既然条件已触发，就不再用"把
+驱动退出路径加宽"这类缓解继续顶。
+
+**选择了什么：**
+
+1. **唯一 arming 入口，返回线性 guard。**
+   `rust_miniss::io::arm_readiness(&CpuIoState, fd, events) -> Result<ReadinessArm,
+   IoError>`（`src/io/readiness.rs`）。guard 非 `Clone`（`static_assertions` pin），
+   实现 `Future<Output = Result<u32, IoError>>`（返回 `POLLIN`/`POLLOUT` 位）；
+   取到 completion 即置 `released`，之后再 `Drop` 是空操作。guard 就是注册本身：
+   "armed 注册没有所有者"这一状态没有可写的代码形状。
+2. **Drop = cancel-and-record，落点是既有的唯一终态回收点。**
+   `CpuIoState::cancel_and_discard`（→ mio `recycle_slot` / io_uring
+   `release_descriptor_lease` + `try_remove`）。**guard 不新增任何计数器**：一次
+   arm 恰好一次 `lease_acquired` + `op_acquired`，退休恰好一次对应 release。这是
+   ResourceLedger 收支方程继续精确成立的原因（双计/漏计都只会是 guard 的实现
+   bug，不是放宽 oracle 的理由）。
+3. **跨线程 Drop 走既有有界 owner 路由（MUST #9），并给遗留半成品接上线。**
+   arm 时捕获 arming 线程身份 + `CoreHandle`（仅 multicore worker 上存在）；异线程
+   Drop 投递既有 `CoreMessage::CancelIoToken` 到 owner 的有界 inbox，owner 下一轮
+   消息处理跑同一条终态回收路径。这正是 2026-11-07 遗留清单里
+   "`CoreMessage::CancelIoToken`（消费端无发送点的半成品——由统一机制替代或接线）"
+   的接线：**没有新增通道、没有新增消息变体、没有新增 coordinator**（MUST NOT #11）。
+   无路由可用时（arm 建在非 multicore worker 上，例如 `block_on` 式兼容壳）→ 线程
+   本地计数 `unrouted_readiness_arm_releases()` + `tracing::error!`，并且 arm 仍留在
+   后端表里，由 quiescence 半边（`is_balanced_and_empty()`）报告。MUST #9 要的是
+   "不许静默"，这条路径可观测且不静默。
+4. **一个实现，不是两个后端各自实现。** `arm_readiness` 是自由函数、只接
+   `&CpuIoState`，两个后端都经同一个 `submit(Op::PollAdd)` 与同一个
+   `cancel_and_discard`；**没有**每后端 guard 代码可漂移（兄弟路径漂移正是本类缺陷
+   的成因）。两后端的差别只在"何时落表"：mio 在 `cancel()` 内同步退订，io_uring 在
+   取消 CQE 上释放。这一差异由 guard 契约表达为"退休已请求"，而不是"表已空"。
+5. **multishot readiness 不暴露。** 重臂注册没有单一终态，无法被一个线性 guard
+   拥有；暴露它会把"单次拥有"的承诺变成谎言。
+
+**拒绝了什么：**
+
+- 2026-10-17 已否的三条旧方案维持否决，理由不变：per-arm `dup(2)`（每次 arm 多一次
+  syscall）、提交作用域 lease（改所有 op 的生命周期规则）、Drop 内同步
+  cancel-and-reap（drop 里做 kernel entry + CQ 回收）。guard 是第四个方向：删掉
+  "遗弃"这个形状，而不是给遗弃加一条更贵的补救。
+- **每 arm 预留 retirement 配额**（QUIC 的 `reserve_io_retirement` 形状）：那是每
+  arm 一次原子 CAS，落在跨核共享的 cache line 上，违反 MUST #3/#6。改用 owner 的
+  普通有界 inbox，只在异线程 Drop 这条非热路径上花一次 `try_send`。
+- **把 `arm_readiness` 做成 `IoProvider` 的可覆写默认方法**：那会留下"某个后端
+  覆盖成别的形状"的漂移面。自由函数 + `&CpuIoState` 让后端没有可覆写点。
+- 新通道 / 新 coordinator / 统一 OwnerMailbox 提前落地（MUST NOT #11）；
+  `IoRetirementMailbox` 原样保留，其去留仍按 2026-11-07 条目由统一机制落地时的账本
+  数据决定，本行不掺和。
+- 共享清理上下文（`Arc<Mutex<_>>` 式）、全局资源表；为了让 pin 变绿而放宽或跳过
+  ledger 断言。
+
+**证据：**
+
+- pin（单跑确定性失败，非挂死，全部 bounded）：
+  `tests/readiness_guard_abandon.rs`（4 个）——
+  `dropping_an_armed_guard_without_awaiting_retires_the_registration`、
+  `awaiting_a_ready_arm_releases_exactly_once`、
+  `rejected_arm_leaves_no_registration`、
+  `same_thread_release_reports_the_owner_thread_route`；
+  `tests/readiness_guard_cross_thread.rs`（2 个）——
+  `foreign_thread_drop_reaches_the_owner_shard`（`QuiescenceGuard` 全量 oracle：
+  归零 termination snapshot + fd 计数）、
+  `unroutable_drop_is_recorded_and_never_silent`。另有 `src/io/readiness.rs` 内的
+  纯 CPU pin：`ReadinessArm: Send` 且非 `Clone`（线性性编译期钉住）。
+- **变异实验（落地前做过并逐个复原）：**
+  (a) `Drop` 改成空操作 ⇒ `dropping_an_armed_guard...` 立即失败：
+  `guard drop (...): lease reclaims ... left: 0 right: 1`——漏计被确定性抓住；
+  (b) mio `recycle_slot` 里多加一次 `lease_released()` ⇒ 三个用例以
+  `descriptor lease ledger imbalance at mio drain tail: acquired=1 released=2
+  in_flight=0` 失败——经 guard 的释放路径双计被方程抓住；
+  (c) 删掉 `CoreMessage::CancelIoToken` 投递 ⇒
+  `foreign_thread_drop_reaches_the_owner_shard` 以 shard 侧有界等待超时失败
+  （`descriptor_leases_held: 1, pending_ops_live: 1`），7s 内给出结论而不是挂死；
+  (d) **存活**的变异（如实记录）：去掉 `is_released` 闩锁让 `Drop` 总是取消，全部
+  pin 仍绿——因为后端终态回收点本身按 token 身份幂等，`cancel_and_discard` 对已回收
+  的 token 不产生任何计数。故"双计"这一方向的证据不来自该变异，而来自 (b) 的后端
+  双计变异；闩锁保留为目的本身（io_uring 侧避免给永不完结的 token 留 `discarded`
+  cpu 槽标记），且上面的 delta 断言会在真双计时报 `released == 2`。
+- **双后端腿都跑过**（pilot 的核心主张：两个后端同一 guard 语义）：
+  macOS/kqueue：两文件 `--test-threads=1` 连跑 8 轮全绿；Linux/io_uring（OrbStack
+  内核 7.2.12，容器需 `--security-opt seccomp=unconfined` 才能 `io_uring_setup`）：
+  编译 + 连跑 **10 轮全绿**。**Linux 腿第一跑就抓到一个真问题**：`drop` 之后
+  "立刻"断言 ledger delta 是 kqueue/mio 语义（`cancel` 内同步退订）而不是 io_uring
+  语义（取消 CQE 才释放），与本文档自己的"退休已请求"契约冲突。修法不是放宽断言，
+  而是把观察改成有界等待 + 由 shard 侧 delta 承担 exactly-once（`wait_for_arm_release`）；
+  同一处还发现 Linux worker 每次 park 前 arm 的 wakeup poll 与测试共用同一账本，
+  会污染采样窗口，故跨线程 pin 用自唤醒兄弟任务把 shard 挡在 `park` 之外
+  （`keep_shard_awake`，wall clock + `stop` 双重上界），把"多跑几次求一个干净采样"
+  换成"确定性窗口"。两条变异在 Linux/io_uring 腿复验：(a) `Drop` 空操作 ⇒
+  5.05s 有界失败并打印 `descriptor_leases_held: 1, pending_ops_live: 1`；
+  (c) 删 `CancelIoToken` 投递 ⇒ 7.03s 有界失败（路由断言之外的同一失败面）。
+- `just fast` rc=0（lib 225 通过，含新增 2 个单元 pin）；`just check` rc=0（75 个
+  测试二进制全绿，含两个新 pin 文件；clippy `--all-targets -D warnings` 干净、
+  `check-backends`、`docs-audit` 通过）；`just arch-audit` 无 hard fail，
+  `just unsafe-audit` CLEAN。
+- 文档：`docs/METRICS.md` 增「Readiness arms contribute no counters」（口径、
+  为什么不双计、`unrouted_*` 是 drop 路径诊断而非 metrics）；
+  `docs/review/runtime-safety-findings.md` #43 增「Residual closed structurally」
+  处置段（含未迁移的两个生产调用点，见下）。
+
+**架构审计：** 无 `Arc<Mutex/_RwLock/_Mutex>`、无 `DashMap`、无全局可变状态、无
+runtime 创建、无 `block_on`/`spawn_blocking`、无无界通道、无全局队列、无跨核任务
+投递。arm 时两次线程本地读（当前线程 id、`CoreHandle` 克隆）与一次 `submit`；
+owner Drop 是既有 shard-local 状态机；异线程 Drop 是一次既有有界 inbox 的
+`try_send` + 唤醒。新增的 `unrouted_readiness_arm_releases()` 是线程本地
+`Cell<u64>`（与隔离区计数同一纪律，MUST #3/#6），只由 drop 路径写、从不由数据面读。
+
+**涌现概念登记（MUST NOT #10）：** 计划内且已登记在任务卡的两件：
+`ReadinessArm`（guard 类型）与它的 drop 路由（`ReleaseRoute` +
+`ArmOwner`）。其余全部复用既有抽象：`CoreMessage::CancelIoToken`（接线，非新建）、
+`CpuIoState::cancel_and_discard`（既有唯一回收点）、`CoreHandle::post`（既有有界
+inbox）、`ResourceLedger`（零改动）。唯一需要显式登记的小件是
+`unrouted_readiness_arm_releases()` 这枚线程本地计数器——它是 MUST #9"路由失败必须
+可观测"要求的最小可测实现，写在任务卡的 emergent-concept 声明里，替代方案（全局
+原子/counter 进 metrics slot）违反 MUST #3/#6 而被否。
+
+**未完成项（记录，不掩盖）：** pilot 只交付了 seam + pins。两个既有生产调用点
+（`src/multicore.rs::arm_wakeup_poll`、`src/quic.rs` 的 POLLIN/POLLOUT arm）仍在用
+未受 guard 保护的 `submit(Op::PollAdd)` + 手工退休，因为它们不在本卡
+`allowed_files` 内。迁移它们是把 D24 类从"seam 内不可表示"推到"全仓不可表示"的
+下一步，需另开卡（改动面：`src/multicore.rs`、`src/quic.rs`）。
+
+**推翻条件：**
+
+- 若真实负载出现"arm 建在没有 `CoreHandle` 的线程上、又在异线程 drop"的合法场景
+  （目前只有兼容壳），说明需要在 arm 时预留 owner 路由（付出 QUIC 式配额原子），
+  届时以该负载的测量重开，而不是把 `unrouted_*` 当噪音调低。
+- 若统一 OwnerMailbox 落地，`CancelIoToken` 与 `retire_io_token` 合并成单通道，本
+  guard 的异线程分支改投新 inbox，但"一次 arm 一次 release、无自己的计数器"两条
+  不变量保持不变。
+- 若 io_uring 侧出现"取消 CQE 永不到达"的真实形态（内核 bug 或被丢弃的
+  AsyncCancel），guard 的"退休已请求"契约会在 quiescence 半边暴露为 `held > 0`；
+  那时的正解是把它升级成 quarantine + 显式确认，而不是弱化 `is_balanced_and_empty()`。
+- 若 multishot readiness 出现真实调用方，必须先有"一件臂 = 一个终态"的语义
+  （例如 multi-CQE 复合 guard），否则维持不暴露。
+
+## 2026-11-12 readiness guard 迁移：QUIC poller 接入，wakeup poll 与 QUIC recv 记录为非适配
+
+**选择了什么：**
+
+1. **`src/quic.rs::MinissUdpPoller` 的 POLLOUT arm 迁移到 guard。** 它是唯一同时满足
+   guard 两个前提的生产调用点：`poll_writable(self: Pin<&mut Self>)` 与
+   `Drop(&mut self)` 都持有 `&mut self`，所以线性 guard 可以放在普通字段里，不需要
+   锁；它是一次性 arm（完成即消费，下一次 `WouldBlock` 再 arm 新的），正好是
+   `ReadinessArm` 的 `Future` 形状。迁移后 poller 的 `Drop` impl 整体删除：guard 的
+   `Drop` 在 owner 线程就地 `cancel_and_discard`，在异线程把 token 交给 owner 的
+   有界 retirement lane；guard 的 `Future` 取代手写的 take-completion /
+   store-waker 对。
+2. **guard 增加 opt-in 的 reserved 路由**（`RetirementReservation` +
+   `arm_readiness_reserved`）。QUIC poller 的 admission control 在 submit 前预留一个
+   retirement 槽位，异线程 drop 因此不可能被普通 inbox 压力丢掉。迁移必须保留这条
+   语义，所以 guard 接受调用方已经持有的 reservation：owner 线程完成/就地退休时
+   就地释放，异线程 drop 时把 token 交给 reserved lane、由 owner 在终态回收后释放。
+   **默认路由不变**：`arm_readiness` 仍然只投普通有界 inbox，pilot 对"每 arm 预留
+   retirement 配额"的否决继续有效——本行没有把配额变成 guard 的默认代价，只是让
+   已经付了这笔代价的调用点把 token 所有权交给 guard。reservation 不是 ledger
+   计数器，不进入 `ResourceBalanceSnapshot`。
+3. **`src/multicore.rs::arm_wakeup_poll` 记录为非适配，不迁移。** 它的完成由事件循环
+   的 drain 消费（`process_io_completions` 识别 token 后自己
+   `recycle_unprepared_slot`），不是由 future 消费；它从不准备 cpu 侧 slot，没有
+   waker/pending task 可存。更关键的是 findings #40 的修复要求 token 在 bounded
+   reap 期间**保持安装**，让 drain 在同一轮识别并退休它；guard 的 `Drop` 会经
+   `cancel_and_discard` 提前退休，正好是 #40 移走的记账时刻。D24 的遗弃类是
+   "future owner 走了、注册还 armed"，而这个 poll 的 owner 就是 shard 事件循环，
+   也就是退休它的 drain，没有第二个 owner 可以遗弃它。代码内注释与
+   `retire_wakeup_poll`/`process_io_completions` 两端的既有注释共同固定这条理由。
+4. **`src/quic.rs::MinissUdpSocket` 的 POLLIN recv arm 记录为非适配，不迁移。**
+   quinn 的 `AsyncUdpSocket::poll_recv` 是 `&self`，socket 必须 `Send + Sync`；线性
+   guard 没有无锁的存放位置：`Mutex`/`RwLock` 会把锁放进数据面热路径（MUST NOT #1），
+   `RefCell`/`Cell` 会让 socket 失去 `Sync` 并破坏 trait。该 arm 继续用
+   `AtomicU64` token + 两处手工配对（`poll_recv` 取完成、`Drop` 退休），退休走既有
+   reserved lane。字段注释记录了这个论证。
+
+**拒绝了什么：**
+
+- 把 wakeup poll 强行塞进 guard（会改 findings #40 的记账时刻，并给一个从不准备
+  cpu slot 的注册制造 `discarded` 标记）。
+- 把 QUIC recv arm 塞进 guard（需要锁或 `unsafe impl Sync`，两者都是红线）。
+- 迁移 QUIC poller 时丢掉 reservation（异线程 drop 会退化成可失败的普通 inbox
+  `try_send`，与"preserve semantics exactly"冲突）。
+- 把 reservation 变成 `arm_readiness` 的默认路由（pilot 已否决的每 arm 原子 CAS
+  代价；默认仍是普通 inbox）。
+- 为迁移而放宽 ledger 断言、跳过 pin、或把 `unrouted_*` 当噪音。
+
+**证据：**
+
+- 新增 pin：`tests/readiness_guard_cross_thread.rs::reserved_arm_foreign_drop_uses_the_retirement_lane`
+  —— 在 owner shard 上 `RetirementReservation::reserve`（断言 lane 计数 `(0,1)`）→
+  `arm_readiness_reserved` → 把 arm 送到异线程 `disarm()`；断言路由是
+  `OwnerShardMessage`、`unrouted == 0`、ledger 恰好一次 lease/op release、owner
+  处理后 lane 计数回到 `(0,0)`，最后 `QuiescenceGuard::finish_quiescent` 全量归零。
+- 既有 pin 全绿：`tests/readiness_guard_abandon.rs` 4/4、
+  `tests/readiness_guard_cross_thread.rs` 3/3（含新 pin），macOS/kqueue
+  `--test-threads=1`。
+- `ReadinessArm` 的编译期断言从 `Send` 扩到 `Send + Sync`：QUIC poller 是
+  `Send + Sync` 的 `UdpPoller`，guard 放在普通字段里且无内部可变性，这是它能无锁
+  存放的前提。
+- ledger：guard 仍然零自有计数；reserved 路由只改变 token 交给谁，终态回收仍是
+  后端唯一释放点，所以 `released == acquired − in_flight` 不变。QUIC poller 的
+  reservation 计数（`CoreHandle::io_retirement_counts`）由新 pin 直接断言。
+- 验证：`just fast` rc=0（lib 225 通过 + 6 个 runtime_safety_models）；
+  `just check` rc=0（fmt/clippy `--all-targets -D warnings`/check/check-backends/
+  test-regular/docs-audit 全绿，含新 pin）。宿主是 macOS/kqueue，所以
+  `check-backends` 只编译 kqueue 腿；非 macOS 的 QUIC poller 分支用临时 cfg 交换
+  在宿主上单独 `cargo check --lib` 通过（rc=0），Linux/io_uring 的运行时腿未在本机
+  执行——这是宿主限制，不是跳过。
+
+**推翻条件：**
+
+- 若统一 OwnerMailbox 落地，`CancelIoToken` 与 `retire_io_token` 合并成单通道，
+  `RetirementReservation` 可以退化成该通道的预留句柄，但"默认路由不付配额原子、
+  只有已预留的调用点走 reserved 路由"这条区分必须保留。
+- 若 quinn 的 `AsyncUdpSocket` 改成 `&mut self`（或提供可持有线性 guard 的 poller
+  形状），QUIC recv arm 应迁移到 guard，并删除 `recv_token` 的原子配对。
+- 若 findings #40 的 drain 识别被重构掉（例如 wakeup poll 不再需要保持安装），
+  wakeup poll 可以重新评估 guard 形状；在那之前不迁移。
+
+## 2026-11-12 findings #67 的 metrics fold flake：修的是"精确值读在哪个发布之后"，不是超时也不是计数器
+
+**选择了什么：** `tests/metrics_aggregation.rs` 里"按精确 per-shard 值断言"的读点
+全部搬到**能证明包含这批流量的发布**之后——即 `shutdown_with_timeout` + `join`
+之后的**退出发布**（worker 在 `core.run()` 返回后无条件 `publish_metrics()`，不经
+rate limit；`CoreExitGuard` 在闭包返回时才 Release 置 `core_exited`，`join` 又是线程
+句柄 join，所以这是一条硬 happens-before）。ack 之后的那次活体 scrape 降级为
+"任意一轮都成立"的断言：`cores`/`core_id`/`consecutive_failures`、38 个 descriptor
+的"合并值 = 同一次视图的 shard 折叠"，以及"这一轮永不超过流量"
+（`spawned <= TASKS`）与"live 轮是 final 的前缀"。同一读法的
+`concurrent_scrapes_during_worker_activity_stay_consistent` 收敛断言一并搬到 join
+之后（quiesce ≠ published）。按 MUST NOT #9 留驻确定性单跑探针
+`findings67_mid_turn_receipt_does_not_imply_publication`：1 shard、1 任务，
+任务在自己的 poll 里发回执后用 `tests/common/probe.rs::busy_spin_poll` **按 10 ms
+切片对 gate 反复冻结**（gate 驱动而非固定时长，否则断言重新依赖读端耗时即又负载
+敏感），测试在"回执到手但该轮未结束"时读 slot 断言 `spawned{shard="0"} == 0`，
+release+join 后断言精确为 1——把"发布迟到"与"增量丢失"在一次单跑里分开。
+
+**拒绝了什么：** (a) 抬 `metrics_refresh` 的 timeout / 加 sleep / 轮询等发布追上
+——`metrics_refresh` 早已忽略 timeout，等待只会把确定性换成猜测；(b) 跳过、`#[ignore]`
+或用 `--test-threads=1` 掩盖；(c) "多跑几次绿就算过"；(d) 在测试里等到"值等于期望"
+——那是把断言当条件，永远绿或永远等；(e) 给 fold 测试加 #63 式两阶段探针来保住
+**活体精确值**——探针自身会多加 1 个 spawn 且它那一轮的发布是否落地不可判定
+（歧义与原来同级，只是窗口更小），不如用语义上本来就确定的"退出发布"；(f) 改
+`src/`（`CoreMetricsSlot` 暴露发布代际、或 `metrics_refresh` 等一代发布）——本卡的
+失败不是承诺缺失，而是测试对"turn 边界发布"的误读，优先在测试层消除；代际读是
+可选增强，另开卡；(g) 新造第二套"冻结 shard"原语——改用既有 `busy_spin_poll`。
+
+**证据：** 机制为**发布是 turn 边界事件**：`drain_inbox` 的 `StartTask` 分支在 poll
+之前就 `tasks_spawned += 1`，同一轮 `tick_tasks` 里 poll 到任务、ack 就在此刻发出，
+而计数器进 slot 只在该轮结束的 `publish_metrics_if_due`。诊断实验（4 个计数任务后
+追加"入轮自报 + 持轮"任务，FIFO inbox + FIFO ready 队列 ⇒ 同轮排在它们之后）单跑
+1/1、4 个 hog 下 15/15 逐字复现原签名：
+`MID-TURN (all 9 acks in hand): spawned0=Some(5) spawned1=Some(0)` →
+`FINAL: spawned0=Some(5) spawned1=Some(5) completed=Some(10)`，即 :152 通过、
+:153 `left: 0, right: 4`。用**未修复的读法**重复 150 轮（每轮新建 2-shard runtime、
+9 个 tiny task）：空闲机 shard 0 失手 1、shard 1 失手 2~5；6 个 hog 下 1~3 / 1~3，
+失手值全部是 `0`（偶见 `1`）——约 0.7%–3%/shard/轮，与"全量偶发两次、单独 12/12 绿"
+吻合（0.98^12≈0.79），且排除 (c)"丢增量"（丢增量会是确定性偏差且不自愈）。
+变异自检：(i) 中途断言改成"读到新值"⇒ 0.02 s `FAILED`（`left: Some(0)`）；
+(ii) 删冻结循环 ⇒ 6 个 hog 下 9/10 `FAILED`（冻结正是确定性来源）；
+(iii) 断言 panic 不再把 shard 留 10 s 自旋（读→release→断言顺序）。验证：
+`cargo test --test metrics_aggregation` 默认与 `--test-threads=1` 各 10 次全绿，
+6 个 hog 下默认 10/10、serial 10/10（合计 40/40 次整套运行 0 失败），8 个 hog
+（8 核 1:1 超订）serial 8/8，pin 单独 hog 下 20/20。
+
+**架构审计：** 纯测试层改动，`src/` 一行未动。无共享可变状态、无锁、无"每请求"原子
+计数器（测试 release gate 为 `Arc<AtomicBool>`，既有同形用法）、无生产路径 runtime
+创建、无热路径阻塞调用、无无界/全局队列、无跨核任务投递。冻结复用
+`tests/common/probe.rs::busy_spin_poll`。涌现概念登记（MUST NOT #10）：**无新增
+生产类型/通道/哨兵常量**；测试层新增 `assert_merged_total_is_the_shard_fold`（把原本
+内联的折叠断言提成 helper 供三处共用）与"gate 驱动的切片冻结"这一既有原语的用法。
+已知缺口：`tests/common/probe.rs` 的模块文档仍只列三个消费方二进制（本文件是第四个），
+该文件不在本卡 `allowed_files`，留给拥有 `tests/common/**` 的卡片补一行。
+
+**推翻条件：** 若发布改成逐计数 mid-turn 写，pin 的 `Some(0)` 会**故意**失败——那要
+先把原子写带回请求路径的代价（MUST #6）重新裁定，不得放宽断言；若 worker 退出路径
+不再无条件发布，`final_publication_fires_regardless_of_the_publication_interval` 会先
+失败，正确响应是恢复无条件发布，而不是把精确断言挪回活体读；若有人把精确断言又挪回
+ack 之后，这条 pin **不会**失败（竞态 fix 无法被"删掉就红"钉住），约束靠 findings
+#67 修复记录与模块文档的规则条目，更强形态需 `CoreMetricsSlot` 暴露发布代际（`src/`
+语义变更，另开卡）；若 ready 队列改成跨轮延迟调度，"drain 与 poll 同轮"前提失效，
+pin 需按新机制重写。
