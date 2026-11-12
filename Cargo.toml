@@ -114,6 +114,7 @@ quinn = { version = "0.11", features = ["runtime-tokio"] }
 compio-quic = "0.8.2"
 compio-runtime = { version = "0.12", features = ["time"] }
 compio-driver = { version = "0.12", default-features = false, features = ["io-uring"] }
+stateright = "0.31.0"
 
 [[example]]
 name = "hello_world"
@@ -170,6 +171,9 @@ default = []
 debug = []  # Tracing spans, backtraces
 tls = []
 signal = ["dep:signal-hook"]
+# Tier 3 protocol model checking (tests/stateright_models.rs). Off by default:
+# exhaustive BFS is seconds-to-minutes and must never enter `just fast`.
+stateright-models = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7" }

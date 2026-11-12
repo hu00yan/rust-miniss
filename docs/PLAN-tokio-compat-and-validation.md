@@ -97,7 +97,7 @@
 - 批次 2（委托）：`tasks/live-balance-invariants.yaml` — 流水线修复 1+2。
 - 批次 3（委托，分期）：`tasks/tokio-compat-surface.yaml` — `tokio::sync`
   shard-local 原语先行，再做 `miniss::tokio` 门面与 tonic client 腿。
-- 批次 4：stateright 协议模型（lease + shutdown），人工主导。
+- 批次 4（本线程已完成）：stateright 协议模型（lease + shutdown），人工主导。
 - 批次 5：tasks/readiness-typestate-pilot.yaml — readiness arm RAII guard 试点。
 - 批次 6：控制面 spawn_blocking 阻塞池（任务卡待立）。
 
@@ -255,3 +255,19 @@ tonic::client::Grpc<MinissGrpcTransport>            (src/grpc.rs)
   该二进制按字母序在 `tokio_io_native` 之前运行）。按 MUST NOT #9 需要归属
   批次写确定性单跑探针（候选方向：SPMR 槽位在任务 ack 与 exporter 读取之间的
   发布可见性，参见 findings #63），不得以「重跑通过」结案。
+
+
+## 批次 4 进度（stateright 协议模型）：**已交付**
+
+- `tests/stateright_models.rs`（`stateright-models` feature，默认不编译；
+  `just model-check` = `cargo test --test stateright_models --features
+  stateright-models --release -- --test-threads=1`，Tier 3，不进 `just fast`）。
+- 两个协议模型：`LeaseModel`（lease.rs + readiness.rs 的四条不变量 + MUST #9
+  跨线程放弃路由；设计开关 `tag_terminal` / `confirm_before_release` /
+  `route_on_foreign_drop` / `count_route_failure`）与 `ShutdownModel`
+  （finding #50 协议层：join 不得与在途 abandon 竞速；`join_flushes_routes` /
+  `foreign_drop_routes`）。
+- 设计配置 GREEN：lease 29 unique states / depth 9；shutdown 9 / depth 5。
+  变异矩阵全部按名抓住：tag→I3、confirm→I2、count→I5、route→I4、
+  join→S1、foreign_drop→S1。`just fast` rc=0（模型不在默认构建内）。
+- 决策与推翻条件：`docs/DECISION_LOG.md` 2026-11-12 批次 4 条目。
