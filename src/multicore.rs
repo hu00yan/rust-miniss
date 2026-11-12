@@ -484,12 +484,36 @@ pub enum CoreMessage {
     /// owner-routing shape as `CancelIoToken`). Failure to route leaks the
     /// entry until it naturally fires (findings #50).
     CancelTimer { id: crate::timer::TimerId },
+    /// Run a bounded, owner-affine release on the shard that owns it.
+    ///
+    /// The generic form of the two typed routes above, for shard-affine
+    /// obligations that have **no token identity**: a shard-local registry slot
+    /// (for example the `ShardLocal` concurrency permit of
+    /// `crate::grpc::ShardConcurrencyLimit`, findings #68) whose release must
+    /// execute on the owning shard because the state lives in that shard's
+    /// thread-local registry. `CancelIoToken` names backend state and
+    /// `CancelTimer` names a wheel entry, so neither can express it.
+    ///
+    /// Contract, identical to `StartTask`: the recipe is `Send`, it is built
+    /// and run **only** on the owner (never shipped as a future across cores),
+    /// delivery is `try_send` (bounded: a full or disconnected inbox is
+    /// reported to the sender, never blocked on), and a panicking recipe is
+    /// isolated on the owner instead of killing the shard. Senders must record
+    /// the failure loudly (AGENTS.md MUST #9: a swallowed cleanup failure is a
+    /// lifecycle defect, silence is not allowed).
+    OwnerRelease { release: OwnerReleaseRecipe },
 }
 
 /// A construction recipe: called once on the owning shard, it builds the
 /// task's future there. `Send` applies to the recipe only — the produced
 /// future stays shard-local.
 pub type TaskRecipe = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
+
+/// An owner-affine release recipe: run once on the owning shard's message turn.
+///
+/// Like [`TaskRecipe`], only the recipe crosses threads; whatever shard-local
+/// state it captures stays inside the shard's registry.
+pub type OwnerReleaseRecipe = Box<dyn FnOnce() + Send>;
 
 /// Builds the cross-thread cancel route installed on a worker's TLS.
 ///
@@ -522,6 +546,7 @@ impl std::fmt::Debug for CoreMessage {
                 .field("token", token)
                 .finish(),
             Self::CancelTimer { id } => f.debug_struct("CancelTimer").field("id", id).finish(),
+            Self::OwnerRelease { .. } => f.debug_struct("OwnerRelease").finish(),
         }
     }
 }
@@ -2115,6 +2140,22 @@ impl CpuCore {
                     crate::cpu::cancel_timer_waker(id);
                     processed += 1;
                 }
+                Ok(CoreMessage::OwnerRelease { release }) => {
+                    // We are the owner the poster recorded before sending, so
+                    // the recipe's captured shard-local handles resolve here.
+                    // Panic isolation matches the `StartTask` recipe path: a
+                    // broken release must not take the shard down.
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(release))
+                    {
+                        tracing::error!(
+                            core = self.id,
+                            "owner-affine release panicked on the owning shard"
+                        );
+                        drop(payload);
+                    }
+                    processed += 1;
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
             }
@@ -2415,6 +2456,27 @@ enum RuntimeState {
     Running = 1,
     ShuttingDown = 2,
     Terminated = 3,
+}
+
+/// What a shutdown that was given a graceful window actually achieved.
+///
+/// Returned by [`MultiCoreRuntime::begin_shutdown_with_timeout`]. It exists
+/// because the plain `Result<()>` of
+/// [`MultiCoreRuntime::shutdown_with_timeout`] cannot distinguish "the workers
+/// exited" from "the window expired and I stopped waiting" — the ambiguity that
+/// made a clean restart look like a leaked worker (findings UX-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// Every worker had already exited when the graceful window was evaluated.
+    ///
+    /// The workers' own thread teardown still needs
+    /// [`MultiCoreRuntime::join`] to be collected, exactly as before.
+    AllWorkersExited,
+    /// The graceful window expired with workers still running: the force flag was
+    /// set, every worker was woken, and this call returned **without** waiting for
+    /// them to exit. `join`/`join_with_timeout` is where the caller learns whether
+    /// they did.
+    Escalated,
 }
 
 /// Control-plane shutdown lifecycle. Workers never mutate this value; the
@@ -3193,14 +3255,28 @@ impl MultiCoreRuntime {
         Ok(())
     }
 
-    /// Initiate graceful shutdown and escalate after `timeout`.
+    /// Initiate graceful shutdown and escalate after `timeout`, reporting which
+    /// of the two happened.
     ///
-    /// The graceful phase stops admission and lets workers drain queued work.
-    /// If a permanently pending task or I/O prevents that, the control plane
-    /// sets an owner-local force flag and wakes every worker.  Workers then
-    /// drop their remaining futures and driver on their own thread; callers
-    /// must still call [`MultiCoreRuntime::join`] to collect worker results.
-    pub fn shutdown_with_timeout(&self, timeout: Duration) -> Result<()> {
+    /// This is the truthful form of [`MultiCoreRuntime::shutdown_with_timeout`]
+    /// (findings UX-1): the window bounds the **graceful phase**, so an
+    /// `Ok(ShutdownOutcome::Escalated)` answer means "the window elapsed, the
+    /// force flag was set and every worker was woken — and this call is returning
+    /// with those workers still running".
+    ///
+    /// Both outcomes leave the workers' thread teardown to their own thread;
+    /// [`MultiCoreRuntime::join`] /
+    /// [`join_with_timeout`](MultiCoreRuntime::join_with_timeout) is still how a
+    /// caller collects worker results.
+    ///
+    /// # Semantics mapping (AGENTS.md MUST #10)
+    ///
+    /// | promise | miniss semantics | blocking / wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | the graceful window is bounded by the caller's budget | the loop samples the per-core exit flags at most until `deadline`, then escalates | never waits longer than the window (plus one sampling tick) | `chaos_harness_tcp::tcp_runtime_shutdown_during_pending_read_is_bounded_and_quiescent` |
+    /// | a drain that finishes inside the window reports it | `AllWorkersExited` is returned only when every per-core exit flag was already set | no extra wait: the last sampling tick returns immediately | `chaos_harness_tcp::shutdown_with_timeout_reports_escalation_instead_of_ok` |
+    /// | an expired window reports escalation, never a silent success | `Escalated` after the force flag is set and every worker woken | returns immediately after escalating (it does not wait for the exits it just forced) | `chaos_harness_tcp::shutdown_with_timeout_reports_escalation_instead_of_ok` |
+    pub fn begin_shutdown_with_timeout(&self, timeout: Duration) -> Result<ShutdownOutcome> {
         self.shutdown()?;
         self.shutdown_phase
             .store(ShutdownPhase::DrainingIo as u8, Ordering::Release);
@@ -3211,7 +3287,7 @@ impl MultiCoreRuntime {
                 .iter()
                 .all(|flag| flag.load(Ordering::Acquire))
             {
-                return Ok(());
+                return Ok(ShutdownOutcome::AllWorkersExited);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -3222,10 +3298,31 @@ impl MultiCoreRuntime {
                 for core_id in 0..self.num_cores {
                     self.notify_core(core_id);
                 }
-                return Ok(());
+                return Ok(ShutdownOutcome::Escalated);
             }
             thread::sleep((deadline - now).min(Duration::from_millis(1)));
         }
+    }
+
+    /// Initiate graceful shutdown and escalate after `timeout`.
+    ///
+    /// # What `Ok` means here (findings UX-1)
+    ///
+    /// `Ok` means the shutdown was **signalled**: the graceful phase was given
+    /// `timeout` and, if it expired, escalation was performed. It does **not**
+    /// mean "every worker exited within this window" — the enum-returning
+    /// [`begin_shutdown_with_timeout`](Self::begin_shutdown_with_timeout) reports
+    /// that distinction, and
+    /// [`join`](MultiCoreRuntime::join) /
+    /// [`join_with_timeout`](MultiCoreRuntime::join_with_timeout) are how a caller
+    /// collects the exits.
+    ///
+    /// The signature is kept (rather than returning the outcome here) because 100+
+    /// call sites depend on it, several of them deliberately on the
+    /// graceful-window contract; a caller that needs to act on escalation uses
+    /// `begin_shutdown_with_timeout`.
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> Result<()> {
+        self.begin_shutdown_with_timeout(timeout).map(|_| ())
     }
 
     /// Assemble a metrics view from the per-shard publication slots, inline on

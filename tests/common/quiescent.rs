@@ -20,7 +20,12 @@ const FD_TOLERANCE: usize = 2;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SETTLE_WINDOW: Duration = Duration::from_secs(2);
 
-fn open_fd_count() -> usize {
+/// Process-wide open descriptor count.
+///
+/// `pub` for the chaos harness (`tests/common/chaos.rs`), whose churn scenarios
+/// sample descriptor growth *while* a runtime is alive; the end-state oracle is
+/// still the termination snapshot asserted below.
+pub fn open_fd_count() -> usize {
     #[cfg(target_os = "linux")]
     let dir = "/proc/self/fd";
     #[cfg(not(target_os = "linux"))]

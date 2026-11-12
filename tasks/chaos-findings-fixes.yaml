@@ -1,0 +1,212 @@
+id: chaos-findings-fixes
+title: Fix the three production defects + one UX defect the chaos harness found (#68/#69/#70, UX-1)
+status: active
+baseline: main
+
+# Why this card exists
+# `tasks/chaos-harness.yaml` froze `src/` and only recorded what the hostile
+# user-space suite found. This card is the follow-up that unfreezes exactly the
+# three production seams + one naming/semantics defect those recordings name:
+#
+#   #68 ShardConcurrencyLimit permit dropped on a foreign thread silently skips
+#       its release (S6 residue, AGENTS.md MUST #9 violation).
+#   #69 MinissGrpcTransport::connect reports Ok before the HTTP/2 handshake is
+#       real, and the connection task's hyper error is thrown away
+#       (`let _ = connection.await`). UX-2 is the same defect seen by a user.
+#   #70 No server-side handshake/idle deadline for unfinished h2 handshakes.
+#   UX-1 MultiCoreRuntime::shutdown_with_timeout returns Ok while workers are
+#       still alive (the name and the Ok both lie).
+#
+# Each fix carries a named pin (AGENTS.md MUST #10) whose oracle states the
+# post-fix promise, and the existing witness pins flip instead of disappearing
+# (MUST NOT #9: they are mechanism probes, not assertions of convenience).
+
+fixes:
+  finding_68:
+    mechanism: >
+      `ShardConcurrencyLimit::drop` / `ShardConcurrencyGuard::drop` released the
+      shard-local slot only when `ShardLocal::is_local()`. A permit-holding
+      handle dropped on another thread leaked the slot permanently and silently.
+    fix: >
+      Route the release to the owning shard, the same shape as
+      `crate::io::readiness::ArmOwner`: capture the owner (thread id + the
+      shard's `CoreHandle`) when the permit is taken; in-place release on the
+      owner thread, bounded `CoreMessage::OwnerRelease` post otherwise, and a
+      loud `unrouted_shard_permit_releases()` counter + `tracing::error!` when
+      no route exists (never silent). The owner-side count of routed releases
+      is observable (`routed_releases()`), so the pin can assert both halves.
+    pin: chaos_harness_grpc::grpc_foreign_thread_permit_drop_witness (flipped)
+    pin_promise: foreign-thread permit drop is released on the owner shard (current() == 0) and accounted as a routed release
+
+  finding_69:
+    mechanism: >
+      hyper's h2 client `handshake` returns after flushing *our* preface, so
+      "handshake succeeded" really meant "TCP connected"; the peer's mandatory
+      SETTINGS frame was never observed, and the connection task's hyper error
+      was dropped by `let _ = connection.await`.
+    fix: >
+      Observe the peer's mandatory first frame on the byte stream handed to the
+      h2 state machine (`crate::hyper_rt::gate_http2_handshake`), and make
+      `connect_with_timeout` await that verdict inside the caller's bound, so
+      `Ok` means "TCP + HTTP/2 handshake completed". A non-h2 peer now fails at
+      connect with `MinissGrpcClientError::Handshake { addr, cause }`. The
+      connection driver's error is logged with the peer address instead of being
+      discarded.
+    pin: chaos_harness_grpc::grpc_client_connect_rejects_a_non_h2_peer_with_addr_and_cause
+    pin_promise: a garbage/non-h2 peer fails at connect (typed error naming the address and the cause), never as a later `Cancelled`
+
+  finding_70:
+    mechanism: >
+      keep-alive only applies after the handshake; an accepted connection that
+      stops mid-preface had no deadline, so its task and descriptor lived
+      forever (capacity/cost defect, findings #70).
+    fix: >
+      The same preface gate gives the server side a handshake-completion
+      signal; the accept task now selects on a bounded
+      `DEFAULT_HTTP2_HANDSHAKE_DEADLINE` that only fires while the handshake is
+      unfinished and closes (drops) the connection, logging the eviction.
+    pin: chaos_harness_http::http_slow_loris_partial_preface_is_bounded (flipped)
+    pin_promise: 16 mid-handshake loris connections are evicted by the deadline, and a healthy GET is unaffected
+
+  ux_1:
+    mechanism: >
+      `shutdown_with_timeout`'s window is the *graceful phase's* budget; on
+      expiry it escalates, returns Ok immediately, and the workers are still
+      running. The name and the Ok read as "the runtime shut down within this
+      window".
+    fix: >
+      Add `MultiCoreRuntime::begin_shutdown_with_timeout` returning
+      `ShutdownOutcome::{AllWorkersExited, Escalated}` — the truthful result.
+      `shutdown_with_timeout` keeps its behavior (124 call sites, several of
+      them deliberately using the graceful-window contract) but its doc now
+      states that `Ok` means "the shutdown was signalled / the window elapsed",
+      never "every worker exited".
+    pin: chaos_harness_tcp::shutdown_with_timeout_reports_escalation_instead_of_ok
+    pin_promise: escalation is reported as `Escalated`, and a drain that completes inside the window reports `AllWorkersExited` (both halves)
+
+# allowed_files: the brief's list, plus two entries this card must justify
+allowed_files:
+  - tasks/chaos-findings-fixes.yaml
+  - src/grpc.rs
+  - src/hyper_rt.rs
+  - src/lib.rs
+  - src/multicore.rs
+  - tests/chaos_harness_grpc.rs
+  - tests/chaos_harness_http.rs
+  - tests/chaos_harness_tcp.rs
+  - tests/tonic_grpc_client.rs
+  - tests/common/chaos.rs
+  - tests/common/chaos_h2.rs
+  - tests/common/quiescent.rs
+  - docs/review/runtime-safety-findings.md
+  - docs/review/ux-findings.md
+  - docs/DECISION_LOG.md
+  - tasks/chaos-harness.yaml
+
+# allowed_files deviations from the brief, with the reason (reviewed, not hidden)
+deviation_notes:
+  - file: src/multicore.rs
+    brief_clause: "only if shutdown semantics live there"
+    reason: >
+      Two edits, both lifecycle semantics in that file: (a) UX-1's
+      `ShutdownOutcome` + `begin_shutdown_with_timeout` live next to
+      `shutdown_with_timeout`; (b) #68's owner route needs one bounded
+      `CoreMessage` variant. The inbox enum *is* the owner channel; a
+      shard-local registry slot cannot be released by any of the existing typed
+      variants (`CancelIoToken` names backend state, `CancelTimer` names a wheel
+      entry), and inventing a second, parallel channel for one release would be
+      exactly the "parallel half-built system" MUST NOT #10 forbids.
+  - file: src/lib.rs
+    brief_clause: not listed
+    reason: >
+      One line: re-export `ShutdownOutcome` next to the already-exported
+      `ShutdownPhase`, so the new outcome type is reachable from the crate root
+      like the rest of the shutdown vocabulary. No logic, no new surface beyond
+      the type UX-1 requires.
+  - file: tests/common/chaos_h2.rs
+    brief_clause: not listed
+    reason: >
+      One added helper, `H2Wire::peer_closed(bound)`. `next_frame` deliberately
+      collapses "the peer closed" and "nothing arrived yet" into `Ok(None)`,
+      which is right for protocol scenarios but makes the #70 pin unwritable:
+      "the server evicted me" and "the server is still holding me" are exactly
+      the two answers that oracle must separate. No existing behaviour changed.
+  - file: src/hyper_rt.rs
+    brief_clause: allowed (handshake deadline home)
+    reason: >
+      #69 and #70 are the same missing signal — "has the peer completed the
+      HTTP/2 handshake?" — so one seam in the Hyper adapter owns both: the
+      preface gate plus the bounded deadline helper.
+
+# Architecture audit (AGENTS.md MUST #8)
+architecture_audit:
+  shared_state_added: none
+  locks_added: none
+  atomics_added: none (permit counters are shard-local `Cell`s; the unrouted
+    counter is a thread-local `Cell`, same shape as
+    `unrouted_readiness_arm_releases`)
+  runtime_creation: none
+  blocking_calls: none (the deadline is the miniss timer wheel; the release
+    route is a bounded `try_send`)
+  cross_core_traffic: >
+    one bounded `CoreMessage::OwnerRelease` post per *foreign-thread permit
+    drop* (a cleanup path, never the request hot path). The hot path
+    (`poll_ready` / `call` / drop-on-owner) is unchanged: one thread-local
+    registry access, no atomics, no message.
+  hot_path_change: >
+    The preface gate adds one wrapper per connection. Before the verdict it
+    copies the peer's first <= 33 bytes through a small buffer; after the
+    verdict it is a straight delegation to the stream's existing read/write, so
+    the steady-state request path is byte-identical (no extra copy).
+
+# Emergent-concept registration (MUST NOT #10)
+emergent_concepts:
+  - name: CoreMessage::OwnerRelease { release }
+    necessity: >
+      The generic form of the two existing typed owner routes. #68's obligation
+      is shard-local registry state with no token identity, so neither
+      `CancelIoToken` nor `CancelTimer` can express it. The recipe is `Send` and
+      runs on the owner's message turn (the same contract `StartTask` states:
+      "send the construction recipe, never the future"), it is bounded (one
+      message per foreign drop, `try_send` reports full/disconnected), and it is
+      the first consumer of the "unified affine-release" direction recorded in
+      DECISION_LOG 2026-11-07 instead of a second parallel channel.
+  - name: HandshakeGate / GatedStream / HandshakeRole / HandshakeRejected (src/hyper_rt.rs)
+    necessity: >
+      hyper's h2 client `SendRequest::poll_ready` is a closed-channel check, not
+      a handshake signal, and hyper exposes no server-side "handshake complete"
+      hook; the only place the peer's mandatory first frame is observable is the
+      byte stream handed to the h2 state machine. One small seam (role-tagged
+      first-frame validation + a wake-up verdict) is what turns both #69 and #70
+      into pinnable promises. It holds shard-local `Rc` state only.
+  - name: ShutdownOutcome / begin_shutdown_with_timeout (src/multicore.rs)
+    necessity: >
+      UX-1's "the name and the result lie" cannot be fixed by documentation
+      alone, and changing `shutdown_with_timeout`'s return type would break 124
+      call sites, several of which intentionally use the graceful-window
+      contract. A distinct outcome on a distinctly named method is the smallest
+      honest fix.
+  - name: routed_releases() / unrouted_shard_permit_releases() (src/grpc.rs)
+    necessity: >
+      MUST #9 requires the release route to be observable. Two counters, both
+      shard/thread-local, mirror the readiness arm's existing pair
+      (`ReleaseRoute` + `unrouted_readiness_arm_releases`) rather than inventing
+      a new accounting vocabulary.
+
+# Recorded remainder (honest scope)
+scope_gaps:
+  - >
+    `examples/http_hyper_h2_echo.rs` still calls `serve_connection` directly and
+    therefore still has no handshake deadline. The production path
+    (`MinissGrpcServer`) and the chaos harness copy use the bounded helper; the
+    example needs the same one-line call, which is outside this card's
+    `allowed_files` (recorded in `runtime-safety-findings.md` #70).
+  - >
+    The server-side eviction is not yet a metrics slot: the observability is a
+    `tracing::warn!` plus the socket-level evidence the pin asserts. Turning it
+    into a per-shard counter belongs with the metrics-slot work, not here.
+
+validation:
+  - just fast
+  - just chaos
+  - just check

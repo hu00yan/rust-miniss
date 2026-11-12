@@ -1307,3 +1307,147 @@ metrics_aggregation -- -D warnings` 当前被同一个 agent 未收口的
   那属于 `src/` 语义变更，需另开卡。
 - 若探针里"drain 与 poll 同一轮"的前提变了（例如 ready 队列改成跨轮延迟调度），
   第一段断言会失败；届时机制变成"ack 也可能在更晚一轮"，该 pin 需按新机制重写。
+
+### #68 用户层复现：shard-affine 并发许可的跨线程 drop 仍静默跳过（S6 witness，2026-11-12）
+
+**机制。** `ShardConcurrencyLimit::drop`（`src/grpc.rs:1796`）只在
+`self.state.is_local()` 时释放持有的许可；`ShardConcurrencyGuard::drop` 同理。
+`ShardLocal` 句柄是 `Send`，所以"在 shard 上取到许可 → 把 service 句柄搬到别的
+线程 drop"是**能编译、能运行、且完全静默**的用户层误用：许可永久占用，
+`current()` 停在 1，fragment 的 ledger / 计数 / 日志里没有任何记录（MUST #9 的
+"routing failure must be observable" 尚未满足）。
+
+这与 MUST #9 的 2026-11-07 增量所指的 S6 是同一个缺陷；本卡的价值是把它从
+"账本层观察"推进到**用户层可复现的单次确定性探针**，并给出可执行的修复信号。
+
+**证据（单次运行，确定性，无重试）。** `tests/chaos_harness_grpc.rs::
+grpc_foreign_thread_permit_drop_witness`：
+
+```text
+[chaos-witness] foreign-thread permit drop: current() == 1
+         (expected 0 on a correct affine release; no ledger/counter/log records the skip)
+```
+
+探针用公开 API（`ShardConcurrencyLimitLayer::new(1)` + `poll_ready` 取到唯一
+许可 + 把 `ShardConcurrencyLimit<NullService>` 送到测试线程 drop），因此它证明
+的是**用户可达**的路径，不是内部私有的形状。
+
+**处置（2026-11-12 已修复，`tasks/chaos-findings-fixes.yaml`）。** 许可的释放
+现在走 owner 路由，形状与 `crate::io::readiness::ArmOwner` 一致：取许可时捕获
+owner（线程 id + 该 shard 的 `CoreHandle`），drop 时三选一——
+
+| drop 发生在 | 路由 | 记账 |
+|---|---|---|
+| 取许可的 shard | 就地 `release_state_permit` | `current()` 减一 |
+| 其他线程，已捕获 shard | 有界 `CoreMessage::OwnerRelease`（新增变体：`Send` 的释放配方，只在 owner 消息轮执行） | owner 侧 `routed_releases()` 加一 |
+| 其他线程，无 shard 句柄 | `unrouted_shard_permit_releases()` 计数 + `tracing::error!`，槽位留在 owner | owner 的 `current()` 保持高位（下一次 `poll_ready` 永远不 Ready） |
+
+witness pin **翻转而非删除**：`grpc_foreign_thread_permit_drop_witness` 现在断言
+`current() == 0` **且** `routed_releases() == 1` **且** unrouted 计数不动，即
+"释放发生了"与"它走了跨线程路由"两半都被钉住。变异证据：把 owner 路由改成永不
+投递，该 pin 报 `left: 1, right: 0`（失败，不挂死）。
+
+**遗留（本卡未覆盖，登记为后续项）：** 同一个 Drop 的第二个后果仍在——`Layer`
+句柄本身在同一 shard 上 drop 时不会把 `ShardLimitState` 从线程本地注册表移除
+（注册表只在线程退出时清空），即 S6 的"只增不删"一半。它不泄漏许可（计数已归零），
+只让注册表随"每 shard 创建的 limiter 数量"增长；修它需要给 `ShardLocal` 一个
+owner 侧回收路径（`OwnerRelease` 已经提供了通道，缺的是"何时可以回收"的判定），
+属独立卡。
+
+### #69 gRPC 客户端 `connect` 不验证 h2 握手，且连接任务的 hyper 错误被丢弃（2026-11-12）
+
+**机制。** `MinissGrpcTransport::connect_with_timeout` 的文档承诺是
+"bounding the whole establish (TCP connect + HTTP/2 handshake)"
+（`src/grpc.rs:729-731`），但 `hyper::client::conn::http2::handshake(..)` 在
+**对端 SETTINGS 到达之前**就返回 `SendRequest`，所以"握手成功"实际只等于
+"TCP 连上了"。随后连接任务用 `let _ = connection.await;`（`src/grpc.rs:758`）
+**丢弃**了 hyper 的真实错误（"peer sent an invalid HTTP/2 preface" 一类），
+用户既看不到原因，也看不到对端地址。
+
+现有 pin `connect_is_bounded_by_the_caller_timeout`
+（`tests/tonic_grpc_client.rs`）只覆盖了 TCP 半程（黑洞地址），因此这条语义
+承诺的"握手"半程从未被钉住——正是 MUST #10 描述的"承诺部分未被 pin"。
+
+**证据（`tests/chaos_harness_grpc.rs::grpc_client_errors_are_typed_and_bounded`，
+对端接受 TCP 后回 `NOT-HTTP/2\r\n\r\nthis is not a protocol\r\n`）：**
+
+```text
+[chaos-ux] garbage peer: connect -> None,
+           first RPC -> Some("status The operation was cancelled: operation was canceled")
+```
+
+即：`connect` 返回 `Ok`；第一次 RPC 才失败，`Code::Cancelled`（不是
+`Unavailable`），消息是 tonic `Code` 的显示串 + h2 的 `"operation was canceled"`
+拼在一起，没有对端地址、没有"对端不是 h2"这条事实、底下的 hyper 错误无处可查。
+两个失败分段都由 caller 的 `timeout` 兜住，所以不会挂死——这是可观测性/UX 缺陷，
+不是 hang。
+
+**处置（2026-11-12 已修复，`tasks/chaos-findings-fixes.yaml`）。** 选了"真的等
+一次 SETTINGS 交换"而不是缩小文档承诺，因为 hyper 的公开 API 里**没有**握手完成
+信号（`SendRequest::poll_ready` 只是"通道是否关闭"的检查，服务端 `Connection`
+也没有钩子），而唯一能观测对端首帧的位置就是交给 h2 状态机的字节流——既然能观测，
+就兑现承诺。
+
+机制：`src/hyper_rt.rs` 的 preface gate（`gate_http2_handshake`）把字节流包一层，
+校验对端**必须首发的帧**（客户端角色：SETTINGS 帧头 9 字节；服务端角色：24 字节
+client preface + SETTINGS 帧头），判定经 `HandshakeGate` 发布；`connect_with_timeout`
+在 caller 的 timeout 内 await 该判定，所以 `Ok` = "TCP + HTTP/2 握手完成"。
+非 h2 对端现在在 connect 处失败为
+`MinissGrpcClientError::Handshake { addr, cause }`（地址 + 具体原因，例如
+`peer's first frame is type 0x2d, expected SETTINGS (0x04)`），不再是第一次 RPC 的
+裸 `Cancelled`。连接驱动任务的 hyper 错误不再被 `let _ =` 丢弃，改为带对端地址的
+`tracing::warn!`。
+
+pin（MUST #10）：`tests/tonic_grpc_client.rs::
+connect_to_a_non_h2_peer_fails_at_connect_with_the_address`（Tier 2 常规套件，
+两种非 h2 对端：HTTP/1.1 应答、以及"首帧是合法 h2 帧但不是 SETTINGS"），
+chaos 侧的 `grpc_client_errors_are_typed_and_bounded` 同步翻转为断言同一真相。
+变异证据：删掉 `handshake.completed().await`，pin 报
+"connect returned Ok for a peer that never spoke HTTP/2"。
+
+**代价（记录，不隐藏）：** 每次 connect 多等一个 RTT（对端 SETTINGS 到达），
+且每连接多一次 ≤33 字节的缓冲拷贝；判定后是纯委托，请求热路径不变。
+
+### #70 HTTP/2 服务端没有握手/空闲截止时间（2026-11-12）
+
+**机制。** `configured_grpc_builder`（`src/grpc.rs:566-580`）配置了
+`keep_alive_interval(30s)` 与 `keep_alive_timeout(10s)`——但 keep-alive 只在
+**握手完成之后**生效。`examples/http_hyper_h2_echo.rs`（以及本卡的
+`ChaosHttpServer`，逐行复刻其形状）根本没有 keep-alive 配置。于是"TCP 已连、
+preface 未完成"的连接既没有握手超时、也没有空闲超时：h2 状态机只是在等更多
+字节，连接任务与它的描述符就无限期存活。
+
+**证据（`tests/chaos_harness_http.rs::http_slow_loris_partial_preface_is_bounded`）：**
+
+```text
+[chaos-observation] http slow-loris: 16/16 unfinished h2 handshakes still accepted
+                    after 2.429535542s (no server-side handshake deadline)
+```
+
+同一探针同时证明这不是 hang：16 条半开连接**驻留期间**，一个健康 GET 仍然
+立即完成；它们的 RST 之后账本与 fd 也干净。因此这是"资源可被无限期钉住"
+（容量/成本问题），不是活性问题。
+
+**处置（2026-11-12 已修复，`tasks/chaos-findings-fixes.yaml`）。** 服务端现在有
+**握手截止时间**：`src/hyper_rt.rs` 的同一个 preface gate 提供"握手是否完成"的
+信号，accept 任务多一个 select 臂
+`handshake_deadline_expired(&gate, DEFAULT_HTTP2_HANDSHAKE_DEADLINE)`（默认 5s）。
+该臂**只在握手未完成时**触发，触发即关闭连接并 `tracing::warn!`；握手一旦完成
+（对端 SETTINGS 到达）该臂永久 pending，所以它**不是** idle timeout——已建立但
+空闲的连接仍由 keep-alive（30s/10s）管，不会被误杀。
+
+pin：`tests/chaos_harness_http.rs::http_slow_loris_partial_preface_is_bounded`
+**翻转**为断言"16/16 在 `deadline + slack` 内被驱逐"，同时保留"驱逐期间健康 GET
+仍然立即完成"和账本/fd 清零两半。变异证据：把 deadline 臂换成 `pending()`，
+pin 报 `left: 0, right: 16`。探针用 800ms 的显式 deadline（机制相同，省掉每次
+chaos 跑 5s），并断言生产默认值有限且非零。
+
+**遗留（登记，不隐藏）：**
+1. `examples/http_hyper_h2_echo.rs` 仍直接调 `serve_connection`，因此示例形态
+   还没有截止时间；生产路径（`MinissGrpcServer`）与 chaos harness 的复刻形态已接
+   有界 helper。示例需要同一行调用，属 `allowed_files` 之外的独立改动。
+2. 驱逐目前的可观测性是 `tracing::warn!` + 对端可观测的关闭，**没有** per-shard
+   计数器/指标槽位；把它做成指标属于 metrics-slot 工作。
+3. 容量上限仍然存在：本探针用 16 条，`ulimit -n` 为 1048575 的机器上攻击者可以
+   开到 fd 上限；服务端没有 reserve，这一点仍应写进部署文档（截止时间把"无限期"
+   变成"5s 窗口内"，不是把上限变成无限）。

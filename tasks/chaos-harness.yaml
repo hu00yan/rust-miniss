@@ -1,0 +1,104 @@
+id: chaos-harness
+title: User-space chaos-engineering harness for the HTTP / TCP / gRPC surface
+status: active
+baseline: main
+
+# Owner directive (2026-11-12)
+# Build adversarial *user-space programs* that stress this runtime the way real
+# hostile traffic would — not another in-process model. Target surface:
+#   - HTTP:  examples/http_hyper_h2_echo.rs + src/hyper_rt.rs (h2c echo)
+#   - TCP:   src/net.rs AsyncTcpListener / AsyncTcpStream
+#   - gRPC:  src/grpc.rs MinissGrpcServer + EchoServer, wire-compatible client
+# Hunt for: deadlocks/hangs, resource leaks, lifecycle races, UX friction
+# (confusing errors, panic messages, API misuse that compiles but misbehaves),
+# performance regressions.
+#
+# Suite shape
+# - tests/chaos_harness_tcp.rs / _http.rs / _grpc.rs: three integration
+#   binaries (flat `tests/chaos*` shape — Cargo autodiscovers only top-level
+#   tests/*.rs and Cargo.toml is out of scope for this card).
+# - tests/common/chaos.rs (+ chaos_h2.rs): shared harness. Raw-socket hostile
+#   client, hand-rolled HPACK/HTTP-2 frame writer (no client runtime on the
+#   attacking side), Linux-style `SO_LINGER(0)` RST abort, bounded reads,
+#   server guard with bounded shutdown-on-drop, perf smoke with the honest
+#   ±40% instrument class (DECISION_LOG 2026-10-17 bench-smoke row).
+# - Every test is gated by `MINISS_CHAOS=1` (the `chaos_shard_freeze` /
+#   `MINISS_CHAOS_FREEZE` precedent): `just test-regular` sees them and they
+#   no-op, `just chaos` runs them serially. Never in `just fast` (Tier 1
+#   negative list: sockets/threads/sleep belong to Tier 3).
+#
+# Discipline (AGENTS.md)
+# - Every wait is bounded; every server/runtime is owned by a guard that shuts
+#   down (bounded) on drop, so an assertion panic cannot leak a worker, a
+#   listener or a benchmark process.
+# - Leaks are judged by the ResourceLedger / `assert_quiescent!` oracle
+#   (tests/common/quiescent.rs), not by eyeballing.
+# - A hang becomes a named deterministic probe (MUST NOT #9). A found defect
+#   gets a `docs/review/runtime-safety-findings.md` entry with mechanism +
+#   disposition; UX friction goes to `docs/review/ux-findings.md`.
+# - `src/` is frozen for this card: a revealed production bug stops at the
+#   mechanism probe + finding, fixing it is a separate card.
+#   FOLLOW-UP (2026-11-12): `tasks/chaos-findings-fixes.yaml` is that card for
+#   #68 (foreign-thread permit drop), #69 (connect does not verify the h2
+#   handshake), #70 (no server-side handshake deadline) and UX-1
+#   (`shutdown_with_timeout` returning Ok while workers run). The witness pins
+#   in this suite were FLIPPED to the post-fix truth, not deleted:
+#   `grpc_foreign_thread_permit_drop_witness` (current() == 0 +
+#   routed_releases() == 1), `http_slow_loris_partial_preface_is_bounded`
+#   (16/16 evicted by the deadline), and the new
+#   `shutdown_with_timeout_reports_escalation_instead_of_ok`.
+#
+# Architecture audit
+# - Test-only diff. No production shared state, locks, atomics, runtime
+#   creation, blocking calls, cross-core traffic or unbounded queues are
+#   added to `src/`. The harness runs its hostile clients from ordinary test
+#   threads (never from a worker shard); server-side work stays on shard-local
+#   tasks. `tests/common/chaos.rs` uses no `Arc<Mutex>`/`Arc<RwLock>` and no
+#   `tokio::sync::Mutex`.
+#
+# Emergent-concept registration (MUST NOT #10)
+# Planned new test-layer concepts, all inside `tests/common/chaos*.rs`:
+#   1. `ChaosServer`      — runtime+server guard with bounded drop.
+#   2. `H2Wire`           — minimal HTTP/2 attacker (preface/SETTINGS/HEADERS/
+#                           DATA/RST_STREAM/GOAWAY + frame reader).
+#   3. `hpack_literal`    — literal-name/value HPACK encoder (no Huffman, no
+#                           dynamic table): the only way to send a real h2
+#                           request without a client runtime.
+#   4. `PerfSmoke`        — fixed-workload timer whose verdict band is the
+#                           documented ±40% instrument class.
+#   5. `chaos_enabled()`  — the `MINISS_CHAOS=1` gate.
+# Anything else that appears during implementation must be registered here.
+
+allowed_files:
+  - tasks/chaos-harness.yaml
+  - tests/chaos_harness_tcp.rs
+  - tests/chaos_harness_http.rs
+  - tests/chaos_harness_grpc.rs
+  - tests/common/chaos.rs
+  - tests/common/chaos_h2.rs
+  # Extended, never weakened: `open_fd_count` becomes `pub` so the churn
+  # scenarios can sample descriptor growth while the runtime is alive. The
+  # oracle's thresholds (FD_TOLERANCE, settle window) and the ledger assertion
+  # are untouched.
+  - tests/common/quiescent.rs
+  - justfile
+  - docs/review/runtime-safety-findings.md
+  - docs/review/ux-findings.md
+  - docs/DECISION_LOG.md
+  - docs/METRICS.md
+
+# Scope gaps (honest, not hidden)
+# - TLS: `tls` is a non-default feature and the HTTP/TCP/gRPC surface named in
+#   the brief has no TLS listener, so a truncated TLS record is only sent as one
+#   of the garbage payloads in `tcp_garbage_flood_then_abort_keeps_shard_live`.
+#   A full partial-TLS-handshake storm needs a feature-gated TLS server leg and
+#   its own card; `tests/tls_tests.rs` covers the handshake itself.
+# - No cross-core task shipping is exercised: it is retired (MUST NOT #11), so
+#   the chaos clients talk to the runtime over sockets only.
+# - Perf verdicts are catastrophe floors, never percentages: the suite has no
+#   same-host baseline, and `bench-smoke` is a ±40% instrument (DECISION_LOG
+#   2026-10-17). A real regression claim still needs `just bench-matrix`.
+
+validation:
+  - just fast
+  - just chaos

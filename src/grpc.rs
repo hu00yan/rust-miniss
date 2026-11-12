@@ -18,7 +18,9 @@
 //! - [`ShardConcurrencyLimit`] keeps its `Cell<usize>` counter and `VecDeque<Waker>`
 //!   queue in a [`ShardLocal`] registry entry; clones share the owning shard's
 //!   state and permits are released from the in-flight future's `Drop`, with no
-//!   atomics.
+//!   atomics. A permit dropped on a **foreign** thread routes its release back to
+//!   the owning shard through the bounded [`CoreMessage::OwnerRelease`] inbox
+//!   (AGENTS.md MUST #9, findings #68); the hot path is unchanged.
 //! - [`ShardLocal`] stores non-`Send` state (for example `Rc<RefCell<_>>`) in a
 //!   per-shard thread-local registry and hands out only a `Send` handle. Accessing
 //!   the value from a foreign thread aborts before the value is touched, and
@@ -44,7 +46,7 @@ use std::time::Duration;
 use pin_project_lite::pin_project;
 
 use crate::hyper_rt::{MinissHyperExecutor, MinissHyperTimer, MinissLocalHyperExecutor};
-use crate::multicore::MultiCoreRuntime;
+use crate::multicore::{CoreHandle, CoreMessage, MultiCoreRuntime};
 
 // ---------------------------------------------------------------------------
 // Protobuf Message Definitions (Pure Rust without protoc)
@@ -640,9 +642,18 @@ pub enum MinissGrpcClientError {
         source: std::io::Error,
     },
 
-    /// The HTTP/2 client handshake failed.
-    #[error("gRPC HTTP/2 client handshake failed: {0}")]
-    Handshake(#[from] hyper::Error),
+    /// The HTTP/2 client handshake failed against `addr`.
+    ///
+    /// Both halves of the handshake land here: a transport/h2 error, and a peer
+    /// whose first frame is not HTTP/2 at all (findings #69). The address and the
+    /// concrete cause are in the error because the alternative — a later
+    /// `Code::Cancelled` from the first RPC — names neither (UX-2).
+    #[error("gRPC HTTP/2 handshake with {addr} failed: {cause}")]
+    Handshake {
+        addr: std::net::SocketAddr,
+        #[source]
+        cause: Box<dyn std::error::Error + Send + Sync>,
+    },
 
     /// The connection driver task could not be admitted on this shard (bounded
     /// local queue exhausted, or the runtime is shutting down).
@@ -688,7 +699,7 @@ pub enum MinissGrpcClientError {
 ///
 /// | Source semantics (`tonic::transport::Channel`) | miniss semantics ([`MinissGrpcTransport`]) | Blocking/wait difference | Pin |
 /// | --- | --- | --- | --- |
-/// | `Endpoint::connect()` dials lazily, retries per balance policy, keeps a background connection task | Dial once, no retry, no balancing; the HTTP/2 connection task runs on the calling shard from the moment `connect` returns | `connect` is an `async fn` bounded by the caller's timeout; it never blocks the shard thread | `tonic_client_unary_echo_runs_without_a_tokio_runtime` |
+/// | `Endpoint::connect()` dials lazily, retries per balance policy, keeps a background connection task | Dial once, no retry, no balancing; `connect` returns only after **both** halves of the HTTP/2 handshake (our preface flushed *and* the peer's SETTINGS frame seen), and the connection task then runs on the calling shard | `connect` is an `async fn` bounded by the caller's timeout; it never blocks the shard thread | `tonic_client_unary_echo_runs_without_a_tokio_runtime` (success path) + `connect_to_a_non_h2_peer_fails_at_connect_with_the_address` (the handshake half) |
 /// | `Channel` is `Clone + Send + Sync` and usable from any task | Transport is `Clone` but **`!Send`**: it belongs to one shard (the connection task holds that shard's stream) | Cloning does not spawn or block; it duplicates Hyper's `SendRequest` handle | `grpc_client_transport_is_shard_affine_not_send` |
 /// | Requests multiplex over one HTTP/2 connection | Same — Hyper's h2 client multiplexes on the same connection | One boxed future per call, no lock | `concurrent_unary_calls_share_one_connection` |
 /// | `Channel` reports transport errors as `tonic::Status` (`Unavailable`) | [`tonic::client::Grpc`] maps the same `hyper::Error` to `Status` through `GrpcService::Error`, and a gRPC trailer status arrives as `Err(Status)` | No difference | `unimplemented_method_reports_a_tonic_status_not_a_hang` (gRPC status) + `connect_to_a_closed_port_reports_the_connect_error` (transport) |
@@ -719,9 +730,18 @@ impl MinissGrpcTransport {
     /// Connects to `addr`, bounding the whole establish (TCP connect + HTTP/2
     /// handshake) with the miniss timer wheel.
     ///
+    /// `Ok` means the HTTP/2 handshake **completed**: our preface was flushed and
+    /// the peer answered with its mandatory SETTINGS frame
+    /// ([`crate::hyper_rt::HandshakeRole::Client`]). A peer that accepts TCP but
+    /// does not speak HTTP/2 (a wrong port, an HTTP/1.1 or TLS listener) therefore
+    /// fails here with [`MinissGrpcClientError::Handshake`] naming the address and
+    /// the cause, instead of connecting and failing the first RPC with a bare
+    /// `Code::Cancelled` (findings #69 / UX-2).
+    ///
     /// On success the HTTP/2 connection future is admitted on the calling shard
     /// and keeps running; dropping every clone of the transport closes Hyper's
-    /// dispatch channel and the connection task then finishes on its own.
+    /// dispatch channel and the connection task then finishes on its own, logging
+    /// any driver error with the peer address.
     pub async fn connect_with_timeout(
         runtime: &Arc<MultiCoreRuntime>,
         addr: std::net::SocketAddr,
@@ -735,11 +755,33 @@ impl MinissGrpcTransport {
             let stream = crate::net::AsyncTcpStream::connect(addr)
                 .await
                 .map_err(|source| MinissGrpcClientError::Connect { addr, source })?;
+            // Hyper's h2 client handshake returns once *our* preface is flushed;
+            // the peer's SETTINGS frame is the other half of the handshake, so
+            // the gate observes it on the stream Hyper is given.
+            let (stream, handshake) = crate::hyper_rt::gate_http2_handshake(
+                stream,
+                crate::hyper_rt::HandshakeRole::Client,
+            );
             let (sender, connection) = hyper::client::conn::http2::handshake(
                 MinissLocalHyperExecutor::new(runtime.clone()),
                 stream,
             )
-            .await?;
+            .await
+            .map_err(|cause| MinissGrpcClientError::Handshake {
+                addr,
+                cause: Box::new(cause),
+            })?;
+            // `Ok` from `connect_with_timeout` means the HTTP/2 handshake really
+            // completed — including the peer's mandatory first frame — not merely
+            // that TCP connected (findings #69). Bounded by the caller's timeout,
+            // which wraps this whole establish future.
+            handshake
+                .completed()
+                .await
+                .map_err(|cause| MinissGrpcClientError::Handshake {
+                    addr,
+                    cause: Box::new(cause),
+                })?;
             Ok::<_, MinissGrpcClientError>((sender, connection))
         };
 
@@ -753,9 +795,19 @@ impl MinissGrpcTransport {
 
         // Hyper only makes progress while the connection future is polled; it
         // holds the stream, so it is a shard-local task, never a shipped one.
+        //
+        // The driver's error is *not* discarded (findings #69): dropping it left
+        // the operator with a `Cancelled` on the next RPC and nothing in the log.
         runtime
             .spawn_local(async move {
-                let _ = connection.await;
+                if let Err(error) = connection.await {
+                    tracing::warn!(
+                        addr = %addr,
+                        error = %error,
+                        "gRPC client connection driver ended with an error; in-flight and later \
+                         RPCs on this transport will fail"
+                    );
+                }
             })
             .map_err(|error| MinissGrpcClientError::Admission(error.to_string()))?;
 
@@ -1071,6 +1123,16 @@ impl MinissGrpcServer {
                                     cancel_rx,
                                 );
                                 let builder = configured_grpc_builder(executor);
+                                // Observe the client's mandatory first frame so
+                                // an unfinished handshake can be bounded
+                                // (findings #70): keep-alive only starts once the
+                                // handshake completed, so a slow-loris would
+                                // otherwise hold this task and its descriptor
+                                // forever.
+                                let (stream, handshake) = crate::hyper_rt::gate_http2_handshake(
+                                    stream,
+                                    crate::hyper_rt::HandshakeRole::Server,
+                                );
                                 let mut conn = builder.serve_connection(stream, TonicRoutesService::new(service.clone()));
 
                                 let spawn_res = worker_runtime.spawn_local(async move {
@@ -1098,6 +1160,23 @@ impl MinissGrpcServer {
                                         }
                                         res = &mut conn => {
                                             let _ = res;
+                                        }
+                                        // Bounded handshake deadline: this arm
+                                        // stays pending for the rest of the
+                                        // connection's life once the peer's
+                                        // SETTINGS frame is seen, so it closes
+                                        // an unfinished handshake only.
+                                        _ = crate::hyper_rt::handshake_deadline_expired(
+                                            &handshake,
+                                            crate::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
+                                        ) => {
+                                            tracing::warn!(
+                                                core_id,
+                                                deadline = ?crate::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
+                                                "HTTP/2 handshake did not complete within the \
+                                                 handshake deadline; closing the connection \
+                                                 (findings #70)"
+                                            );
                                         }
                                     }
                                     drop(conn);
@@ -1699,6 +1778,106 @@ where
 struct ShardLimitState {
     current: Cell<usize>,
     waiters: RefCell<VecDeque<Waker>>,
+    /// Permits released by an owner-routed message from another thread.
+    ///
+    /// A shard-local counter (never an atomic): it is written and read by the
+    /// owning shard only, and its sole purpose is the MUST #9 accounting half —
+    /// "the release happened, and it took the foreign-thread route".
+    routed_releases: Cell<u64>,
+}
+
+thread_local! {
+    /// Permits this thread dropped with no route back to their owning shard.
+    ///
+    /// A thread-local `Cell` for the same reason the readiness-arm counter is:
+    /// the value describes what *this* thread did, the data plane never reads
+    /// it, and a shared counter would be a cross-core atomic on a cleanup path
+    /// (AGENTS.md MUST #3/#6). Non-zero is a defect signal, paired with the
+    /// shard-side oracle for the same event (the owning shard's `current()`
+    /// stays above zero, so its next `poll_ready` never returns `Ready`).
+    static UNROUTED_SHARD_PERMIT_RELEASES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Concurrency permits this thread dropped without a route to their owning shard.
+///
+/// `0` on a clean thread. A non-zero value means a permit-holding
+/// [`ShardConcurrencyLimit`]/[`ShardConcurrencyGuard`] was dropped on a thread
+/// that is neither the owning shard nor one that captured a [`CoreHandle`] when
+/// the permit was taken (a limit created outside a multicore worker, e.g. from a
+/// `block_on`-style compatibility wrapper). The slot stays occupied on the owner,
+/// which is what makes the defect visible instead of silent (AGENTS.md MUST #9).
+#[inline]
+pub fn unrouted_shard_permit_releases() -> u64 {
+    UNROUTED_SHARD_PERMIT_RELEASES.with(Cell::get)
+}
+
+/// The shard a concurrency permit must be released by, captured when it was
+/// taken.
+///
+/// Same shape as `crate::io::readiness::ArmOwner`: thread identity is the shard
+/// identity (AGENTS.md MUST #2 installs exactly one runtime context per worker
+/// thread for its whole life), so "same thread" is the only safe in-place case.
+/// A drop on any other thread must route, otherwise it would touch another
+/// thread's registry entry — or, as the S6/findings #68 defect did, silently
+/// skip the release.
+#[derive(Debug, Clone)]
+struct PermitOwner {
+    thread: std::thread::ThreadId,
+    shard: Option<CoreHandle>,
+}
+
+impl PermitOwner {
+    /// Capture the current thread as the permit's owner.
+    ///
+    /// Called where the permit is **taken** (`poll_ready`), never at
+    /// construction: a limit handle may be cloned or moved, but the obligation
+    /// always belongs to the shard that incremented the counter.
+    #[inline]
+    fn capture() -> Self {
+        Self {
+            thread: std::thread::current().id(),
+            shard: crate::multicore::current_core_handle(),
+        }
+    }
+}
+
+/// Release one permit of `state`, routing the release to the owning shard when
+/// the drop happens elsewhere.
+///
+/// Three routes, mirroring the readiness arm's table (AGENTS.md MUST #9):
+///
+/// | dropped on | route | accounting |
+/// |---|---|---|
+/// | the shard that took the permit | `release_state_permit` in place | `current()` drops by one |
+/// | another thread, shard captured | bounded [`CoreMessage::OwnerRelease`] post; the owner runs the same release | `routed_releases()` increments on the owner |
+/// | another thread, no shard handle | [`unrouted_shard_permit_releases`] counter + `tracing::error!`, slot left occupied | the owner's `current()` stays high |
+///
+/// Never blocks: the foreign route is a `try_send` on the shard's bounded inbox,
+/// so an overloaded inbox is reported (and recorded) rather than waited on.
+fn release_permit_slot(state: ShardLocal<ShardLimitState>, owner: PermitOwner) {
+    if owner.thread == std::thread::current().id() {
+        state.with_mut(release_state_permit);
+        return;
+    }
+    if let Some(shard) = owner.shard {
+        let posted = shard.post(CoreMessage::OwnerRelease {
+            release: Box::new(move || {
+                state.with_mut(|state| {
+                    release_state_permit(state);
+                    state.routed_releases.set(state.routed_releases.get() + 1);
+                })
+            }),
+        });
+        if posted {
+            return;
+        }
+    }
+    UNROUTED_SHARD_PERMIT_RELEASES.with(|count| count.set(count.get() + 1));
+    tracing::error!(
+        "shard concurrency permit dropped with no route to its owning shard; the \
+         slot stays occupied on that shard and every later request will be \
+         rejected by the limiter (AGENTS.md MUST #9)"
+    );
 }
 
 /// Shard-local concurrency limiter built with zero atomics.
@@ -1707,6 +1886,15 @@ struct ShardLimitState {
 /// registry entry owned by the worker shard. Clones share that entry, so a shard's
 /// concurrency limit requires no cross-thread atomic operations or locks, and the
 /// limiter itself is a genuinely `Send` handle (no `unsafe impl`).
+///
+/// # Semantics mapping (AGENTS.md MUST #10)
+///
+/// | promise | miniss semantics | blocking / wait difference | pinning test |
+/// |---|---|---|---|
+/// | a permit is one slot on the shard that took it | `poll_ready` increments the shard's `Cell<usize>`; `call` moves the obligation into the response future's guard | never waits: at capacity `poll_ready` returns `Pending` and registers a waker | `shard_concurrency_limit_tracks_slots_and_drop_releases` (unit) |
+/// | dropping the permit on the owning shard releases it in place | `release_state_permit` on the shard's registry entry, waking every queued waiter | no wait, no message | `shard_concurrency_limit_layer_coordinates_across_instances` (unit) |
+/// | dropping the permit on a **foreign** thread still releases it | bounded [`CoreMessage::OwnerRelease`] post; the owner runs the same release and counts it in `routed_releases()` | bounded `try_send`, never blocks; the owner releases on its next message turn | `chaos_harness_grpc::grpc_foreign_thread_permit_drop_witness` |
+/// | an unroutable drop is observable, never silent | `unrouted_shard_permit_releases()` counter + `tracing::error!`; the slot stays occupied on the owner | never blocks and never lies: the owner's `current()` stays high | `chaos_harness_grpc::grpc_foreign_thread_permit_drop_witness` (asserts the counter does *not* move when a route exists) |
 #[derive(Debug)]
 pub struct ShardConcurrencyLimit<S> {
     inner: Option<S>,
@@ -1717,6 +1905,9 @@ pub struct ShardConcurrencyLimit<S> {
     max: Option<usize>,
     state: ShardLocal<ShardLimitState>,
     has_permit: bool,
+    /// The shard that owns the currently held permit; re-captured every time a
+    /// permit is taken, so a foreign-thread drop can route its release home.
+    owner: PermitOwner,
 }
 
 impl<S: Clone> Clone for ShardConcurrencyLimit<S> {
@@ -1726,6 +1917,7 @@ impl<S: Clone> Clone for ShardConcurrencyLimit<S> {
             max: self.max,
             state: self.state,
             has_permit: false,
+            owner: PermitOwner::capture(),
         }
     }
 }
@@ -1739,6 +1931,7 @@ impl<S> ShardConcurrencyLimit<S> {
             max: Some(max),
             state: ShardLocal::new(ShardLimitState::default()),
             has_permit: false,
+            owner: PermitOwner::capture(),
         }
     }
 
@@ -1750,12 +1943,21 @@ impl<S> ShardConcurrencyLimit<S> {
             max,
             state,
             has_permit: false,
+            owner: PermitOwner::capture(),
         }
     }
 
     /// Number of concurrent requests currently in-flight on this shard.
     pub fn current(&self) -> usize {
         self.state.with(|state| state.current.get())
+    }
+
+    /// Permits on this shard that were released by an owner-routed message from
+    /// another thread (AGENTS.md MUST #9 accounting half).
+    ///
+    /// Read on the owning shard, like [`current`](Self::current).
+    pub fn routed_releases(&self) -> u64 {
+        self.state.with(|state| state.routed_releases.get())
     }
 
     /// Maximum concurrency allowed on this shard; `None` when unlimited.
@@ -1784,18 +1986,19 @@ impl<S> ShardConcurrencyLimit<S> {
     fn release_permit(&mut self) {
         if self.has_permit {
             self.has_permit = false;
-            self.state.with_mut(release_state_permit);
+            release_permit_slot(self.state, self.owner.clone());
         }
     }
 }
 
 impl<S> Drop for ShardConcurrencyLimit<S> {
     fn drop(&mut self) {
-        // A foreign-thread drop cannot reach the owning shard's registry entry.
-        // Dropping a handle is always safe; only access is thread-affine.
-        if self.has_permit && self.state.is_local() {
+        // The permit is a shard-affine obligation: release it in place on the
+        // owning shard, or route the release home. Dropping the handle itself
+        // is always safe (the `ShardLocal` handle owns no value).
+        if self.has_permit {
             self.has_permit = false;
-            self.state.with_mut(release_state_permit);
+            release_permit_slot(self.state, self.owner.clone());
         }
     }
 }
@@ -1824,15 +2027,15 @@ fn release_state_permit(state: &mut ShardLimitState) {
 #[derive(Debug)]
 pub struct ShardConcurrencyGuard {
     state: ShardLocal<ShardLimitState>,
+    owner: PermitOwner,
 }
 
 impl Drop for ShardConcurrencyGuard {
     fn drop(&mut self) {
-        // A foreign-thread drop cannot reach the owning shard's registry entry, so
-        // there is nothing safe to release here and no non-`Send` value to touch.
-        if self.state.is_local() {
-            self.state.with_mut(release_state_permit);
-        }
+        // Same affine-release route as `ShardConcurrencyLimit::drop`: in place on
+        // the owning shard, owner-routed message from any other thread, and a
+        // loud record when no route exists (AGENTS.md MUST #9).
+        release_permit_slot(self.state, self.owner.clone());
     }
 }
 
@@ -2031,6 +2234,9 @@ where
                 return Poll::Pending;
             }
             self.has_permit = true;
+            // Capture the owner where the obligation is created: the permit now
+            // belongs to this shard, whatever thread drops the handle later.
+            self.owner = PermitOwner::capture();
         }
 
         match self
@@ -2065,7 +2271,10 @@ where
             "ShardConcurrencyLimit::poll_ready must be called and return Ready before call"
         );
         self.has_permit = false;
-        let guard = ShardConcurrencyGuard { state: self.state };
+        let guard = ShardConcurrencyGuard {
+            state: self.state,
+            owner: self.owner.clone(),
+        };
         let inner_fut = self
             .inner
             .as_mut()
@@ -2117,6 +2326,11 @@ impl ShardConcurrencyLimitLayer {
 
     pub fn current(&self) -> usize {
         self.state.with(|state| state.current.get())
+    }
+
+    /// Permits released through the owner-shard route (a foreign-thread drop).
+    pub fn routed_releases(&self) -> u64 {
+        self.state.with(|state| state.routed_releases.get())
     }
 
     /// Maximum concurrency per shard; `None` when unlimited.

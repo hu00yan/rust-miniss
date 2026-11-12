@@ -84,7 +84,7 @@ pub use lease::{
 pub use metrics::{MetricsError, MetricsView};
 pub use multicore::{
     join_global, shutdown_global_with_timeout, CoreMetricsSnapshot, MultiCoreRuntime,
-    RuntimeMetrics, ShutdownPhase, Worker,
+    RuntimeMetrics, ShutdownOutcome, ShutdownPhase, Worker,
 };
 pub use net::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket};
 pub use quic::MinissQuicRuntime;

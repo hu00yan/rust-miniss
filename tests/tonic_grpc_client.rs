@@ -249,6 +249,86 @@ fn connect_to_a_closed_port_reports_the_connect_error() {
     harness.shutdown_drained();
 }
 
+/// Peer that accepts TCP and then answers with something that is not HTTP/2:
+/// the two shapes that reach a gRPC port by mistake in production (an HTTP/1.1
+/// listener, and a peer that opens with a non-SETTINGS HTTP/2 frame).
+#[test]
+fn connect_to_a_non_h2_peer_fails_at_connect_with_the_address() {
+    // The promise (findings #69 / AGENTS.md MUST #10): `connect_with_timeout`
+    // documents "TCP connect + HTTP/2 handshake", so `Ok` must not be returned
+    // for a peer that never completed the handshake — and the failure must name
+    // the address and the cause instead of surfacing later as a nameless
+    // `Code::Cancelled` on the first RPC (UX-2).
+    //
+    // Fails (not hangs) if the promise is removed: the gate would report
+    // established/silent, `connect` would return `Ok`, and the assertion below
+    // fires; the peer thread and the session are both bounded.
+    let harness = Harness::start(1);
+
+    // (a) HTTP/1.1-style garbage: the first bytes are not an h2 frame at all.
+    for (label, payload) in [
+        (
+            "http/1.1 listener",
+            &b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"[..],
+        ),
+        (
+            "h2 preface without SETTINGS",
+            // A syntactically valid h2 frame header that is not SETTINGS, sent
+            // as the peer's very first frame: a protocol violation the gate has
+            // to catch by type, not by garbage-ness.
+            &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01][..],
+        ),
+    ] {
+        let listener = TcpListener::bind(loopback()).expect("bind fake peer");
+        let addr = listener.local_addr().expect("fake peer addr");
+        let payload = payload.to_vec();
+        let peer = std::thread::spawn(move || {
+            use std::io::Write;
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+                // Hold the socket open: the client must decide on the bytes, not
+                // on our EOF.
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+
+        let outcome = on_shard(&harness.runtime, move |runtime| async move {
+            bounded(BOUND, async move {
+                match MinissGrpcTransport::connect_with_timeout(
+                    &runtime,
+                    addr,
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Err(MinissGrpcClientError::Handshake {
+                        addr: reported,
+                        cause,
+                    }) => {
+                        assert_eq!(reported, addr, "{label}: the error must name the address");
+                        Ok(cause.to_string())
+                    }
+                    Err(other) => Err(format!("{label}: wrong error variant: {other}")),
+                    Ok(_) => Err(format!(
+                        "{label}: connect returned Ok for a peer that never spoke HTTP/2 — \
+                         the documented 'TCP connect + HTTP/2 handshake' promise is gone"
+                    )),
+                }
+            })
+            .await
+        });
+        let cause = outcome.unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(
+            cause.to_lowercase().contains("settings") || cause.to_lowercase().contains("preface"),
+            "{label}: the cause must name the concrete handshake failure, got: {cause}"
+        );
+        peer.join().expect("fake peer thread");
+    }
+
+    harness.shutdown_drained();
+}
+
 #[test]
 fn connect_is_bounded_by_the_caller_timeout() {
     // The promise: establishing a connection is bounded by the miniss timer, so
