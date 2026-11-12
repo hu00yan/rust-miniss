@@ -1,0 +1,169 @@
+# The edit → feedback loop
+
+How to get a verdict on a change to this repo fastest, and what we measured.
+
+Everything below was measured on the development box (`aarch64-apple-darwin`,
+`rustc 1.98.1`, macOS/kqueue backend) with a **warm `target/`**. Cold numbers
+are called out where they matter. Timings on this host drift with whatever else
+is running — treat them as one significant figure, the same way `just
+bench-smoke` is treated (`docs/DECISION_LOG.md` 2026-10-17).
+
+## Recommended loop
+
+```bash
+just fast                                   # fmt + audits + cargo test --lib + property models
+cargo test --lib                            # 0.4 s with no edits, 4.6 s after editing src/
+cargo test --lib -- <filter>                # one test, not 225
+cargo test --test runtime_safety_models     # the 64-case property models on their own
+cargo run --example hello_world             # 4.8 s after editing src/ (bounded, exits on its own)
+```
+
+Rules of thumb that follow from the measurements:
+
+- **Edit in `src/` ⇒ `cargo test --lib` first** (4.6 s), not `just check`
+  (minutes: it also compiles the backend matrix and the whole test/bench graph).
+- **Edit a test ⇒ the filter is the whole win**: `cargo test --lib -- my_test`.
+  Nothing else in this repo's loop gets you under a second except not rebuilding.
+- **Long legs stay out of the inner loop**: `just check` (Tier 2), `just nightly`
+  (Tier 3), `just chaos`, `just model-check`. They are per-submit / periodic by
+  contract, not per-edit.
+- **Bound everything you start.** No server, `wrk`, or worker survives a test:
+  use `shutdown_with_timeout` + `join_with_timeout`, or the process guards in
+  `tests/common/`. A dev loop that leaves a listener behind corrupts the next
+  measurement.
+
+### Fallback watch tools
+
+`bacon` and `cargo-watch` are **not** wired into `justfile` and not installed on
+this box: both are third-party binaries, and a recipe whose prerequisite is
+missing only fails later, in someone else's session. If you want one, install it
+yourself and use:
+
+```bash
+cargo watch -x 'test --lib' -x 'test --test runtime_safety_models'
+bacon test --lib          # bacon config lives outside the repo; do not add one
+```
+
+Neither tool can reduce the 4.6 s `cargo test --lib` rebuild — they only save you
+the keystroke. That is the honest ceiling of the cargo loop today.
+
+## Relax (live Rust JIT): evaluated 2026-11-12, not adopted
+
+[Makepad Relax](https://makepad.github.io/relax/zh/) runs a Cargo package
+straight from source with no `rustc`, LLVM or linker in the loop: it checks the
+crate, JITs each function on first call, and patches changed functions into the
+**running** process. It is the one tool in this space that attacks rebuild time
+itself rather than the keystrokes around it.
+
+**Install (the docs' real path — see `libs/relax/CONTRIBUTING.md` /
+"Try it"):**
+
+```bash
+git clone https://github.com/makepad/relax
+cargo build --release --manifest-path relax/Cargo.toml -p relax-runner --bin relax
+# binary: relax/target/release/relax ; measured 3 m 30 s on this box
+```
+
+There is no crates.io install and no binary release. `-p relax-compiler` (which
+the docs' *Building* table shows) builds the workspace **library**, not the
+`relax` runner — the runner is `-p relax-runner --bin relax`.
+
+**What actually runs under the JIT** (evaluated on a copy of this tree in
+`/tmp`, because two blockers below stop it on the real tree; numbers are from
+that copy, warm cache):
+
+| Target | Result |
+|---|---|
+| `relax test rust-miniss --lib --cfg debug_assertions` | **225/225 pass** (7.6 s in-test, 14.9 s wall) |
+| `relax run --example hello_world` | **runs**: runtime + shard task + `spawn_local` + `Rc<RefCell>` |
+| `--test timer_residual_probe` | 4/4 (cross-thread timer drop reclaims, findings #50 pin) |
+| `--test integration_http` | 11/11 (real loopback sockets through mio/kqueue) |
+| `--test net_udp` | 10/10 |
+| `--test tonic_grpc` | 7/7 (hyper/tonic through the shard-local runtime) |
+| `--test runtime_safety_models` | 6/6 |
+| `relax test <file.rs>` (single-file form) | **no** — cannot resolve the crate under test |
+| `tests/` legs using `loom`/`shuttle`/`stateright` | not attempted (Tier 3, own gates) |
+
+So the JIT is not defeated by `unsafe`, threads, `mio`, TCP/UDP, hyper or tonic.
+`cfg(io_backend)` needs no `--cfg` on macOS (the `all(unix, not(linux))` arm
+holds); on Linux the io_uring arms would need `--cfg io_backend="io_uring"`,
+since `build.rs` does not run.
+
+**Why it is not adopted.** Two upstream defects stop it on this tree, both out of
+this repo's scope to fix:
+
+1. `axum 0.7.9` (transitive: `tonic 0.12` → `axum`) does not parse:
+   `routing/mod.rs:356:9: expected ';' or '}' after expression (found Ident
+   'Router')`. Minimal repro (rustc accepts, Relax rejects): a `$($stmt:stmt)*`
+   matcher fed a semicolon-less trailing expression, followed by more tokens.
+   Pinning `axum` to 0.7.5 gets past it — but that is a `Cargo.toml`/lock change
+   this evaluation was not allowed to make, and any `cargo update` undoes it.
+2. `src/signal.rs:77` — `signal as i32` where `signal: nix::sys::signal::Signal`
+   (an enum generated by nix's `libc_enum!`) is rejected with
+   `E0606: casting Signal as i32 is invalid`. Plain source-level
+   `#[repr(i32)]` enum casts work, so the gap is in macro-expanded enum
+   metadata.
+
+Plus one silent-wrong-answer risk: `relax test` does not define
+`debug_assertions`, so the four `#[cfg(all(test, debug_assertions))]` ledger
+tests in `src/io/mod.rs` **do not run** unless you add `--cfg debug_assertions`
+(225 vs 221 tests). A test loop that silently drops tests is worse than a slow one.
+
+**Measured loop (warm, same box):**
+
+| Loop | cargo | Relax |
+|---|---|---|
+| edit `src/` → 225 lib tests green | **4.6 s** (`cargo test --lib`) | 14.9 s (`relax test --lib`) |
+| edit → one example's output | **4.8 s** (`cargo run --example hello_world`) | 2.7–3.9 s (`relax run --example hello_world`) |
+| edit → test verdict, live session | n/a (process restart) | 5.1 s to verdict; **patch itself 6.3 ms** |
+| cold first run of this crate graph | not measured here (a warm `target/` was reused) | 47.6 s from an empty Relax cache |
+| disk | `target/` (already there) | **+7.4 GB** `target/makepad-run` for this graph |
+
+The 6.3 ms patch is the real technology and it works — but the surrounding
+re-check/lazy-compile makes the *verdict* land in ~5 s, i.e. parity with cargo,
+for 7.4 GB of cache and a 3.5-minute toolchain build. Relax wins when one warm
+process must keep running (a server holding state, a UI), not for a 0.12 s unit
+test binary that cargo can relink in 4.6 s.
+
+**Friction recorded while evaluating** (all reproducible):
+
+- `relax check`/`run`/`test` with no `Cargo.lock` fails with
+  `registry package 'syn': 2.0.119 (chosen for 2.0.1) does not satisfy '3' -- add
+  a Cargo.lock that picks one version`: the versions in the message are not the
+  ones a user can act on.
+- Errors from **unreached** crates are printed on every run while the program
+  runs and passes (e.g. two `E0432` in `icu_collections 2.0.0`, a dev-dep
+  transitive). Invariant checking is backgrounded by default; `--check-first`,
+  which the docs list as the way to make it wait, is rejected by the resolver:
+  `flag '--check-first' is not supported by makepad run's resolver`.
+- `relax test --live` re-runs on changes to its **own** generated files
+  (`target/makepad-run/build/*/out/private.rs`): one edit produced three
+  verdicts (groups 0/1/2, the first `selected=all why="non-body edit"`).
+- `relax test <file.rs>` (single-file mode) cannot see the package under test:
+  `E0432: unresolved import rust_miniss::timer::SleepFuture`. Integration tests
+  are only reachable as `relax test <package> --test <name>`.
+- `--allow-c` is mandatory here (`ring`/`aws-lc-rs` build C); the first failure
+  without it names a *dev-dependency* (`generator`, via `loom`) rather than a
+  crate the run actually needs.
+- The docs' *Building* table shows `cargo build --release -p relax-compiler`,
+  which neither builds the runner nor exists on crates.io.
+
+**What would unblock adoption** (any one of these changes the verdict):
+
+1. Upstream parses `axum 0.7.9` (the `stmt`-fragment shape above) — removes the
+   hard stop.
+2. Upstream accepts the `nix` `Signal` cast — removes the second stop.
+3. Upstream defines `debug_assertions` for `relax test` (or the docs say plainly
+   that `--cfg debug_assertions` is required) — makes the verdict trustworthy.
+
+Re-run this evaluation with the command block above plus:
+
+```bash
+relax test rust-miniss --lib --allow-c --cfg debug_assertions   # 225 tests
+relax test rust-miniss --test integration_http --allow-c        # sockets under the JIT
+```
+
+Do not add a `just` recipe for Relax until (1) and (2) are fixed upstream: a
+recipe that fails on `main` for every developer is worse than the documented
+command. The decision and its revisit conditions are in
+`docs/DECISION_LOG.md` (2026-11-12, Relax entry).

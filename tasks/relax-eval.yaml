@@ -1,0 +1,48 @@
+id: relax-eval
+title: Evaluate Makepad Relax (live Rust compiler + JIT) as the dev-loop tool for this repo
+status: active
+baseline: main
+
+# Brief (owner, 2026-11-12): install and evaluate Relax
+# (https://makepad.github.io/relax/zh/ — live Rust compiler + JIT runtime, runs
+# a Cargo package straight from source, no rustc/LLVM/linker in the loop) as a
+# dev-loop tool here.
+#
+# Scope:
+#  1. Follow the PROJECT'S REAL install method from the docs. `cargo build
+#     --release -p relax-compiler` is NOT the runner: relax-compiler is a
+#     workspace library, and `-p` builds workspace members. The docs' "Try it"
+#     section prescribes the clone + `cargo build --release --manifest-path
+#     relax/Cargo.toml -p relax-runner --bin relax` path. Use only that (or a
+#     documented binary/bootstrap path if the docs change).
+#  2. Evaluate on THIS repo: `cargo test --lib` equivalent under `relax test`,
+#     plus at least one example (examples/hello_world.rs) through the JIT.
+#     Measure edit→feedback wall clock vs the cargo baseline (touch a source
+#     file, time to feedback). Report honestly what runs under the JIT and what
+#     does not (unsafe, cfg(io_backend), workspace deps, tests/*.rs, async
+#     traits).
+#  3. Record concrete UX friction (failed install steps, confusing errors,
+#     missing features). Friction findings are a deliverable, not noise.
+#  4. If it covers part of the loop: add exactly ONE justfile recipe (`watch`)
+#     wiring it in, minimal. If it does not fit: record blocker + evidence in a
+#     new docs/DECISION_LOG.md entry and name what would unblock it. Do not
+#     force it.
+#  5. docs/DEVLOOP.md: the recommended edit-feedback loop, factual (Relax if
+#     viable, bacon/cargo-watch fallback otherwise).
+#
+# Architecture audit (MUST #8): this change adds no production code — no shared
+# state, no locks, no atomics, no runtime creation, no blocking calls, no
+# cross-core traffic. A justfile recipe and docs only. src/ and tests/
+# untouched.
+#
+# Emergent concepts (MUST NOT #10): none. No new types, channels, or sentinels.
+# The one recipe is a shell wrapper around an external binary; nothing in src/.
+
+allowed_files:
+  - tasks/relax-eval.yaml
+  - justfile
+  - docs/DEVLOOP.md
+  - docs/DECISION_LOG.md
+
+validation:
+  - just fast
