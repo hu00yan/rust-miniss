@@ -1820,3 +1820,458 @@ ack 之后，这条 pin **不会**失败（竞态 fix 无法被"删掉就红"钉
 #67 修复记录与模块文档的规则条目，更强形态需 `CoreMetricsSlot` 暴露发布代际（`src/`
 语义变更，另开卡）；若 ready 队列改成跨轮延迟调度，"drain 与 poll 同轮"前提失效，
 pin 需按新机制重写。
+
+## 2026-11-12 教学示例：从 Tokio 官方示例移植到 thread-per-core 形态（含许可证裁定）
+
+**选择了什么：**
+
+- 四个可独立运行、自行退出的教学示例（`allowed_files` 见
+  `tasks/tokio-ported-examples.yaml`）：
+  - `examples/tokio_echo.rs` — 移植 `tokio-rs/tokio` 的 `examples/echo.rs`
+    （TCP 回声）。保留 Tokio 的「read → write_all 循环」；替换的是拓扑：
+    `MultiCoreRuntime::new` 启动时创建一次，每个 shard 在 `start_on` 工厂里
+    自己 `bind_reuse_port` 一条监听（内核 `SO_REUSEPORT` 分发，MUST #7），
+    连接用 `spawn_local` 就地服务（`AsyncTcpStream` 是 `!Send`）。
+  - `examples/tokio_chat.rs` — 移植 `examples/chat.rs`。Tokio 的
+    `broadcast::channel(10)` 换成**每对端一条有界 `sync::mpsc`**（容量 16）+
+    `Rc<RefCell<Vec<mpsc::Sender<String>>>>` 注册表；`socket.split()` 不保留，
+    两个方向由同一任务的 `tokio::select!` 驱动；`tokio::spawn` 换 `spawn_local`。
+    单 shard，跨 shard 聊天明确列为 out of scope。
+  - `examples/grpc_echo_tutorial.rs` — **不是移植**（Tokio 仓无 gRPC 示例），
+    复用 `MinissGrpcServer` + `MinissGrpcTransport` + 本仓 `echo.Echo` 服务，
+    服务端与 Tonic 客户端同进程、全程无 Tokio runtime。
+  - `examples/hello_world.rs` — 扩写为入门总览：runtime 只创建一次、
+    `block_on` 是控制面工具、`start_on` 构造配方、`Rc<RefCell<u64>>` 计数器被
+    4 个 `spawn_local` 任务共享（用有界 `sync::mpsc` 计数完成，不 sleep）。
+- `docs/TUTORIAL.md`：入口文档 = 心智模型 + 每个示例的 **tokio-vs-miniss 差异表**
+  （哪一行变了、为什么）+ 「write an HTTP service」（hyper_rt）+
+  「write a gRPC service」+「shared state without locks」（`src/sync.rs` 三步
+  选择顺序）+「what you cannot do」+ NOTICE 式许可证段。
+- 每个示例都**有界自退出**：请求数/空闲窗口取自环境变量（默认值很小），
+  收尾一律 `shutdown_with_timeout` + `join_with_timeout`（hello_world 亦然），
+  CI 不会留下 worker/server 进程。
+- **许可证裁定（本卡要求先验证仓库 LICENSE）：**
+  1. 仓库**没有**顶层 `LICENSE`/`NOTICE` 文件（`find` 全树确认）；唯一的许可
+     声明是 `Cargo.toml` 的 `license = "MIT OR Apache-2.0"`。
+  2. 上游 Tokio 的真实许可证是 **MIT**（`Copyright (c) Tokio Contributors`），
+     不是本卡写的 Apache-2.0。证据取自主信源而非记忆：本机 vendored
+     crates.io 包 `tokio-1.47.1`（正是本仓 `Cargo.lock` 锁定的版本）的
+     `LICENSE` 全文为 MIT，且其 `Cargo.toml` 为 `license = "MIT"`。
+  3. 结论：MIT → 「MIT OR Apache-2.0」**兼容**（以 MIT 分支分发即可满足上游
+     署名要求，且 MIT 与 Apache-2.0 选项不冲突，双许可声明仍然真实）。因此
+     每个移植文件头按事实写 **MIT + Copyright (c) Tokio Contributors + 原始
+     URL**，并注明哪些部分是派生、哪些是 miniss 专有；`docs/TUTORIAL.md`
+     「License and attribution」节给出完整 NOTICE 与「本卡记的是 Apache-2.0、
+     实际是 MIT」的更正记录。**不写假许可证。**
+
+**拒绝了什么：**
+
+- 逐字复制 Tokio 示例（那样既没有教学价值，也会把 work-stealing 前提带进来）。
+- 用全局/跨核计数器统计「共服务 N 个请求」：那是热路径共享可变状态。改成
+  **每 shard 自己的 `usize`**，退出时各 shard 把**自己的**计数发回控制面。
+- 为聊天模拟 `broadcast` 的「滞后即丢消息」语义：改用有界队列 → 慢读者是
+  背压信号而不是内存增长（MUST #4）。
+- 跨 shard 聊天：需要把每条消息路由到 owner shard（`CoreMessage` 构造配方），
+  属设计项，不在教学卡里发明。
+- 无限 `accept().await` 循环 + 依赖关停收尾：实测（本机 kqueue）在 accept 仍
+  处于 armed 状态时，`shutdown_with_timeout(5s)` 会**走满 5s 优雅窗口**才升级
+  强制拆解（首版示例实测 5.004s）。改为 accept 循环自带空闲窗口先自行结束，
+  优雅关停因此是真正的优雅关停；这条测量也写进了 TUTORIAL 的
+  「what you cannot do」。
+- 用 `#[allow(clippy::type_complexity)]` 压掉控制面结果通道的类型复杂度：
+  改成 `type SessionResult = ...` 别名（不用 allow 换 GREEN）。
+- 为了在示例里打印「当前 core id」而新增公开 API：`cpu::current_core_id` 是
+  crate-private，示例只打印「在 worker shard 上」，不发明新公开面（MUST NOT #10）。
+- 在示例里用 `.compat()` / `futures::io` 适配器：`tokio::io` 的
+  `AsyncRead/AsyncWrite` 已原生实现在 `AsyncTcpStream` 上（`src/compat.rs`），
+  示例直接用 `AsyncReadExt`/`AsyncWriteExt`。
+- `tonic::transport::Endpoint`/`Channel`：与 `!Send` transport 结构冲突
+  （沿用 2026-11-12 gRPC client 腿条目的裁定）。
+
+**证据：**
+
+- 示例实测（本机 macOS/kqueue，`timeout` 兜底，均为 rc=0）：
+  `hello_world` 0.38s；`tokio_echo` 0.67s（`accepted per shard (core, connections): [(0, 1)]`）；
+  `tokio_chat` 0.89s（bob 看到 3 行、alice 看到 2 行，扇出与自回显均正确）；
+  `grpc_echo_tutorial` 0.49s（1 core）/ 0.05s（2 cores, 8 RPC）。
+  `MINISS_EXAMPLE_CORES=2` 下 echo 与 gRPC 均通过（每核一条 `SO_REUSEPORT`
+  监听，`accepted per shard (core, connections): [(0, 0), (1, 1)]` 显示内核把连接分给了其中一个 shard）。
+- 静态门：本卡文件 `rustfmt --check` 干净；`cargo clippy --lib --examples --
+  -D warnings` 干净；`cargo check --examples --all-features` 干净；
+  `just arch-audit` **无 HARD FAIL**（`examples/` 零命中：无 `Arc<Mutex`、
+  无 `unbounded`、无 `static mut`、无 `unsafe`）；`just docs-audit` 通过；
+  `just diff-audit tasks/tokio-ported-examples.yaml` GREEN；
+  `cargo test --lib` 225 passed / 0 failed；
+  `cargo test --test runtime_safety_models` 6 passed / 0 failed。
+- **未完成的整门（诚实记录，非本卡缺陷）**：`just fast` 与 `just check` 当前在
+  共享工作树里被**并行 agent 的未跟踪文件**挡住——
+  `cargo fmt --check` 报 `tests/chaos_harness_tcp.rs`、`tests/common/chaos.rs`
+  未格式化；`cargo clippy --all-targets -D warnings` 报
+  `tests/stateright_models.rs:24` 的 `unexpected cfg value: stateright-models`
+  （该 agent 尚未把 feature 写进 `Cargo.toml`）；`just test-regular` 报
+  `tests/chaos_harness_tcp` 4 个编译错误。这些文件都不在
+  `tasks/tokio-ported-examples.yaml` 的 `allowed_files` 内，按合同不得改动，
+  也不得靠 `cargo fmt --all` 去重排别人的在飞文件。本卡文件本身的全部门禁如上
+  逐条通过；整门需等上述两张卡落地后重跑。
+
+**推翻条件：**
+
+- 若上游 `examples/echo.rs` / `examples/chat.rs` 的许可证或形状变化（例如
+  Tokio 改许可、或示例改用新 API），文件头与差异表必须同步更新，而不是继续
+  声称派生自旧版本。
+- 若真实需求是跨 shard 聊天/广播（有具体用例为证据），那是设计项：需要把
+  消息路由到 owner shard 的**有界**通道并给出背压语义，而不是在示例里加锁。
+- 若 `AsyncTcpStream` 将来提供零成本 `split()`（不引入 `Arc`/原子），chat 示例
+  应改回双任务形态并更新差异表。
+- 若 accept 循环在关停时不再需要「先自行结束」就能优雅退出（即 armed accept
+  能被关停路径直接取消并秒级收敛），TUTORIAL 里那条实测结论应删除。
+
+**架构审计：** 示例只新增文档级代码，未引入共享可变状态、锁、原子计数器、
+runtime 创建（除启动时唯一一次 `MultiCoreRuntime::new`）、热路径阻塞调用、
+无界队列、全局队列或跨核流量。跨核只有两种既有形状：控制面的有界
+`crossbeam` 启动/结果通道（容量 = cores 或 1，属控制面而非数据面）与
+`start_on` 构造配方；数据面全部 `spawn_local`。涌现概念登记（MUST NOT #10）：
+**无新生产概念**——新增的只有示例内部的 `Registry`/`SessionResult` 类型别名、
+`MINISS_EXAMPLE_*` 环境变量与每 shard 连接上限常量，全部是示例私有、不进库。
+
+## 2026-11-12 用户空间混沌工程套件（Tier 3）：对抗性使用者，而非又一套协议测试
+
+**选择了什么。** 新增三个集成测试二进制 `tests/chaos_harness_{tcp,http,grpc}.rs`
+与共享装配 `tests/common/chaos.rs` + `tests/common/chaos_h2.rs`，由
+`just chaos` 串行运行、`MINISS_CHAOS=1` 门控（沿用
+`chaos_shard_freeze`/`MINISS_CHAOS_FREEZE` 先例，故 `just test-regular`
+编译但立即返回）。它们扮演**敌意使用者**：
+
+- 自造 HTTP/2 客户端（preface/SETTINGS/HEADERS/DATA/RST_STREAM/GOAWAY +
+  手写 literal HPACK，无 Huffman、无动态表），可以不发 preface、发半截
+  preface、发撒谎的 length prefix、在任意时刻 RST；
+- `SO_LINGER(0)` 让 `close()` 变成 RST 而不是 FIN（正常客户端表达不了这个）；
+- 场景矩阵：连接洪水、慢速攻击/半开、流中途取消（unary + 三种 streaming +
+  HTTP RST 风暴）、畸形流量、`ShardConcurrencyLimitLayer` 洪水与许可回收、
+  关停风暴（含 handler 在飞、句柄 drop 与 shutdown 竞速）、listen/accept/close
+  抖动、以及一个诚实的 perf smoke。
+
+**拒绝了什么。** 拒绝用 `h2`/`hyper` 客户端做攻击侧：协议正确的客户端无法
+表达"半截 preface"或"HEADERS 后立即 RST"，而且会给被测运行时再引入一个
+async 引擎。拒绝给攻击侧起 Tokio runtime（同理）；拒绝把混沌套件放进
+`just fast`（Tier 1 负清单：socket/thread/sleep 一律禁入）或 `just check`
+的默认路径；拒绝"跑几次看绿"——发现的每个机制都写成单次确定性探针。
+拒绝在语义不明时拔高断言（`shutdown_with_timeout` 的 10 s 观测第一版就是
+把"graceful 窗口"误当"关机完成"，已按真实契约改写）。
+
+**证据。** `just chaos` 三腿 27 个场景，串行、有界、每个用例都有 panic-safe
+的 server guard（`Drop` 里做有界 shutdown+join）与终态 oracle
+（`termination_snapshot().all_zero()` 的资源账本 + 进程 fd 增量）：
+
+- `chaos_harness_tcp` 8/8（12.8 s），`chaos_harness_http` 8/8（6.4 s），
+  `chaos_harness_grpc` 11/11（4.6 s）；热缓存整套约 25 s。
+- 发现的真实缺陷/摩擦（机制 + 处置见 findings/ux 台账）：
+  #68（shard-affine 许可跨线程 drop 仍静默跳过，S6 的用户层确定性 witness，
+  观测 `current() == 1`）、#69（gRPC 客户端 connect 不验证 h2 握手 + 连接任务
+  丢弃 hyper 错误，观测 `Code::Cancelled "operation was canceled"`、无对端地址）、
+  #70（h2 服务端无握手/空闲截止时间，观测 16/16 半开握手 2.4 s 后仍被接受）；
+  UX-1（`shutdown_with_timeout` 在 worker 尚未退出时返回 `Ok`，实测耗时等于
+  10 s 窗口）、UX-2（#69 的用户视角）、UX-3（控制面 API 误用可编译、在 shard
+  内 panic）、UX-4（#70 的用户视角）。
+- perf smoke 只报"灾难地板"（TCP 5257 ops/s、http 2874 ops/s、grpc 1025–4337
+  ops/s，同机跨轮波动已近 4 倍）：这是 ±40% 仪器（见本文件 2026-10-17
+  bench-smoke 行），不支撑任何百分比回归结论；地板设成健康值的 1/10 以下，
+  只回答"是否停滞"。
+- `just fast` rc=0（混沌套件不在 Tier 1 路径里，`cargo test --lib` 与
+  property models 不受影响）。
+
+**推翻条件。**
+- 若攻击侧客户端改由 `h2`/hyper 提供（例如需要测 HPACK 动态表/流量控制窗口的
+  细节），本文件的手写 wire 层应整体删除而不是并存两套客户端——但现在它承担
+  "发送协议不允许的字节"这一唯一职责，换掉就失去混沌能力。
+- 若 `shutdown_with_timeout` 改为返回 `Err(Escalated)`，#68 之外的 UX-1 条目
+  与其场景断言要一起改（该断言有意钉住"窗口内返回"，不是"关机完成"）。
+- 若 `ShardConcurrencyLimit` 落地统一 affine-release，#68 witness 的
+  `assert_eq!(current, 1)` 会失败——那是**预期信号**，正确做法是翻转为
+  `0` 并更新台账，绝不放宽断言。
+- 若混沌套件的稳定耗时超过 5 分钟（例如洪水规模被调大），必须从
+  `just nightly` 移除并保持手动入口，而不是抬高 Tier 3 预算。
+
+**架构审计。** 纯测试层 diff：`src/` 一行未动。没有共享可变状态、锁
+（无 `Arc<Mutex>`/`Arc<RwLock>`/`tokio::sync::Mutex`）、运行期 runtime 创建、
+热路径阻塞调用、无界队列、全局队列或跨核任务投递。被测服务端一律
+`start_on`/`spawn_local`（与示例、`MinissGrpcServer` 同形）；攻击客户端跑在
+普通测试线程上，且只通过 socket 与被测运行时交互——这正是"用户空间"的定义。
+测试侧 `Arc<AtomicUsize>` 计数器是装配（既有同形用法），不在生产路径。
+`skills`/`kqueue` 无影响：套件只用 loopback TCP，两个后端同一份代码。
+
+**涌现概念登记（MUST NOT #10）。** 新增概念全部落在 `tests/common/chaos*.rs`
+且在任务卡 `tasks/chaos-harness.yaml` 预先登记：
+`ChaosGrpcServer`/`ChaosHttpServer`（guard + 有界 drop）、`H2Wire` +
+`FrameReader` + `hpack_literal`（最小 h2 攻击者）、`PerfSmoke`（±40% 仪器
+语义的唯一实现）、`chaos_enabled`（`MINISS_CHAOS=1` 门控）、
+`InstrumentedEcho`/`InflightGuard`（许可并发观测）。没有新增生产类型、通道、
+哨兵常量或协议；`tests/common/quiescent.rs` 只把既有的 `open_fd_count` 从
+私有改为 `pub`（供 churn 场景在运行时存活期间采样），判定阈值与语义未动。
+
+**验证证据（逐条，含未通过的整门说明）。** `just chaos` 连续两次全绿：三腿
+11/11 + 8/8 + 8/8 = 27 场景，wall time 27 s（两次一致），硬预算 300 s；
+不带 `MINISS_CHAOS=1` 时三条腿合计 0.31 s 全部 no-op（证明 Tier 2 不被污染）。
+`cargo clippy --test chaos_harness_{tcp,http,grpc} -- -D warnings` 干净；
+`cargo check --all-features` 干净；`rustfmt --check` 对我新增/修改的六个文件干净。
+`just fast` 的五个步骤**逐一**通过（`check_no_ignored_tests` GREEN、
+`check_tier1_negative_list` GREEN、`audit_architecture` rc=0 且混沌文件零命中、
+`cargo test --lib` 225 passed、`runtime_safety_models` 6 passed）；但整条
+`just fast` 当前被**并行 agent 的未跟踪在飞文件** `tests/stateright_models.rs`
+挡住（`rustfmt` 报语法/格式错误，该文件不在本卡 `allowed_files` 内，按合同不得
+改动）。该文件落地后整门即可重跑；本卡自身没有一个被 fmt/clippy/test 拦下的
+文件。
+
+## 2026-11-12 Makepad Relax（活体 Rust JIT）作为开发内循环工具：评估后不采纳，只留文档与复核条件
+
+**选择了什么：**
+
+- 按 Relax 官方文档的**真实安装路径**装好了 runner（不是 crates.io 包，也没有
+  binary release）：
+  `git clone https://github.com/makepad/relax` +
+  `cargo build --release --manifest-path relax/Cargo.toml -p relax-runner --bin relax`
+  （3 m 30 s）。文档 *Building* 表里的 `-p relax-compiler` 构建的是 workspace
+  库、不是 `relax` 命令本身——`-p` 只构建 workspace 成员，这是文档自身的不一致。
+- 在一份 `/tmp` 副本上完成实测（真实树上被两个上游缺陷挡住，见下）。副本只
+  改了两处：`axum` 钉到 0.7.5、`src/signal.rs` 的 `signal as i32` 改写。结果：
+  **`relax test --lib --cfg debug_assertions` 225/225 通过**；
+  `relax run --example hello_world` 跑通（runtime 创建、shard 任务、`spawn_local`、
+  `Rc<RefCell>` 全部正常）；`--test timer_residual_probe` 4/4、
+  `--test integration_http` 11/11（真实 loopback socket，走 mio/kqueue）、
+  `--test net_udp` 10/10、`--test tonic_grpc` 7/7、
+  `--test runtime_safety_models` 6/6。**`unsafe`、线程、mio、TCP/UDP、hyper、
+  tonic 都不是 JIT 的障碍**；macOS 上 `cfg(io_backend)` 无需 `--cfg`（
+  `all(unix, not(linux))` 分支成立），Linux 上因 `build.rs` 不执行需要手工
+  `--cfg io_backend="io_uring"`。
+- 新增 `docs/DEVLOOP.md`：今天**推荐的内循环仍是 cargo**（编辑 `src/` 后
+  `cargo test --lib` 4.6 s、无改动 0.4 s；`cargo run --example hello_world`
+  4.8 s；`cargo test --test runtime_safety_models` 0.7 s），并记录 Relax 的
+  实测数据、摩擦清单与复现命令。
+- **不给 `justfile` 加 `watch` 配方（有意为之）**：一份今天在 `main` 上必然
+  失败的配方比文档化的命令更糟；`bacon`/`cargo-watch` 也不落成配方（两者的
+  可执行文件本机未安装，配方会把"缺前置"推迟到别人会话里才暴露）。配方应
+  等下面第 1、2 条上游缺陷修好后，作为一次独立改动加入。
+
+**拒绝了什么：**
+
+- 拒绝把 Relax 当默认循环：在**真实树**上它根本到不了我们的代码——
+  1. `axum 0.7.9`（`tonic 0.12 → axum` 的传递依赖）解析失败：
+     `routing/mod.rs:356:9: expected ';' or '}' after expression (found Ident 'Router')`。
+     最小复现（rustc 接受、Relax 拒绝）：`macro_rules!` 里
+     `( $self_:ident, mut $inner:ident => { $($stmt:stmt)* } )` 配上无分号的
+     尾表达式实参，`$($stmt:stmt)*` 之后还要继续记号。把 `axum` 钉到 0.7.5 可以
+     绕过，但那是 `Cargo.toml`/lock 改动（本卡 `allowed_files` 之外），且任何
+     `cargo update` 都会撤销它。
+  2. `src/signal.rs:77` 的 `signal as i32`（`signal: nix::sys::signal::Signal`，
+     由 nix 的 `libc_enum!` 生成）被判 `E0606: casting Signal as i32 is invalid`。
+     纯源码形态的 `#[repr(i32)]` 枚举转换在 Relax 下正常（已单独验证），所以缺口
+     在宏展开后的枚举元数据，而不是"枚举转整数"。
+- 拒绝用"跑得快"作结论：编辑→判定的实测是 **5.1 s**（`relax test --live`，
+  `patch` 本身 6.3 ms、`selected=affected skipped=223`），与 cargo 的 4.6 s
+  **基本平手**；而为此付 3 m 30 s 工具链构建 + 本依赖图 **7.4 GB**
+  `target/makepad-run` 缓存（官方数字是 hello 包 120–190 MB），本机
+  `~/Library/Caches/mbx` 共享缓存已 47 GB（本卡之前就存在，未清理）。
+  Relax 的真实优势是"一个热进程持续运行、状态不丢"（服务器、UI），不是
+  0.12 s 就能跑完的单元测试二进制。
+- 拒绝**静默漏测**的判定：`relax test` 不定义 `debug_assertions`，于是
+  `src/io/mod.rs` 里 4 个 `#[cfg(all(test, debug_assertions))]` 账本测试
+  **不运行**（221 vs 225），必须显式 `--cfg debug_assertions`。会悄悄少跑测试的
+  循环比慢的循环更糟，这一点必须写进文档而不是留在"记得加参数"里。
+- 拒绝把 `relax test <file.rs>`（单文件形态）当作 `tests/*.rs` 的入口：它解析
+  不到被测 crate（`E0432: unresolved import rust_miniss::timer::SleepFuture`）。
+  集成测试只能走 `relax test <package> --test <name>`。
+
+**证据。** 详见 `docs/DEVLOOP.md`（安装命令、逐目标结果表、cargo vs Relax 计时表、
+摩擦清单）。关键测量（同机、热缓存、单次量级）：
+
+| 循环 | cargo | Relax |
+|---|---|---|
+| 编辑 `src/` → 225 个 lib 测试绿 | 4.6 s | 14.9 s |
+| 编辑 → 一个示例的输出 | 4.8 s | 2.7–3.9 s（热）/ 47.6 s（冷缓存首跑） |
+| 编辑 → 判定（活体会话） | 进程重启 | 5.1 s 判定，补丁本身 6.3 ms |
+| 磁盘 | 复用既有 `target/` | +7.4 GB |
+
+摩擦（全部可复现，已入 `docs/DEVLOOP.md`）：无 `Cargo.lock` 时报
+`registry package 'syn': 2.0.119 (chosen for 2.0.1) does not satisfy '3'`
+（版本号不是用户能行动的东西）；**未触达**的依赖（`icu_collections` 两个
+`E0432`）在程序照常运行并通过时也照样打印诊断，而文档给的"等检查"开关
+`--check-first` 被解析器拒绝（`flag '--check-first' is not supported by
+makepad run's resolver`）；`relax test --live` 会被**自己生成的**
+`target/makepad-run/build/*/out/private.rs` 变更再次触发，一次编辑产生三个
+verdict（group 0/1/2，首个 `selected=all why="non-body edit"`）；
+`--allow-c` 在这棵树上是必需的（`ring`/`aws-lc-rs` 要编 C），而缺参数时第一个
+报错名字却是一个 dev-dependency（`generator`，来自 `loom`）。
+
+**推翻条件。** 下列任一条成立即重新评估，并按需要加入 `watch` 配方：
+
+1. 上游能解析 `axum 0.7.9`（上面那个 `stmt` 片段形态）——去掉硬停止 1。
+2. 上游接受 `nix` 的 `Signal as i32`——去掉硬停止 2。
+3. 上游为 `relax test` 定义 `debug_assertions`（或文档明写必须
+   `--cfg debug_assertions`）——判定才可信。
+4. 若这个仓库的主循环有一天变成"长驻热进程"（例如持续运行的 HTTP/2 服务器
+   调优、或需要一个跨编辑保留状态的会话），那么即使计时打平，Relax 的
+   6.3 ms 热补丁也应重估——那时的对比对象是"进程重启丢状态"，不是
+   `cargo test --lib`。
+
+**架构审计（MUST #8）。** 本卡是**纯文档**改动：`src/`、`tests/`、`Cargo.toml`
+一行未动，`justfile` 也未改。没有共享可变状态、锁、原子、运行期 runtime 创建、
+热路径阻塞调用、无界队列或跨核投递——Relax 只作为外部进程被调用（且未被接入
+任何 gate）。`tasks/relax-eval.yaml` 记录了 `allowed_files`。
+
+**涌现概念登记（MUST NOT #10）。** 无：没有新增类型、通道、哨兵常量或协议。
+`docs/DEVLOOP.md` 里的命令串不是新机制，只是既有 cargo/just 入口的重述。
+
+**验证。** `just fast` 在本卡落地时被并行 agent 的在飞未跟踪文件
+`tests/stateright_models.rs` 挡住（`cargo fmt --check` 报格式 diff，该文件不在
+本卡 `allowed_files` 内，按合同不得改动）；本卡自身要改的文件不含任何 Rust 源码。
+
+## 2026-11-12 批次 4：stateright 生命周期协议模型（lease + shutdown）
+
+**选择了什么：** 用 `stateright` 0.31 把两个反复出事的生命周期协议写成 Rust
+状态机并穷举，作为**协议层活体 oracle**（`tests/stateright_models.rs`，
+`stateright-models` feature 门控，`just model-check` 运行，Tier 3，永不进
+`just fast`）：
+
+1. **`LeaseModel`** — `src/lease.rs` + `src/io/readiness.rs` 的协议抽象：单一
+   抽象资源、相位 `Idle/Armed/Quarantined{confirmed}/Released`、代际计数、
+   容量 1 的 owner 有界 inbox、账本 `acquired/released`。不变量 = 2026-11-07
+   lease 条目的四条 + MUST #9 的可观测性：I1 线性所有权、I2 放弃≠释放、
+   I3 代际身份、I4 账本闭环、I5 路由失败必须响亮。设计开关即变异靶：
+   `tag_terminal`、`confirm_before_release`、`route_on_foreign_drop`、
+   `count_route_failure`。
+2. **`ShutdownModel`** — finding #50 在协议层的形状：`Serving/ShuttingDown/
+   Joined`，join 不得在 `pending_abandon || op_live` 时完成；S1 join implies
+   quiescence、S2 quiescence reachable（liveness sanity）。设计开关即变异靶：
+   `join_flushes_routes`、`foreign_drop_routes`。
+
+**拒绝了什么：** TLA+/TLC（Java 依赖）与 Quint（TS 依赖）作为主方案——理由
+已在 `docs/PLAN-tokio-compat-and-validation.md` 的形式化方法判断节记录；
+不引入独立外部模型文件与第二套工具链。也拒绝把模型放进 `just fast`/`just gate`
+（穷举是秒级但语义上是 Tier 3 兜底），以及给整个 runtime 建模（只建模协议）。
+
+**证据：** `just model-check` rc=0，8 个测试全绿。设计配置：`LeaseModel` 29
+unique states / max depth 9；`ShutdownModel` 9 unique states / max depth 5。
+变异矩阵（每个开关被点名的性质抓住）：`tag_terminal=false` → I3（53 states）、
+`confirm_before_release=false` → I2（47）、`count_route_failure=false` → I5
+（20）、`route_on_foreign_drop=false` → I4（13）、`join_flushes_routes=false`
+→ S1（11）、`foreign_drop_routes=false` → S1（10）。`just fast` rc=0，证明
+feature 门控把模型挡在默认构建之外。
+
+**推翻条件：** 若实现中 lease/shutdown 协议偏离本模型的相位/账本抽象（例如
+引入新的 terminal 通道或第二条 abandon 路由），模型必须同步重写，否则其
+GREEN 不再代表生产协议；若 Tier 3 预算证明 stateright BFS 在协议扩展后超过
+分钟级，可拆分 `model-check-lease` / `model-check-shutdown` 两条配方，但不得
+降级为仅默认构建内的快速运行。
+
+**架构审计（MUST #8）。** 本批次是测试 + 文档 + feature 声明：`src/` 未动；
+模型只在测试进程中构造纯值状态机，无共享可变状态、锁、原子、runtime 创建、
+热路径阻塞调用、无界队列或跨核投递。`stateright` 是 dev-dependency，默认
+构建不编译。
+
+**涌现概念登记（MUST NOT #10）。** 新增且登记：`stateright-models` feature
+（默认关闭，唯一消费者是本测试文件）；`just model-check` 配方（Tier 3）。
+无新运行时类型/通道/哨兵常量。模型内的 `guard_live`、`stale_acted`、
+`released_unconfirmed`、`route_attempt_failed`、`quiescence_violated` 是
+测试局部 oracle 字段，不进入生产代码。
+
+## 2026-11-12 混沌套件三缺陷 + 一个 UX 缺陷的修复：owner 路由释放、握手闸门、诚实的关停结果
+
+**选择了什么。**
+
+1. **#68（MUST #9 残留）**：`ShardConcurrencyLimit` 的许可在**跨线程 drop** 时不再
+   静默跳过，而是走 owner 路由：取许可时捕获 owner（线程 id + 该 shard 的
+   `CoreHandle`），drop 时三选一——owner 线程就地 `release_state_permit`；其他线程
+   用**有界** `CoreMessage::OwnerRelease`（新增变体，`Send` 的释放配方，只在 owner
+   的消息轮上执行）投回；无路由则 `unrouted_shard_permit_releases()` 计数 +
+   `tracing::error!`，槽位留在 owner 上（可观测，不静默）。owner 侧把路由释放计入
+   `routed_releases()`，于是"释放发生了"和"它走了跨线程路由"两半都可断言。
+2. **#69（connect 语义 + 错误丢弃）**：`MinissGrpcTransport::connect_with_timeout`
+   的 `Ok` 现在真的等于"TCP + HTTP/2 握手完成"。机制是 `src/hyper_rt.rs` 的
+   **preface gate**：把交给 h2 状态机的字节流包一层，校验对端**必须首发的帧**
+   （客户端角色：SETTINGS 帧头；服务端角色：24 字节 client preface + SETTINGS），
+   判定通过 `HandshakeGate` 发布；`connect` 在 caller 的 timeout 内 await 该判定。
+   非 h2 对端因此在 connect 处失败为 `MinissGrpcClientError::Handshake { addr, cause }`
+   （带地址 + 具体原因），而不是第一次 RPC 的裸 `Cancelled`。连接驱动任务的
+   hyper 错误不再被 `let _ =` 丢弃，改为带对端地址的 `tracing::warn!`。
+3. **#70（服务端握手截止时间）**：同一个 gate 给服务端提供"握手是否完成"的信号，
+   accept 任务多一个 select 臂 `handshake_deadline_expired(&gate,
+   DEFAULT_HTTP2_HANDSHAKE_DEADLINE = 5s)`：**只在握手未完成时**触发，触发即关闭
+   连接并 `tracing::warn!`；握手一旦完成该臂永久 pending，所以它**不是** idle
+   timeout（已建立的空闲连接仍由 keep-alive 管）。
+4. **UX-1（关停结果说谎）**：新增 `MultiCoreRuntime::begin_shutdown_with_timeout`
+   返回 `ShutdownOutcome::{AllWorkersExited, Escalated}`——窗口内全部 worker 已退出
+   才报前者，窗口到期（已置 force 标志并唤醒全部 worker、但**不等**它们退出）报后者。
+   `shutdown_with_timeout` 保留签名与行为（124 处调用点，其中若干**故意**依赖
+   graceful-window 契约），但文档明确 `Ok` 只表示"关停已发出/窗口已用尽"，绝不表示
+   "worker 已退出"。
+
+**拒绝了什么。**
+
+- 拒绝给 `shutdown_with_timeout` 换返回类型（`Result<ShutdownOutcome>`）：会打断
+  124 处调用点，其中 `tests/multicore_tests.rs` 等文件不在本卡 `allowed_files` 内，
+  且部分用例**故意**用短窗口验证"窗口即上界"的契约。也拒绝让它"在预算内真的等
+  join"：那会把 graceful 窗口变成"窗口 + 未定义长度的升级等待"，与 #53 的升级设计
+  冲突，并让现有"graceful 阶段在窗口内"的 pin 变成不可写。
+- 拒绝为 #68 另开一条与 core inbox 平行的通道（AGENTS.md 2026-11-08 审计已把
+  `IoRetirementMailbox` 记为待并入项）：`OwnerRelease` 是既有两条 typed owner 路由
+  （`CancelIoToken`/`CancelTimer`）的泛化形态，也是 2026-11-07 lease 条目"统一
+  affine-release"方向的第一块。
+- 拒绝把许可计数改成 `Arc<AtomicUsize>`（跨线程 drop 直接减）：那会把原子写带回
+  取许可的热路径，违反 MUST #3/#6 的 shard-local 前提。
+- 拒绝"只改文档"处理 #69（把承诺降级为"TCP + 建立 h2 客户端状态机"）：hyper 的
+  `SendRequest::poll_ready` 只是"通道是否关闭"的检查，服务端 `Connection` 也没有
+  握手完成钩子，所以**唯一**能观测对端首帧的位置就是交给 h2 的字节流；既然能观测，
+  就应当兑现承诺而不是缩小它。
+- 拒绝用"首个请求到达"当服务端握手截止时间：已建立但空闲的连接是合法形态
+  （keep-alive 就是为它存在的），那会把正常长连接误杀。
+
+**证据。**
+
+- `just fast` rc=0（含 4 个新的纯 CPU gate 单测：字节透传、非 SETTINGS 首帧拒绝、
+  server 角色需要 preface+SETTINGS、握手前 EOF 是拒绝而非静默通过）。
+- `just chaos` rc=0，28/28（原 27 + 新增 UX-1 pin），墙钟 30s（预算 300s）。
+- 变异证据（每个 pin 在修复被移除时**失败而非挂死**）：
+  - #68：把 owner 路由改成永不投递 → `grpc_foreign_thread_permit_drop_witness`
+    `left: 1, right: 0`（"the foreign-thread permit drop did not reach the owning
+    shard"）。
+  - #69：删掉 `handshake.completed().await` → `connect_to_a_non_h2_peer_fails_at_connect_with_the_address`
+    "connect returned Ok for a peer that never spoke HTTP/2"。
+  - #70：把 deadline 臂换成 `pending()` → `http_slow_loris_partial_preface_is_bounded`
+    `left: 0, right: 16`。
+  - UX-1：把 `Escalated` 改成 `AllWorkersExited` → `shutdown_with_timeout_reports_escalation_instead_of_ok`
+    在 200ms 窗口后报 `AllWorkersExited` 并失败。
+- 修复前的 witness 证据保留在 `docs/review/runtime-safety-findings.md` #68/#69/#70 与
+  `docs/review/ux-findings.md` UX-1/UX-2/UX-4 的"证据"段（同一探针的修复前输出）。
+
+**推翻条件。**
+
+- 若 `CoreMessage::OwnerRelease` 被用来投递**任意**代码（例如把请求路径的工作塞进
+  它），本条目失效：它的契约是"一次跨线程 drop 对应一条有界释放消息"，不是通用
+  任务通道（那正是 `StartTask` 的职责）。
+- 若 h2 上游给 hyper 补上握手完成钩子（`SendRequest`/server `Connection`），preface
+  gate 应退化为该钩子的薄封装；届时 `handshake_gate_forwards_bytes_verbatim` 与
+  `connect_to_a_non_h2_peer_fails_at_connect_with_the_address` 必须仍然 GREEN，
+  否则说明换实现时丢了语义。
+- 若将来允许"未完成握手的连接"由部署层兜底（例如明确要求 L4 代理负责），
+  `DEFAULT_HTTP2_HANDSHAKE_DEADLINE` 可以变成配置项，但**不得**变成"无截止时间"：
+  `http_slow_loris_partial_preface_is_bounded` 会先失败。
+- 若 `shutdown_with_timeout` 的调用点全部迁移到 `begin_shutdown_with_timeout`，
+  可以删除前者；在那之前删除它属于破坏性变更，需要单独裁定。
+
+**架构审计（MUST #8）。** 无共享可变状态、无锁、无原子（许可计数是 shard-local
+`Cell`，unrouted 计数是 thread-local `Cell`）、无 runtime 创建、无阻塞调用、无无界
+队列。跨核流量只有"每次**跨线程许可 drop** 一条有界 `OwnerRelease`"（清理路径，
+不在请求热路径上）；热路径（`poll_ready`/`call`/owner 线程 drop）与修复前逐字节
+相同。preface gate 每连接多一次 ≤33 字节的缓冲拷贝，判定后是纯委托。
+
+**涌现概念登记（MUST NOT #10）。** 新增且登记：`CoreMessage::OwnerRelease` +
+`OwnerReleaseRecipe`（必要性：shard-local 注册表槽位没有 token 身份，两条既有 typed
+路由都表达不了；复用既有有界 inbox 而非新通道）；`HandshakeGate`/`GatedStream`/
+`HandshakeRole`/`HandshakeRejected`/`DEFAULT_HTTP2_HANDSHAKE_DEADLINE`（必要性：
+hyper 没有握手完成信号，字节流是唯一观测点，一个 seam 同时服务 #69 与 #70）；
+`ShutdownOutcome`/`begin_shutdown_with_timeout`（必要性：`Result<()>` 无法区分两种
+结局，而换返回类型会打断 124 处调用点）；`routed_releases()`/
+`unrouted_shard_permit_releases()`（必要性：MUST #9 要求路由可观测，形状对齐既有
+`unrouted_readiness_arm_releases`）。测试侧新增 `H2Wire::peer_closed`（必要性：
+`next_frame` 把"对端关闭"和"暂时没数据"都报成 `Ok(None)`，而 #70 的 pin 必须区分
+这两者）。

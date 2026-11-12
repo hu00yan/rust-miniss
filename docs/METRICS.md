@@ -172,3 +172,17 @@ capacity, not a resource: it is visible through
 `CoreHandle::io_retirement_counts()` as `(queue_len, reservations)` and is
 released exactly once (in place on completion/owner-thread retirement, or by the
 owner after it processes a reserved hand-off).
+
+### Consumer: the user-space chaos suite
+
+`tests/chaos_harness_{tcp,http,grpc}.rs` (`just chaos`, Tier 3) are the only
+tests that apply this oracle to *hostile* traffic rather than to an orderly
+shutdown: connection floods, RST storms, half-open slow-loris connections,
+malformed protocol frames, concurrent-limit floods and mid-request kills. They
+reuse `QuiescenceGuard` unchanged — no second ledger, no relaxed thresholds —
+so a descriptor lease, pending operation or permit that a hostile client leaves
+behind shows up in the same balance equation as a clean-shutdown leak. The churn
+scenarios additionally sample `open_fd_count()` *while* the runtime is alive
+(`tests/common/quiescent.rs`, now `pub`) because a leak that the end-state
+oracle would catch after `join` is more useful when attributed to the round that
+produced it.

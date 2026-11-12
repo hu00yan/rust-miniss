@@ -151,6 +151,26 @@ chaos-netem delay="10ms" loss="1%":
 chaos-freeze:
     ./scripts/chaos/run_freeze.sh
 
+# 用户空间混沌工程套件（Tier 3）：敌意 HTTP/2 / TCP / gRPC 客户端打真实 loopback
+# 服务端，找 hang、泄漏、生命周期竞态、UX 摩擦与停滞。任务卡
+# tasks/chaos-harness.yaml，发现记在 docs/review/{runtime-safety,ux}-findings.md。
+#
+# 预算：三条腿共 27 个场景，热缓存约 25 s，冷构建约 +20 s；硬上限 5 分钟
+# （超过就必须从 nightly 摘掉，不许抬预算）。串行（--test-threads=1）是硬要求：
+# 账本/fd oracle 是进程级的。MINISS_CHAOS=1 是门控——`just test-regular` 会编译
+# 这些二进制但立即返回，故本套件永不出现在 Tier 1/2 的默认路径里。
+chaos:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "=== Chaos harness (用户空间敌意客户端；Tier 3，串行，有界） ==="
+    start=$(date +%s)
+    MINISS_CHAOS=1 cargo test \
+        --test chaos_harness_tcp \
+        --test chaos_harness_http \
+        --test chaos_harness_grpc \
+        -- --test-threads=1
+    echo "=== chaos suite wall time: $(( $(date +%s) - start ))s (hard budget 300s) ==="
+
 # ─── Review ─────────────────────────────────────────────────────
 
 review:
@@ -212,6 +232,12 @@ gate task="" baseline="" base="":
 test-mutants-quic:
     @command -v cargo-mutants >/dev/null 2>&1 || { echo "REFUSAL: cargo-mutants not installed (cargo install cargo-mutants)" >&2; exit 2; }
     cargo mutants --file src/quic.rs --file src/multicore.rs --timeout 60
+
+# Tier 3 stateright protocol models (lease lifecycle + shutdown quiescence).
+# Exhaustive BFS over the abstract protocols; feature-gated so the default
+# build never sees it and `just fast` stays socket/thread/clock-free.
+model-check:
+    cargo test --test stateright_models --features stateright-models --release -- --test-threads=1
 
 # ─── Utility ────────────────────────────────────────────────────
 
@@ -329,6 +355,7 @@ nightly:
     just test-differential
     just loom
     just stress
+    just chaos
     if [ "$(uname -s)" = "Linux" ]; then
         just linux-safety
     else
