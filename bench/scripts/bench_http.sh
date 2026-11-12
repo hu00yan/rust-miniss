@@ -113,8 +113,8 @@ if ! command -v wrk >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! command -v ss >/dev/null 2>&1; then
-    echo "ERROR: ss is required to wait for listening ports" >&2
+if ! command -v ss >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1 && ! command -v nc >/dev/null 2>&1; then
+    echo "ERROR: ss, lsof, or nc is required to wait for listening ports" >&2
     exit 1
 fi
 
@@ -185,8 +185,18 @@ stop_server() {
 wait_for_port() {
     local port=$1
     for _ in $(seq 1 100); do
-        if ss -ltn "sport = :$port" | grep -q ":$port"; then
-            return 0
+        if command -v ss >/dev/null 2>&1; then
+            if ss -ltn "sport = :$port" | grep -q ":$port"; then
+                return 0
+            fi
+        elif command -v lsof >/dev/null 2>&1; then
+            if lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | grep -q ":$port"; then
+                return 0
+            fi
+        elif command -v nc >/dev/null 2>&1; then
+            if nc -z 127.0.0.1 "$port" 2>/dev/null; then
+                return 0
+            fi
         fi
         sleep 0.1
     done
@@ -333,8 +343,9 @@ run_benchmark() {
     # publishing a number from a runtime that burns a core per worker. The
     # 1 Hz reporter is control-plane traffic; the saturated path is unaffected.
     local -a server_env=()
-    if [[ "$name" = "miniss" && "$HTTP_CORES" -gt 1 && -z "${MINISS_METRICS_INTERVAL_MS:-}" ]]; then
-        server_env=(MINISS_METRICS_INTERVAL_MS=1000)
+    if [[ "$name" = "miniss" && "$HTTP_CORES" -gt 1 ]]; then
+        [[ -z "${MINISS_METRICS_INTERVAL_MS:-}" ]] && server_env+=(MINISS_METRICS_INTERVAL_MS=1000)
+        [[ -z "${MINISS_METRICS_PUBLISH_MIN_MS:-}" ]] && server_env+=(MINISS_METRICS_PUBLISH_MIN_MS=500)
     fi
 
     cleanup
@@ -361,7 +372,7 @@ run_benchmark() {
 
     local perf_pid=""
     local rss_pid=""
-    run_wrk --latency -t1 -c10 -d3s --timeout 5s "${wrk_headers[@]}" "$addr" >/dev/null
+    run_wrk --latency -t1 -c10 -d3s --timeout 5s ${wrk_headers[@]+"${wrk_headers[@]}"} "$addr" >/dev/null
 
     # Start diagnostics only after warmup so task-clock/syscall/RSS samples
     # describe the measured window rather than the server startup and warmup.
@@ -372,7 +383,7 @@ run_benchmark() {
         rss_pid=$RSS_PID
     fi
 
-    run_wrk --latency -t"$THREADS" -c"$CONNECTIONS" -d"${DURATION}s" --timeout 10s "${wrk_headers[@]}" "$addr" >"$raw_log" 2>&1
+    run_wrk --latency -t"$THREADS" -c"$CONNECTIONS" -d"${DURATION}s" --timeout 10s ${wrk_headers[@]+"${wrk_headers[@]}"} "$addr" >"$raw_log" 2>&1
 
     if [[ -n "$perf_pid" && "$perf_pid" != "0" ]]; then
         wait "$perf_pid" >/dev/null 2>&1 || true

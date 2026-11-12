@@ -1,0 +1,87 @@
+id: release-verification-2026-11
+title: Linux release verification (tests + baseline-vs-candidate performance) before pushing 61 commits
+status: active
+baseline: f4187e8   # origin/main, the "previous version" the owner compares against
+candidate: b581f63  # local HEAD, 61 commits ahead of origin/main
+
+# Owner directive (2026-11-12)
+# "test on Linux only, using the OrbStack VM" and "confirm performance is not
+# below the previous version". Previous = GitHub remote commit origin/main =
+# f4187e8. Candidate = local HEAD = b581f63. Any later host commits are
+# docs-only and out of scope.
+#
+# This card is a VERIFICATION card, not a change card: the repository is on
+# committed state and the only files it may write are this card and the report.
+# The host tree carries a peer's in-flight docs (docs/DEVLOOP.md,
+# tasks/relax-eval.yaml); they are ignored, not touched.
+
+environment:
+  host: macOS (arm64), repo at /Users/huyan00/mycode/rust-miniss
+  vm: OrbStack machine "ubuntu" (arm64 Ubuntu plucky, 7 vCPU, 15 GB RAM)
+  access: ssh ubuntu@orb (OrbStack ssh-proxy; direct 192.168.139.22:22 is closed)
+  code_transfer: virtiofs mount /mnt/mac/Users/huyan00/mycode/rust-miniss -> git clone inside the VM
+  toolchain: rustc/cargo 1.96.0, just 1.59.0, wrk, taskset, perl (all preinstalled)
+
+deliverables:
+  1_linux_tests:
+    what: >-
+      `just check` on the CANDIDATE in the VM. This is the Linux-specific
+      coverage the release needs: check-backends compiles the io_uring AND
+      epoll cfg(io_backend) matrix, which macOS cannot compile at all.
+    legs:
+      - cargo fmt --all -- --check
+      - scripts/check_no_ignored_tests.sh
+      - cargo clippy --all-targets -- -D warnings
+      - cargo check --all-targets --all-features
+      - check-backends (MINISS_IO_BACKEND=io_uring, then =epoll)
+      - just test-regular
+      - just docs-audit
+    fallback: >-
+      If full `just check` is too heavy, the minimum is clippy + check
+      --all-targets --all-features + both backends + test-regular. Every leg
+      is recorded pass/fail individually; a skipped leg is reported as skipped,
+      never as passed.
+  2_performance:
+    what: >-
+      Baseline (f4187e8) vs candidate (b581f63) on the SAME VM session,
+      interleaved A/B/A/B so thermal and cache drift cancels.
+    scenarios:
+      - http echo, 1 worker, 32 keep-alive connections (bench-smoke shape)
+      - http echo, 4 workers, 32 keep-alive connections (multicore shape)
+    instrument: >-
+      bench/scripts/bench_http.sh (the repo's own recipe). Per AGENTS.md the
+      bench instrument is a ±40% magnitude device (DECISION_LOG 2026-10-17):
+      the only claim this card may support is "candidate is not
+      catastrophically below baseline" — throughput and p99 within run-to-run
+      noise of each other. No finer percentage claim is made.
+    evidence: /tmp/perf-<rev>-<round>.csv (summary.csv per run) + comparison table
+  3_report: docs/review/release-verification-2026-11-12.md
+    contents: per-leg test results, perf table (scenario x rev x round), one-line VERDICT
+
+allowed_files:
+  - tasks/release-verification-2026-11.yaml
+  - docs/review/release-verification-2026-11-12.md
+
+# Architecture audit (AGENTS.md MUST #8)
+# - No source change at all: this card adds one task card and one report.
+# - No shared state, locks, atomics, runtime creation, blocking calls or
+#   cross-core traffic is introduced. The VM work is build/test/benchmark
+#   execution of already-committed code.
+# - No new types, channels, sentinels or protocols (MUST NOT #10): the only
+#   new artifacts are two Markdown/YAML documents.
+# - Test hygiene: every benchmark server and wrk client is stopped after each
+#   run (bench_http.sh owns them via trap; the card additionally verifies no
+#   leftover http_echo/wrk processes in the VM and on the host).
+
+verdict_rule:
+  PASS: >-
+    every required test leg green on Linux AND candidate throughput/p99 within
+    run-to-run noise of baseline in both scenarios (no catastrophic regression)
+  FAIL: >-
+    any required test leg red, or a scenario where candidate is catastrophically
+    below baseline (outside the ±40% instrument class / outside the observed
+    round-to-round spread of the baseline itself)
+
+validation:
+  - just check (in the OrbStack VM, candidate b581f63)
+  - interleaved A/B/A/B bench_http.sh runs, baseline f4187e8 vs candidate b581f63
