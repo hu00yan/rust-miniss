@@ -569,8 +569,8 @@ fn inv2_cap_enforced_and_accounted_real() {
                     }
                     let _ = hold_rx.await;
                     // Closure propagation, then reclaim, then report.
-                    rust_miniss::timer::timeout(Duration::from_millis(300), async {
-                        rust_miniss::timer::sleep(Duration::from_millis(300)).await;
+                    rust_miniss::timer::timeout(Duration::from_millis(20), async {
+                        rust_miniss::timer::sleep(Duration::from_millis(20)).await;
                     })
                     .await
                     .ok();

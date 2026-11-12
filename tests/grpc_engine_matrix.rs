@@ -79,7 +79,7 @@ impl Echo for SlowEcho {
         request: tonic::Request<EchoRequest>,
     ) -> Result<tonic::Response<EchoResponse>, tonic::Status> {
         if request.into_inner().message == "slow" {
-            rust_miniss::timer::sleep(Duration::from_secs(30)).await;
+            rust_miniss::timer::sleep(Duration::from_secs(3)).await;
         }
         Ok(tonic::Response::new(EchoResponse {
             message: "done".to_string(),
@@ -381,7 +381,7 @@ async fn shutdown_with_timeout_reports_undrained_while_request_in_flight() {
     // Fire an RPC whose handler sleeps far beyond every window below; the
     // request is in flight while shutdown starts.
     let inflight = tokio::spawn(async move { client.echo("slow").await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     // Short wait: the in-flight request outlives the deadline, so the drain
     // cannot have completed — the bool must report that. Pins the `false`

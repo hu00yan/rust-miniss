@@ -233,7 +233,7 @@ fn quinn_zero_rtt_is_accepted_on_miniss() {
             let mut reply = first_conn.open_uni().await.unwrap();
             reply.write_all(b"ticket").await.unwrap();
             reply.finish().unwrap();
-            rust_miniss::timer::sleep(Duration::from_millis(100)).await;
+            rust_miniss::timer::sleep(Duration::from_millis(5)).await;
             drop(first_conn);
 
             let second = server_endpoint.accept().await.unwrap().accept().unwrap();

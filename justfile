@@ -165,9 +165,7 @@ chaos:
     echo "=== Chaos harness (用户空间敌意客户端；Tier 3，串行，有界） ==="
     start=$(date +%s)
     MINISS_CHAOS=1 cargo test \
-        --test chaos_harness_tcp \
-        --test chaos_harness_http \
-        --test chaos_harness_grpc \
+        --test test_chaos \
         -- --test-threads=1
     echo "=== chaos suite wall time: $(( $(date +%s) - start ))s (hard budget 300s) ==="
 
@@ -316,7 +314,7 @@ stress:
         MINISS_MATRIX_STRESS_DURATION_MS=3000 \
         MINISS_RETAINED_FD_ROUNDS=2 \
         MINISS_TCP_RETAINED_FD_ROUNDS=2 \
-        cargo test --test stress_test -- --test-threads=1
+        cargo test --test test_chaos stress_test -- --test-threads=1
 
 # Protocol/feature-complete test loop. This is explicit because it enables TLS,
 # QUIC/H3, and every optional backend feature; it is slower than the default

@@ -560,3 +560,189 @@ fn mio_generation_discipline_holds_across_a_clean_recycle() {
         "clean recycle reissues the same slot index under a bumped generation"
     );
 }
+
+mod buffer_pool_attacks {
+    use super::*;
+
+    fn write_all(pipe: &PipePair, payload: &[u8]) {
+        // SAFETY: the write end is owned by the test and valid for the call.
+        let written = unsafe {
+            libc::write(
+                pipe.write_end.as_raw_fd(),
+                payload.as_ptr().cast(),
+                payload.len(),
+            )
+        };
+        assert_eq!(written, payload.len() as isize, "short pipe write");
+    }
+
+    fn drain(
+        backend: &MioBackend,
+    ) -> Vec<(
+        rust_miniss::io::IoToken,
+        Result<CompletionKind, rust_miniss::io::IoError>,
+    )> {
+        match backend.drain_completions() {
+            Poll::Ready(completions) => completions,
+            Poll::Pending => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn readrent_midflight_cancel_rehands_staged_buffer_with_stale_content_intact() {
+        let pipe = PipePair::new();
+        let backend = MioBackend::new().expect("mio backend");
+
+        let mut staged = Buffer::with_capacity(64);
+        staged.resize(64, 0xAA);
+        let staged_ptr = staged.as_mut_ptr();
+
+        let token = backend
+            .submit(Op::ReadRent {
+                fd: pipe.read_end.as_raw_fd(),
+                buffer: staged,
+            })
+            .expect("read rent admitted");
+
+        assert!(backend.cancel(token), "mid-flight cancel succeeded");
+
+        let mut rehanded = Buffer::with_capacity(64);
+        assert_eq!(
+            rehanded.as_mut_ptr(),
+            staged_ptr,
+            "the recycled allocation was rehanded to the next rent immediately"
+        );
+
+        // SAFETY: the whole 64-byte allocation was initialized by `resize`
+        // above and is still intact.
+        unsafe { rehanded.set_len(64) };
+        assert!(
+            rehanded.as_ref().iter().all(|byte| *byte == 0xAA),
+            "stale staged content is handed to the new owner unpoisoned"
+        );
+    }
+
+    #[test]
+    fn readrent_completion_after_rehand_delivers_fresh_payload_to_the_reused_allocation() {
+        let pipe = PipePair::new();
+        let backend = MioBackend::new().expect("mio backend");
+
+        let mut staged = Buffer::with_capacity(64);
+        staged.resize(64, 0xAA);
+        let staged_ptr = staged.as_mut_ptr();
+
+        let first = backend
+            .submit(Op::ReadRent {
+                fd: pipe.read_end.as_raw_fd(),
+                buffer: staged,
+            })
+            .expect("first read rent admitted");
+
+        assert!(backend.cancel(first));
+        let mut rehanded = Buffer::with_capacity(64);
+        assert_eq!(rehanded.as_mut_ptr(), staged_ptr, "allocation reused");
+
+        let second = backend
+            .submit(Op::ReadRent {
+                fd: pipe.read_end.as_raw_fd(),
+                buffer: rehanded,
+            })
+            .expect("second read rent admitted");
+        assert_ne!(second.id(), first.id(), "mio tokens stay unique");
+
+        write_all(&pipe, b"PAYLOAD");
+        let completions = drain(&backend);
+        assert_eq!(
+            completions.len(),
+            1,
+            "exactly one completion: the cancelled op must stay silent"
+        );
+        let (token, result) = completions.into_iter().next().expect("one completion");
+        assert_eq!(
+            token, second,
+            "the completion belongs to the resubmitted op"
+        );
+        match result {
+            Ok(CompletionKind::ReadRent { buffer }) => {
+                assert_eq!(buffer.as_ref(), b"PAYLOAD");
+                assert_eq!(
+                    buffer.len(),
+                    7,
+                    "only the kernel-written length is published"
+                );
+                assert_eq!(
+                    buffer.as_ref().as_ptr(),
+                    staged_ptr as *const u8,
+                    "the payload landed in the reused allocation"
+                );
+            }
+            other => panic!("unexpected completion: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn readrent_normal_completion_publishes_only_the_kernel_written_length() {
+        let pipe = PipePair::new();
+        let backend = MioBackend::new().expect("mio backend");
+
+        let rented = Buffer::with_capacity(64);
+        let token = backend
+            .submit(Op::ReadRent {
+                fd: pipe.read_end.as_raw_fd(),
+                buffer: rented,
+            })
+            .expect("read rent admitted");
+
+        write_all(&pipe, b"XYZ");
+        let completions = drain(&backend);
+        assert_eq!(completions.len(), 1);
+        let (done, result) = completions.into_iter().next().expect("one completion");
+        assert_eq!(done, token);
+        match result {
+            Ok(CompletionKind::ReadRent { buffer }) => {
+                assert_eq!(buffer.as_ref(), b"XYZ");
+                assert_eq!(buffer.len(), 3);
+                assert_eq!(buffer.capacity(), 64);
+            }
+            other => panic!("unexpected completion: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn writerent_roundtrip_preserves_payload() {
+        let pipe = PipePair::new();
+        let backend = MioBackend::new().expect("mio backend");
+
+        let mut data = Buffer::with_capacity(8);
+        data.extend_from_slice(b"OUT");
+        let token = backend
+            .submit(Op::WriteRent {
+                fd: pipe.write_end.as_raw_fd(),
+                data,
+            })
+            .expect("write rent admitted");
+
+        let completions = drain(&backend);
+        assert_eq!(completions.len(), 1);
+        let (done, result) = completions.into_iter().next().expect("one completion");
+        assert_eq!(done, token);
+        match result {
+            Ok(CompletionKind::WriteRent { bytes_written, .. }) => {
+                assert_eq!(bytes_written, 3);
+            }
+            other => panic!("unexpected completion: {other:?}"),
+        }
+
+        let mut buf = [0u8; 8];
+        // SAFETY: the read end is owned by the test and buf outlives the call.
+        let n = unsafe {
+            libc::read(
+                pipe.read_end.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        assert_eq!(n, 3);
+        assert_eq!(&buf[..3], b"OUT");
+    }
+}
