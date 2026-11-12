@@ -64,6 +64,24 @@ Performance is tracked as reproducible Linux snapshots, not as a permanent
 throughput claim. See the [2026-07-15 source matrix](docs/review/performance-baseline-2026-07-14.md)
 and the [latest same-host A/B record](docs/review/performance-baseline-2026-10-15-vm.md).
 
+## Tutorial and ported examples
+
+[docs/TUTORIAL.md](docs/TUTORIAL.md) is the entry point for *using* the runtime:
+runnable examples, and for each one a diff table of what changes when
+Tokio-shaped code is brought here (runtime construction at startup, `!Send`
+shard-local state, no work stealing).
+
+| Example | What it is |
+|---|---|
+| [`examples/hello_world.rs`](examples/hello_world.rs) | smallest correct program; lock-free shard-local state |
+| [`examples/tokio_echo.rs`](examples/tokio_echo.rs) | TCP echo, ported from Tokio's `examples/echo.rs` (MIT) |
+| [`examples/tokio_chat.rs`](examples/tokio_chat.rs) | chat fan-out, ported from Tokio's `examples/chat.rs` (MIT) |
+| [`examples/grpc_echo_tutorial.rs`](examples/grpc_echo_tutorial.rs) | gRPC server **and** Tonic client over HTTP/2, no Tokio runtime |
+| [`examples/http_hyper_echo.rs`](examples/http_hyper_echo.rs) | HTTP/1.1 service on Hyper 1.x over miniss I/O |
+
+All of them terminate on their own (`cargo run --example <name>`), each with a
+bounded shutdown, so they are safe to run in CI.
+
 ## Environment variables
 
 The I/O backend is selected at build time (`MINISS_IO_BACKEND`, see `build.rs`).

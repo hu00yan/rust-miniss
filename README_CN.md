@@ -146,9 +146,18 @@ epoll/kqueue 后端上这些开关惰性。详见
 
 ## 示例
 
-- `examples/hello_world.rs` – 单线程运行时入门
+入门教程（含每个示例与 Tokio 的逐项差异表）：
+[docs/TUTORIAL.md](docs/TUTORIAL.md)。
+
+- `examples/hello_world.rs` – 单线程运行时入门（含 `Rc<RefCell<_>>` 无锁共享状态）
+- `examples/tokio_echo.rs` – TCP 回声，移植自 Tokio 的 `examples/echo.rs`（MIT）
+- `examples/tokio_chat.rs` – 聊天扇出，移植自 Tokio 的 `examples/chat.rs`（MIT）
+- `examples/grpc_echo_tutorial.rs` – gRPC 服务端 + Tonic 客户端，无 Tokio runtime
 - `examples/http_echo.rs` – HTTP/1.1 回声服务器
 - `examples/udp_buffered.rs` – 带缓冲 I/O 的 UDP 套接字
+
+上述示例都能自行退出（有界关停），可直接在 CI 中运行：
+`cargo run --example tokio_echo`。
 
 ### HTTP 回声服务器
 

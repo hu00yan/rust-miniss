@@ -1,0 +1,62 @@
+id: tokio-ported-examples
+title: Tutorial examples ported from Tokio with license attribution, adapted to thread-per-core
+status: active
+baseline: main
+
+# Design / grill
+# - Owner direction 2026-11-12: concrete examples teaching how to USE this
+#   runtime; port from Tokio's examples (tokio-rs/tokio, Apache-2.0) with
+#   attribution, adapted to thread-per-core form — NOT verbatim copies.
+# - Port these (each one file, runnable, documented):
+#   1. echo.rs -> examples/tokio_echo.rs (TCP echo; tokio::io AsyncReadExt on
+#      AsyncTcpStream, per-shard accept via the multicore listener recipe)
+#   2. chat.rs -> examples/tokio_chat.rs (adapt: tokio's broadcast becomes
+#      rust_miniss::sync watch/mpsc fan-out WITHIN one shard; document that a
+#      multi-shard chat would route via CoreMessage recipes and is out of
+#      scope for the tutorial)
+#   3. hello_world -> extend examples/hello_world.rs if it is minimal
+#   4. A gRPC end-to-end example (server + client in one file, reusing
+#      MinissGrpcServer + MinissGrpcTransport + the Echo service) — this is
+#      the "write a gRPC service" headline example
+#   5. A "porting from tokio" example pair in docs: NOT separate binaries —
+#      a docs/TUTORIAL.md section per example with a tokio-vs-miniss diff
+#      table (what line changed and why: runtime construction at startup,
+#      !Send state via Rc<RefCell>, no work-stealing assumptions)
+# - License: each ported file carries the Apache-2.0 attribution header
+#   ("Adapted from the Tokio project (tokio-rs/tokio), Apache License 2.0,
+#   original: <url>") and NOTICE-style note in docs/TUTORIAL.md. Our repo is
+#   Apache/MIT compatible — verify the repo LICENSE first and record the
+#   compatibility conclusion in the DECISION_LOG entry.
+# - Every example must compile under `cargo check --all-targets` and be
+#   smoke-runnable with a bounded exit (no infinite serve loop without an
+#   env/flag-bound; e.g. serve N requests then exit, or read bound from env
+#   with a small default) so CI can run them. arch-audit scans examples/ —
+#   zero hard-fail patterns.
+# - docs/TUTORIAL.md is the entry: "write an HTTP service" (hyper_rt),
+#   "write a gRPC service", "shared state without locks" (Rc<RefCell>
+#   selection order from src/sync.rs docs), "what you cannot do"
+#   (cross-shard sharing of !Send state, work-stealing assumptions).
+# Architecture audit: examples must not introduce shared mutable state,
+# locks, unbounded channels, or runtime creation beyond the startup
+# MultiCoreRuntime. They are documentation; simplicity beats cleverness.
+#
+# Emergent-concept registration: no new production concepts allowed — if an
+# example seems to need one, STOP and report instead of adding it.
+
+allowed_files:
+  - tasks/tokio-ported-examples.yaml
+  - examples/tokio_echo.rs
+  - examples/tokio_chat.rs
+  - examples/grpc_echo_tutorial.rs
+  - examples/hello_world.rs
+  - docs/TUTORIAL.md
+  - docs/DECISION_LOG.md
+  - Cargo.toml
+  - README.md
+  - README_CN.md
+
+validation:
+  - just fast
+  - just check
+  - cargo run --example tokio_echo (bounded smoke)
+  - cargo run --example grpc_echo_tutorial (bounded smoke)
