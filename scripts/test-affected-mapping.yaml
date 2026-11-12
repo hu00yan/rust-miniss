@@ -30,105 +30,105 @@ rules:
     comment: "io_uring 驱动(Linux-only 编译面):io_uring 测试腿 + epoll 编译检查(P2:改动不得让另一后端失去编译)"
     legs:
       - {platform: linux, backend: io_uring, cmd: "cargo test --lib io::uring -- --test-threads=1"}
-      - {platform: linux, backend: io_uring, cmd: "cargo test --test runtime_regressions --test vectored_io --test test_fast_poll -- --test-threads=1"}
+      - {platform: linux, backend: io_uring, cmd: "cargo test --test test_io -- --test-threads=1"}
       - {platform: linux, backend: epoll, cmd: "cargo check --all-targets --all-features"}
 
   - match: ["src/io/mio_poll.rs"]
     comment: "共享 mio 后端:epoll 腿(Linux)+ kqueue 腿(macOS)——D10/D12/D13/D23 的平台腿"
     legs:
-      - {platform: linux, backend: epoll, cmd: "cargo test --test runtime_regressions --test test_fast_poll --test fallback_buffer_init -- --test-threads=1"}
-      - {platform: macos, backend: host, cmd: "cargo test --test runtime_regressions --test test_fast_poll -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_io -- --test-threads=1"}
+      - {platform: macos, backend: host, cmd: "cargo test --test test_io -- --test-threads=1"}
 
   - match: ["src/io/mod.rs", "src/io/future.rs", "src/fs.rs"]
     comment: "后端中立 seam:两侧后端同套件(diff-audit 同型规则;P1 差分的测试面)"
     legs:
-      - {platform: linux, backend: io_uring, cmd: "cargo test --test runtime_regressions --test async_file_tests -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test runtime_regressions --test async_file_tests --test fallback_buffer_init -- --test-threads=1"}
-      - {platform: macos, backend: host, cmd: "cargo test --test runtime_regressions --test async_file_tests -- --test-threads=1"}
+      - {platform: linux, backend: io_uring, cmd: "cargo test --test test_io -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_io -- --test-threads=1"}
+      - {platform: macos, backend: host, cmd: "cargo test --test test_io -- --test-threads=1"}
 
   # ── 执行器 / 生命周期核心 ─────────────────────────────────────
   - match: ["src/multicore.rs", "src/executor.rs", "src/cpu.rs", "src/task.rs", "src/cancellation.rs", "src/timer/", "src/config.rs"]
-    comment: "lifecycle + shutdown 套件,双后端(#40/#42/D25/D27 类:调度与关闭时序必须跨后端验证;integration_multicore 为业主评审 2026-10-31 补)"
+    comment: "lifecycle + shutdown 套件,双后端(#40/#42/D25/D27 类:调度与关闭时序必须跨后端验证)"
     legs:
-      - {platform: linux, backend: io_uring, cmd: "cargo test --test multicore_tests --test shutdown_quiescence --test integration_multicore -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test multicore_tests --test shutdown_quiescence --test integration_multicore -- --test-threads=1"}
-      - {platform: macos, backend: host, cmd: "cargo test --test multicore_tests --test shutdown_quiescence --test integration_multicore -- --test-threads=1"}
+      - {platform: linux, backend: io_uring, cmd: "cargo test --test test_runtime -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_runtime -- --test-threads=1"}
+      - {platform: macos, backend: host, cmd: "cargo test --test test_runtime -- --test-threads=1"}
 
   - match: ["src/waker.rs", "tests/shuttle_waker_concurrency.rs"]
     comment: "waker 并发与调度:shuttle_waker_concurrency + lifecycle"
     legs:
-      - {platform: linux, backend: io_uring, cmd: "cargo test --test multicore_tests --test shutdown_quiescence --test integration_multicore --test shuttle_waker_concurrency -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test multicore_tests --test shutdown_quiescence --test integration_multicore --test shuttle_waker_concurrency -- --test-threads=1"}
-      - {platform: macos, backend: host, cmd: "cargo test --test multicore_tests --test shutdown_quiescence --test integration_multicore --test shuttle_waker_concurrency -- --test-threads=1"}
+      - {platform: linux, backend: io_uring, cmd: "cargo test --test test_runtime --test shuttle_waker_concurrency -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_runtime --test shuttle_waker_concurrency -- --test-threads=1"}
+      - {platform: macos, backend: host, cmd: "cargo test --test test_runtime --test shuttle_waker_concurrency -- --test-threads=1"}
 
   - match: ["src/metrics.rs"]
     comment: "指标系统:聚合不变量(merged total == fold of per-shard series;业主评审 2026-10-31 补)"
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --test metrics_aggregation -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --test test_runtime metrics_aggregation -- --test-threads=1"}
 
   - match: ["src/signal.rs"]
     comment: "信号处理:integration_signal(业主评审 2026-10-31 补)"
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --test integration_signal -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --test test_runtime integration_signal -- --test-threads=1"}
 
   # ── HTTP / 网络协议面 ─────────────────────────────────────────
   - match: ["src/net.rs", "src/net/", "tests/net_fault_injection.rs", "tests/net_udp.rs"]
-    comment: "net 模块:integration_http + vectored_io + net_fault_injection + net_udp 双后端"
+    comment: "net 模块:test_net + test_io 双后端"
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --test integration_http --test hyper_http1 --test hyper_http2 --test vectored_io --test net_fault_injection --test net_udp -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test integration_http --test vectored_io --test net_fault_injection --test net_udp -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --test test_net --test test_io -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_net --test test_io -- --test-threads=1"}
 
   - match: ["src/http.rs", "src/hyper_rt.rs", "src/compat.rs", "src/buffer.rs"]
-    comment: "integration_http + hyper + vectored_io 双后端;epoll 腿防止 parser/net 修复只在 io_uring 上被验证(D22 类;vectored_io 为业主评审 2026-10-31 补——net.rs 重度关联 poll_write 租约改造)"
+    comment: "test_net + test_io 双后端;epoll 腿防止 parser/net 修复只在 io_uring 上被验证"
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --test integration_http --test hyper_http1 --test hyper_http2 --test vectored_io -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test integration_http --test vectored_io -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --test test_net --test test_io -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_net --test test_io -- --test-threads=1"}
 
   # ── QUIC 适配面(QUIC 方法论 T2 落位) ─────────────────────────
   - match: ["src/quic.rs", "src/quic/", "tests/quic_lifecycle_props.rs", "tests/quic_tests.rs"]
-    comment: "quinn_h3 + quic_lifecycle_props + quic_tests 全特征套件:host + Linux epoll 腿"
+    comment: "test_protocols 全特征套件:host + Linux epoll 腿"
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --all-features --test quinn_h3 --test quic_lifecycle_props --test quic_tests -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --all-features --test quinn_h3 --test quic_lifecycle_props --test quic_tests -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --all-features --test test_protocols -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --all-features --test test_protocols -- --test-threads=1"}
 
   - match: ["src/tls.rs", "tests/tls_tests.rs"]
-    comment: "TLS 配置面:tls_tests —— quinn_h3 只覆盖 h3 握手,不覆盖 TLS 版本策略/证书加载(业主评审 2026-10-31 补)"
+    comment: "TLS 配置面:test_net —— quinn_h3 只覆盖 h3 握手,不覆盖 TLS 版本策略/证书加载"
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --all-features --test tls_tests -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --all-features --test tls_tests -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --all-features --test test_net -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --all-features --test test_net -- --test-threads=1"}
 
   # ── 租约状态机 / 线性类型状态架构 ──────────────────────────────
   - match: ["src/lease.rs", "tests/lease_adversarial.rs"]
-    comment: "租约状态机与对抗测试:lease_adversarial + buffer_pool_attacks"
+    comment: "租约状态机与对抗测试:test_io"
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --test lease_adversarial --test buffer_pool_attacks -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test lease_adversarial --test buffer_pool_attacks -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --test test_io lease_adversarial -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_io lease_adversarial -- --test-threads=1"}
 
   # ── gRPC / Tonic / Tower 适配面 ─────────────────────────────
-  - match: ["src/grpc.rs", "tests/tonic_grpc.rs", "tests/microservice_ux_test.rs"]
-    comment: "Tonic gRPC + Shard-local Tower 集成套件(单核/多核 SO_REUSEPORT 与 DST 故障注入)"
+  - match: ["src/grpc.rs", "tests/tonic_grpc.rs"]
+    comment: "Tonic gRPC + Shard-local Tower 集成套件:test_protocols"
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --test tonic_grpc --test microservice_ux_test -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test tonic_grpc --test microservice_ux_test -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --test test_protocols -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_protocols -- --test-threads=1"}
 
   # ── 测试文件本身被改 ──────────────────────────────────────────
-  - match: ["tests/shutdown_quiescence.rs", "tests/multicore_tests.rs"]
+  - match: ["tests/shutdown_quiescence.rs", "tests/multicore_tests.rs", "tests/test_runtime.rs"]
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --test multicore_tests --test shutdown_quiescence -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test shutdown_quiescence -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --test test_runtime -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_runtime shutdown_quiescence -- --test-threads=1"}
 
-  - match: ["tests/runtime_regressions.rs", "tests/vectored_io.rs", "tests/test_fast_poll.rs", "tests/fallback_buffer_init.rs", "tests/integration_io_backend.rs"]
+  - match: ["tests/runtime_regressions.rs", "tests/vectored_io.rs", "tests/test_fast_poll.rs", "tests/fallback_buffer_init.rs", "tests/test_io.rs"]
     comment: "后端回归文件被改:双后端腿"
     legs:
-      - {platform: linux, backend: io_uring, cmd: "cargo test --test runtime_regressions --test vectored_io --test test_fast_poll --test fallback_buffer_init --test integration_io_backend -- --test-threads=1"}
-      - {platform: linux, backend: epoll, cmd: "cargo test --test runtime_regressions --test test_fast_poll --test fallback_buffer_init --test integration_io_backend -- --test-threads=1"}
-      - {platform: macos, backend: host, cmd: "cargo test --test runtime_regressions --test test_fast_poll -- --test-threads=1"}
+      - {platform: linux, backend: io_uring, cmd: "cargo test --test test_io -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test test_io -- --test-threads=1"}
+      - {platform: macos, backend: host, cmd: "cargo test --test test_io -- --test-threads=1"}
 
-  - match: ["tests/integration_http.rs", "tests/hyper_http1.rs", "tests/hyper_http2.rs", "tests/quinn_h3.rs", "tests/tonic_grpc.rs", "tests/microservice_ux_test.rs"]
+  - match: ["tests/integration_http.rs", "tests/quinn_h3.rs", "tests/tonic_grpc.rs", "tests/test_net.rs", "tests/test_protocols.rs"]
     legs:
-      - {platform: any, backend: host, cmd: "cargo test --test integration_http --test hyper_http1 --test hyper_http2 --test quinn_h3 --test tonic_grpc --test microservice_ux_test --all-features -- --test-threads=1"}
+      - {platform: any, backend: host, cmd: "cargo test --test test_net --test test_protocols --all-features -- --test-threads=1"}
 
-  - match: ["tests/stress_test.rs", "tests/stress_timer_io.rs"]
+  - match: ["tests/stress_test.rs", "tests/test_chaos.rs"]
     comment: "stress 文件改动进不了 Tier 2 预算:提示跑 Tier 3(不静默)"
     legs:
       - {platform: any, backend: host, cmd: "echo 'AFFECTED-NOTE: stress files changed; run `just stress` (Tier 3) before merge'"}

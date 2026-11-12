@@ -5,6 +5,7 @@ edition = "2021"
 authors = ["Your Name"]
 description = "A Rust implementation of miniss - a toy Seastar-like async runtime"
 license = "MIT OR Apache-2.0"
+autotests = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
@@ -79,9 +80,7 @@ loom = "0.7"
 shuttle = "0.9.9"
 tokio = { version = "1", features = ["full"] }
 tempfile = "3.8"
-crc = "3.0"
 tracing = "0.1"
-reqwest = { version = "0.11", features = ["blocking"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-test = "0.2.5"
 rcgen = "0.13"
@@ -115,6 +114,43 @@ compio-quic = "0.8.2"
 compio-runtime = { version = "0.12", features = ["time"] }
 compio-driver = { version = "0.12", default-features = false, features = ["io-uring"] }
 stateright = "0.31.0"
+
+[[test]]
+name = "runtime_safety_models"
+path = "tests/runtime_safety_models.rs"
+
+[[test]]
+name = "stateright_models"
+path = "tests/stateright_models.rs"
+required-features = ["stateright-models"]
+
+[[test]]
+name = "shuttle_waker_concurrency"
+path = "tests/shuttle_waker_concurrency.rs"
+
+[[test]]
+name = "sync_primitives"
+path = "tests/sync_primitives.rs"
+
+[[test]]
+name = "test_runtime"
+path = "tests/test_runtime.rs"
+
+[[test]]
+name = "test_io"
+path = "tests/test_io.rs"
+
+[[test]]
+name = "test_net"
+path = "tests/test_net.rs"
+
+[[test]]
+name = "test_protocols"
+path = "tests/test_protocols.rs"
+
+[[test]]
+name = "test_chaos"
+path = "tests/test_chaos.rs"
 
 [[example]]
 name = "hello_world"

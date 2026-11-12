@@ -256,8 +256,8 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
                     &self,
                     request: tonic::Request<EchoRequest>,
                 ) -> Result<tonic::Response<EchoResponse>, tonic::Status> {
-                    // Sleep for 300ms, which exceeds the 50ms timeout layer
-                    rust_miniss::timer::sleep(Duration::from_millis(300)).await;
+                    // Sleep for 60ms, which exceeds the 20ms timeout layer
+                    rust_miniss::timer::sleep(Duration::from_millis(60)).await;
                     Ok(tonic::Response::new(EchoResponse {
                         message: request.into_inner().message,
                     }))
@@ -281,7 +281,7 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
                     worker_runtime
                         .spawn_local(async move {
                             use tower_layer::Layer;
-                            let timeout_layer = MinissTimeoutLayer::new(Duration::from_millis(50));
+                            let timeout_layer = MinissTimeoutLayer::new(Duration::from_millis(20));
                             let timed_echo = timeout_layer.layer(EchoServer::new(SlowEcho));
 
                             let builder =
