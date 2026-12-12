@@ -220,6 +220,21 @@ enum PendingOp {
     MkdirAt {
         path: std::ffi::CString,
     },
+    #[allow(dead_code)]
+    RenameAt {
+        oldpath: std::ffi::CString,
+        newpath: std::ffi::CString,
+    },
+    #[allow(dead_code)]
+    LinkAt {
+        oldpath: std::ffi::CString,
+        newpath: std::ffi::CString,
+    },
+    #[allow(dead_code)]
+    SymlinkAt {
+        target: std::ffi::CString,
+        linkpath: std::ffi::CString,
+    },
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1060,7 +1075,13 @@ impl UringBackend {
             | Op::WriteRent { fd, .. }
             | Op::SendZc { fd, .. }
             | Op::RecvMultishot { fd, .. } => Some(*fd),
-            Op::Nop | Op::Madvise { .. } | Op::UnlinkAt { .. } | Op::MkdirAt { .. } => None,
+            Op::Nop
+            | Op::Madvise { .. }
+            | Op::UnlinkAt { .. }
+            | Op::MkdirAt { .. }
+            | Op::RenameAt { .. }
+            | Op::LinkAt { .. }
+            | Op::SymlinkAt { .. } => None,
         }
     }
 
@@ -2796,6 +2817,73 @@ impl UringBackend {
                         .build();
                     (entry, PendingOp::MkdirAt { path: cpath })
                 }
+                Op::RenameAt {
+                    olddirfd,
+                    oldpath,
+                    newdirfd,
+                    newpath,
+                } => {
+                    let (cold, cnew) = (oldpath.clone(), newpath.clone());
+                    let entry = opcode::RenameAt::new(
+                        types::Fd(olddirfd),
+                        cold.as_ptr(),
+                        types::Fd(newdirfd),
+                        cnew.as_ptr(),
+                    )
+                    .build();
+                    (
+                        entry,
+                        PendingOp::RenameAt {
+                            oldpath: cold,
+                            newpath: cnew,
+                        },
+                    )
+                }
+                Op::LinkAt {
+                    olddirfd,
+                    oldpath,
+                    newdirfd,
+                    newpath,
+                } => {
+                    let (cold, cnew) = (oldpath.clone(), newpath.clone());
+                    let entry = opcode::LinkAt::new(
+                        types::Fd(olddirfd),
+                        cold.as_ptr(),
+                        types::Fd(newdirfd),
+                        cnew.as_ptr(),
+                    )
+                    .build();
+                    (
+                        entry,
+                        PendingOp::LinkAt {
+                            oldpath: cold,
+                            newpath: cnew,
+                        },
+                    )
+                }
+                Op::SymlinkAt {
+                    target,
+                    newdirfd,
+                    linkpath,
+                } => {
+                    let (ctarget, clink) = (target.clone(), linkpath.clone());
+                    // io-uring 0.7's builder order is (newdirfd, target,
+                    // linkpath) — fd first, unlike symlinkat(2)'s
+                    // (target, newdirfd, linkpath) argument order.
+                    let entry = opcode::SymlinkAt::new(
+                        types::Fd(newdirfd),
+                        ctarget.as_ptr(),
+                        clink.as_ptr(),
+                    )
+                    .build();
+                    (
+                        entry,
+                        PendingOp::SymlinkAt {
+                            target: ctarget,
+                            linkpath: clink,
+                        },
+                    )
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -3371,6 +3459,27 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 Ok(CompletionKind::MkdirAt)
+            }
+        }
+        PendingOp::RenameAt { .. } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::RenameAt)
+            }
+        }
+        PendingOp::LinkAt { .. } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::LinkAt)
+            }
+        }
+        PendingOp::SymlinkAt { .. } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::SymlinkAt)
             }
         }
         PendingOp::Nop => {

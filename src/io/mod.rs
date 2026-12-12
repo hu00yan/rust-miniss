@@ -1123,6 +1123,42 @@ pub enum Op {
         path: std::ffi::CString,
         mode: u32,
     },
+    /// Move a name (`renameat2(2)` with no extra flags /
+    /// `IORING_OP_RENAMEAT`) from `oldpath` under `olddirfd` to
+    /// `newpath` under `newdirfd`. Both path byte strings are owned by
+    /// the op for exactly the kernel-visible lifetime (same rule as
+    /// `UnlinkAt`); the two dirfd anchors are caller-kept-valid for
+    /// the await (`AT_FDCWD` from the public API). No descriptor lease:
+    /// anchors are not leased file descriptors.
+    /// Architecture audit: shard-local pending op plus two owned path
+    /// allocations only; no new channels, locks, atomics, runtime
+    /// creation, blocking calls on the shard thread, or cross-core
+    /// traffic.
+    RenameAt {
+        olddirfd: i32,
+        oldpath: std::ffi::CString,
+        newdirfd: i32,
+        newpath: std::ffi::CString,
+    },
+    /// Create a hard link (`linkat(2)` / `IORING_OP_LINKAT`) without
+    /// `AT_SYMLINK_FOLLOW`: the link names the path itself, never the
+    /// referent the kernel would have to guess at. Same ownership and
+    /// audit shape as `RenameAt`.
+    LinkAt {
+        olddirfd: i32,
+        oldpath: std::ffi::CString,
+        newdirfd: i32,
+        newpath: std::ffi::CString,
+    },
+    /// Create a symbolic link (`symlinkat(2)` / `IORING_OP_SYMLINKAT`):
+    /// `target` bytes are stored verbatim as the link contents (they
+    /// are not resolved, opened, or validated), `linkpath` is created
+    /// under `newdirfd`. Same ownership shape as `RenameAt`.
+    SymlinkAt {
+        target: std::ffi::CString,
+        newdirfd: i32,
+        linkpath: std::ffi::CString,
+    },
     Close {
         fd: i32,
     },
@@ -1346,6 +1382,12 @@ pub enum CompletionKind {
     UnlinkAt,
     /// Terminal result of [`Op::MkdirAt`].
     MkdirAt,
+    /// Terminal result of [`Op::RenameAt`].
+    RenameAt,
+    /// Terminal result of [`Op::LinkAt`].
+    LinkAt,
+    /// Terminal result of [`Op::SymlinkAt`].
+    SymlinkAt,
     Close,
     ReadFile {
         bytes_read: usize,

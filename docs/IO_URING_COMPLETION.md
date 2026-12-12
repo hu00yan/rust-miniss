@@ -46,6 +46,9 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_MADVISE` | `fs::advise_memory` free function (`MADV_*` constants in `src/fs.rs`); no fd and no descriptor lease — range validity is the caller's proof | io_uring `IORING_OP_MADVISE` (SQE built directly, `descriptor_fd` is `None`); epoll thread pool `madvise(2)` with the same no-lease gate as `Nop`; macOS `Unsupported` | `test_async_file_madvise_completes_and_validates` |
 | `IORING_OP_UNLINKAT` | `fs::remove_file_at` / `fs::remove_dir_at` (`AT_REMOVEDIR` in `src/fs.rs`); owned `CString` path bytes ride the pending op — no lease (`AT_FDCWD` anchor) | io_uring `IORING_OP_UNLINKAT` (`flags` builder; path allocation kept alive by the slab pending op); epoll thread pool `unlinkat(2)` with the same no-lease gate as `Madvise`; macOS `Unsupported` | `test_async_file_unlink_and_mkdir_at`, `test_async_file_path_ops_match_name_model` |
 | `IORING_OP_MKDIRAT` | `fs::create_dir_at` (raw mode word, umask applies); same owned-path shape | io_uring `IORING_OP_MKDIRAT` (`MkDirAt` opcode, `mode` builder); epoll thread pool `mkdirat(2)`; macOS `Unsupported` | `test_async_file_unlink_and_mkdir_at` |
+| `IORING_OP_RENAMEAT` | `fs::rename_at` (two owned path allocations; `renameat2` flags 0) | io_uring `IORING_OP_RENAMEAT` (both paths kept alive by the slab pending op); epoll thread pool `renameat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at`, `test_async_file_two_path_ops_match_name_model` |
+| `IORING_OP_LINKAT` | `fs::hard_link_at` (flags 0, never `AT_SYMLINK_FOLLOW`) | io_uring `IORING_OP_LINKAT`; epoll thread pool `linkat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at`, `test_async_file_two_path_ops_match_name_model` |
+| `IORING_OP_SYMLINKAT` | `fs::sym_link_at` (target bytes stored verbatim) | io_uring `IORING_OP_SYMLINKAT` (builder order is fd-first, unlike `symlinkat(2)`); epoll thread pool `symlinkat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at` |
 
 Both are fd-based unit completions mirroring `Fsync` exactly:
 `Op`/`CompletionKind` (`src/io/mod.rs`), `PendingOp` + `FileTarget`
@@ -65,9 +68,8 @@ flaky timing symptom.
 
 - **P1 path operations:** `OPENAT`/`OPENAT2` (needs path storage lifetime in
   `PendingOp` and an async-open design; `AsyncFile` construction is
-  documented-synchronous today — API decision first), `RENAMEAT`,
-  `LINKAT`, `SYMLINKAT` (path-storage lifetime now proven by the
-  `UNLINKAT`/`MKDIRAT` batch).
+  documented-synchronous today — API decision first; path-storage
+  lifetime now proven by the `UNLINKAT`/`MKDIRAT`/`RENAMEAT` batches).
 - **P2 syscalls:** `EPOLL_CTL`, `SPLICE`, `TEE`, `SHUTDOWN` (likely folds
   into existing socket close shapes), `WAITID`, `FUTEX_WAIT/WAKE/WAITV`,
   `SOCKET`, `BIND`, `LISTEN` (accept-listener construction is sync today).

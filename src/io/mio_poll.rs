@@ -430,6 +430,95 @@ fn mkdir_at_path(dirfd: i32, path: std::ffi::CString, mode: u32) -> io::Result<C
     }
 }
 
+/// `renameat(2)` on Linux; every other platform reports `Unsupported`.
+/// Both owned paths travel into the thread-pool job, so the
+/// kernel-visible bytes outlive the call by construction.
+fn rename_at_paths(
+    olddirfd: i32,
+    oldpath: std::ffi::CString,
+    newdirfd: i32,
+    newpath: std::ffi::CString,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: anchors are `AT_FDCWD` from the public API (or
+        // caller-kept-valid); both paths are owned NUL-terminated
+        // storage living in this job until the call returns.
+        let rc = unsafe { libc::renameat(olddirfd, oldpath.as_ptr(), newdirfd, newpath.as_ptr()) };
+        if rc == 0 {
+            Ok(CompletionKind::RenameAt)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (olddirfd, oldpath, newdirfd, newpath);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "renameat requires Linux",
+        ))
+    }
+}
+
+/// `linkat(2)` (no `AT_SYMLINK_FOLLOW`) on Linux; every other platform
+/// reports `Unsupported`. Same ownership shape as `rename_at_paths`.
+fn link_at_paths(
+    olddirfd: i32,
+    oldpath: std::ffi::CString,
+    newdirfd: i32,
+    newpath: std::ffi::CString,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: same contract as `rename_at_paths`; flags 0 names the
+        // path itself, never following a final symlink.
+        let rc = unsafe { libc::linkat(olddirfd, oldpath.as_ptr(), newdirfd, newpath.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(CompletionKind::LinkAt)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (olddirfd, oldpath, newdirfd, newpath);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "linkat requires Linux",
+        ))
+    }
+}
+
+/// `symlinkat(2)` on Linux; every other platform reports
+/// `Unsupported`. `target` bytes are stored verbatim as the link
+/// contents. Same ownership shape as `rename_at_paths`.
+fn symlink_at_paths(
+    target: std::ffi::CString,
+    newdirfd: i32,
+    linkpath: std::ffi::CString,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: same contract as `rename_at_paths`; the kernel copies
+        // the target bytes into the inode and never dereferences them.
+        let rc = unsafe { libc::symlinkat(target.as_ptr(), newdirfd, linkpath.as_ptr()) };
+        if rc == 0 {
+            Ok(CompletionKind::SymlinkAt)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, newdirfd, linkpath);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinkat requires Linux",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 const SOCKET_WRITE_FLAGS: libc::c_int = 0;
 #[cfg(not(target_os = "macos"))]
@@ -918,6 +1007,9 @@ impl IoProvider for MioBackend {
                 | Op::Madvise { .. }
                 | Op::UnlinkAt { .. }
                 | Op::MkdirAt { .. }
+                | Op::RenameAt { .. }
+                | Op::LinkAt { .. }
+                | Op::SymlinkAt { .. }
         ) {
             None
         } else {
@@ -1492,6 +1584,100 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::RenameAt {
+                    olddirfd,
+                    oldpath,
+                    newdirfd,
+                    newpath,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let (old_dir_copy, new_dir_copy) = (*olddirfd, *newdirfd);
+                    let (old_owned, new_owned) = (oldpath.clone(), newpath.clone());
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            rename_at_paths(old_dir_copy, old_owned, new_dir_copy, new_owned)
+                                .map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::LinkAt {
+                    olddirfd,
+                    oldpath,
+                    newdirfd,
+                    newpath,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let (old_dir_copy, new_dir_copy) = (*olddirfd, *newdirfd);
+                    let (old_owned, new_owned) = (oldpath.clone(), newpath.clone());
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            link_at_paths(old_dir_copy, old_owned, new_dir_copy, new_owned)
+                                .map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::SymlinkAt {
+                    target,
+                    newdirfd,
+                    linkpath,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let new_dir_copy = *newdirfd;
+                    let (target_owned, link_owned) = (target.clone(), linkpath.clone());
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = symlink_at_paths(target_owned, new_dir_copy, link_owned)
+                            .map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Close { fd } => {
                     let result = {
                         // SAFETY: Close consumes the raw fd for this operation;
@@ -1862,7 +2048,13 @@ impl IoProvider for MioBackend {
                 // fd-less ops (Nop/Madvise) were never registered; every
                 // other op deregisters on its leased (or raw) fd.
                 let op_fd = match &op {
-                    Op::Nop | Op::Madvise { .. } | Op::UnlinkAt { .. } | Op::MkdirAt { .. } => None,
+                    Op::Nop
+                    | Op::Madvise { .. }
+                    | Op::UnlinkAt { .. }
+                    | Op::MkdirAt { .. }
+                    | Op::RenameAt { .. }
+                    | Op::LinkAt { .. }
+                    | Op::SymlinkAt { .. } => None,
                     other => Some(leased_fd.unwrap_or_else(|| other.as_raw_fd())),
                 };
                 if let Some(raw_fd) = op_fd {
@@ -2623,7 +2815,13 @@ impl AsRawFd for Op {
             Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => fd,
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
-            Op::Nop | Op::Madvise { .. } | Op::UnlinkAt { .. } | Op::MkdirAt { .. } => {
+            Op::Nop
+            | Op::Madvise { .. }
+            | Op::UnlinkAt { .. }
+            | Op::MkdirAt { .. }
+            | Op::RenameAt { .. }
+            | Op::LinkAt { .. }
+            | Op::SymlinkAt { .. } => {
                 panic!("no file descriptor")
             }
         }

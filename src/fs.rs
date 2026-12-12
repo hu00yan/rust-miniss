@@ -194,6 +194,70 @@ async fn run_path_op(op: Op, expect: CompletionKind) -> io::Result<()> {
     }
 }
 
+/// Asynchronous `renameat2(AT_FDCWD, old, AT_FDCWD, new, 0)`: move a
+/// name, atomically replacing a file destination (directories keep
+/// their usual `rename(2)` rules).
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `renameat2` moves the name before returning; a missing source is `ENOENT` | `Ok(())` only after the terminal completion; the kernel error kind surfaces unchanged | io_uring: one `IORING_OP_RENAMEAT` through the ring (both path allocations owned by the pending op); mio/epoll: one `renameat` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_rename_link_symlink_at`, `test_async_file_two_path_ops_match_name_model` |
+///
+/// Architecture audit: shard-local pending op plus two owned path
+/// allocations only; no lease, shared state, locks, atomics, runtime
+/// creation, blocking calls on the shard thread, or cross-core traffic.
+pub async fn rename_at(oldpath: &Path, newpath: &Path) -> io::Result<()> {
+    let op = Op::RenameAt {
+        olddirfd: libc::AT_FDCWD,
+        oldpath: path_cstring(oldpath)?,
+        newdirfd: libc::AT_FDCWD,
+        newpath: path_cstring(newpath)?,
+    };
+    run_path_op(op, CompletionKind::RenameAt).await
+}
+
+/// Asynchronous `linkat(AT_FDCWD, old, AT_FDCWD, new, 0)`: create a
+/// hard link; the new name shares the source inode and survives its
+/// unlink.
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `linkat` creates the second name before returning; an existing destination is `EEXIST` | `Ok(())` only after the terminal completion; the kernel error kind surfaces unchanged | Same shape as [`rename_at`] with `IORING_OP_LINKAT` / thread-pool `linkat` | `test_async_file_rename_link_symlink_at`, `test_async_file_two_path_ops_match_name_model` |
+///
+/// Architecture audit: same as [`rename_at`].
+pub async fn hard_link_at(oldpath: &Path, newpath: &Path) -> io::Result<()> {
+    let op = Op::LinkAt {
+        olddirfd: libc::AT_FDCWD,
+        oldpath: path_cstring(oldpath)?,
+        newdirfd: libc::AT_FDCWD,
+        newpath: path_cstring(newpath)?,
+    };
+    run_path_op(op, CompletionKind::LinkAt).await
+}
+
+/// Asynchronous `symlinkat(target, AT_FDCWD, linkpath)`: create a
+/// symbolic link whose contents are exactly `target`'s bytes (never
+/// resolved or validated here).
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `symlinkat` stores the target bytes and returns; the referent need not exist | `Ok(())` only after the terminal completion; `read_link` returns the stored bytes unchanged | Same shape as [`rename_at`] with `IORING_OP_SYMLINKAT` / thread-pool `symlinkat` | `test_async_file_rename_link_symlink_at` |
+///
+/// Architecture audit: same as [`rename_at`].
+pub async fn sym_link_at(target: &Path, linkpath: &Path) -> io::Result<()> {
+    let op = Op::SymlinkAt {
+        target: path_cstring(target)?,
+        newdirfd: libc::AT_FDCWD,
+        linkpath: path_cstring(linkpath)?,
+    };
+    run_path_op(op, CompletionKind::SymlinkAt).await
+}
+
 pub async fn advise_memory(addr: usize, len: usize, advice: i32) -> io::Result<()> {
     let op = Op::Madvise { addr, len, advice };
     let token = with_io_state(|state| state.io_backend.submit(op));

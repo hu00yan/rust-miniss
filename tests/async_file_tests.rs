@@ -871,3 +871,177 @@ fn test_async_file_path_ops_match_name_model() {
         }
     });
 }
+
+/// Pin for two-path operations `fs::rename_at` / `fs::hard_link_at` /
+/// `fs::sym_link_at`
+/// (`IORING_OP_RENAMEAT` / `IORING_OP_LINKAT` / `IORING_OP_SYMLINKAT`
+/// on io_uring, `renameat(2)` / `linkat(2)` / `symlinkat(2)` on the
+/// epoll/mio thread pool): rename moves the name; a hard link shares
+/// the inode and survives unlink of one name; a symlink carries its
+/// target verbatim and retargets. On macOS all three are
+/// `ErrorKind::Unsupported`.
+#[test]
+fn test_async_file_rename_link_symlink_at() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let dir = temp_dir.path().to_path_buf();
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        let link = dir.join("hard.txt");
+        let sym = dir.join("soft.txt");
+
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(&src, b"payload").expect("seed");
+            rust_miniss::fs::rename_at(&src, &dst)
+                .await
+                .expect("rename");
+            assert!(!src.exists() && dst.exists(), "rename must move the name");
+
+            rust_miniss::fs::hard_link_at(&dst, &link)
+                .await
+                .expect("hard link");
+            assert_eq!(std::fs::read(&link).expect("read link"), b"payload");
+            rust_miniss::fs::remove_file_at(&dst)
+                .await
+                .expect("unlink dst");
+            assert!(!dst.exists() && link.exists(), "hard link must survive");
+            assert_eq!(std::fs::read(&link).expect("read link"), b"payload");
+
+            rust_miniss::fs::sym_link_at(&link, &sym)
+                .await
+                .expect("symlink");
+            let target = std::fs::read_link(&sym).expect("readlink");
+            assert_eq!(target, link);
+            assert_eq!(std::fs::read(&sym).expect("read via link"), b"payload");
+
+            // Renaming onto an existing file replaces it.
+            std::fs::write(&dst, b"new").expect("seed dst");
+            rust_miniss::fs::rename_at(&link, &dst)
+                .await
+                .expect("rename over");
+            assert_eq!(std::fs::read(&dst).expect("read dst"), b"payload");
+            assert!(!link.exists());
+            // Missing source surfaces NotFound.
+            let err = rust_miniss::fs::rename_at(&link, &sym)
+                .await
+                .expect_err("rename missing must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for outcome in [
+                rust_miniss::fs::rename_at(&src, &dst).await,
+                rust_miniss::fs::hard_link_at(&dst, &link).await,
+                rust_miniss::fs::sym_link_at(&link, &sym).await,
+            ] {
+                let err = outcome.expect_err("two-path ops require Linux");
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+            }
+        }
+    });
+}
+
+/// Deterministic model for rename/link. Fixed-seed LCG generates
+/// create/rename/hardlink/unlink over six names under one temp root,
+/// with a model of name -> inode-identity per entry (hard-linked names
+/// share an identity). After every step the on-disk name set and the
+/// identity grouping must equal the model. This fails if a backend
+/// swaps the path arguments, copies instead of linking, or resolves
+/// against the wrong directory.
+#[test]
+fn test_async_file_two_path_ops_match_name_model() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let root = temp_dir.path().to_path_buf();
+        // Model: name -> group id (names sharing a group are hard links
+        // to one inode). Groups are allocated monotonically.
+        let mut model: BTreeMap<String, u64> = BTreeMap::new();
+        let mut next_group: u64 = 1;
+        let mut rng = Lcg(0x5eed_2026_1217);
+        let exists = |model: &BTreeMap<String, u64>, name: &str| model.contains_key(name);
+        for step in 0..40u64 {
+            let a = format!("n{}", rng.next() % 6);
+            let b = format!("n{}", rng.next() % 6);
+            let pa = root.join(&a);
+            let pb = root.join(&b);
+            let op = rng.next() % 4;
+            #[cfg(target_os = "linux")]
+            {
+                match op {
+                    0 if !exists(&model, &a) => {
+                        std::fs::write(&pa, b"x").expect("seed");
+                        model.insert(a.clone(), next_group);
+                        next_group += 1;
+                    }
+                    1 if exists(&model, &a) && !exists(&model, &b) && a != b => {
+                        rust_miniss::fs::rename_at(&pa, &pb)
+                            .await
+                            .unwrap_or_else(|e| panic!("step {step} rename {a}->{b}: {e}"));
+                        let g = model.remove(&a).expect("src in model");
+                        model.insert(b.clone(), g);
+                    }
+                    2 if exists(&model, &a) && !exists(&model, &b) && a != b => {
+                        rust_miniss::fs::hard_link_at(&pa, &pb)
+                            .await
+                            .unwrap_or_else(|e| panic!("step {step} link {a}->{b}: {e}"));
+                        let g = model[&a];
+                        model.insert(b.clone(), g);
+                    }
+                    3 if exists(&model, &a) => {
+                        rust_miniss::fs::remove_file_at(&pa)
+                            .await
+                            .unwrap_or_else(|e| panic!("step {step} unlink {a}: {e}"));
+                        model.remove(&a);
+                    }
+                    _ => {}
+                }
+                // Compare name set, and group by real inode.
+                let mut disk: BTreeMap<String, u64> = BTreeMap::new();
+                for entry in std::fs::read_dir(&root).expect("read root") {
+                    let e = entry.expect("entry");
+                    let meta = e.metadata().expect("meta");
+                    disk.insert(e.file_name().to_string_lossy().into_owned(), meta.ino());
+                }
+                let disk_names: std::collections::BTreeSet<&String> = disk.keys().collect();
+                let model_names: std::collections::BTreeSet<&String> = model.keys().collect();
+                assert_eq!(disk_names, model_names, "step {step} names");
+                // Same group <=> same inode; different group <=> different inode.
+                let names: Vec<&String> = model.keys().collect();
+                for i in 0..names.len() {
+                    for j in (i + 1)..names.len() {
+                        let same_group = model[names[i]] == model[names[j]];
+                        let same_inode = disk[names[i]] == disk[names[j]];
+                        assert_eq!(
+                            same_group, same_inode,
+                            "step {step} grouping {} vs {}",
+                            names[i], names[j]
+                        );
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let err = rust_miniss::fs::rename_at(&pa, &pb)
+                    .await
+                    .expect_err("two-path ops require Linux");
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+                break;
+            }
+        }
+    });
+}

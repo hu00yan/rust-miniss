@@ -235,3 +235,7 @@ The fd-less op needed three mio spots the host compiler also flags only when exe
 ## 2026-12-13 (unlinkat/mkdirat batch, measured)
 
 Path bytes are the new kernel-visible storage class: owned `CString` in the shard-local pending op (io_uring) or inside the thread-pool closure (epoll), never a borrowed `&Path` across the await. The host `cargo check --lib` was 2.86s green; the VM io_uring leg (9.05s) caught the one thing the host cannot see — `PendingOp::UnlinkAt/MkdirAt::path` is keep-alive-only, and `#![deny(warnings)]` makes that a hard compile error, hence the scoped `#[allow(dead_code)]` with the lifetime comment. Epoll leg green at 5.27s on the first VM run. Rule stands: batch the edits, one host check for the exhaustive-match surface, VM legs judge the Linux-only code.
+
+## 2026-12-13 (renameat/linkat/symlinkat batch, measured)
+
+Two-path ops reuse the owned-path shape from the unlink/mkdir batch; the only new facts were io-uring builder details the host cannot see: `SymlinkAt::new` is fd-first (unlike `symlinkat(2)`), and the mio submit lease gate is a *fourth* `matches!` site for fd-less ops (the earlier batch extended three; the compiler's exhaustiveness on `AsRawFd` caught the panic arm, but only running the host Unsupported branch caught the gate). VM rebuilds 6.51s/5.66s both green after the two fixes; host check 2.39s.
