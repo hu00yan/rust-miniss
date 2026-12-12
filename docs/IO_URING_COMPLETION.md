@@ -40,6 +40,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_FALLOCATE` | `AsyncFile::allocate`, `AsyncFile::punch_hole` (mode words `FALLOC_FL_*` in `src/fs.rs`) | io_uring `IORING_OP_FALLOCATE`; epoll thread pool `fallocate(2)`; macOS `Unsupported` | `test_async_file_fallocate_allocate_and_punch_hole` |
 | `IORING_OP_SYNC_FILE_RANGE` | `AsyncFile::sync_file_range` (raw flags, `SYNC_FILE_RANGE_*` consts; `nbytes: u32` matches SQE width on both backends) | io_uring `IORING_OP_SYNC_FILE_RANGE`; epoll thread pool `sync_file_range(2)`; macOS `Unsupported` | `test_async_file_sync_file_range_completes` |
 | `IORING_OP_WRITEV` (files) | `AsyncFile::write_vectored_at` (`IOV_MAX` bound in `src/fs.rs`) | io_uring `IORING_OP_WRITEV` positioned; epoll thread pool `pwritev(2)`; macOS `pwritev` thread pool | `test_async_file_write_vectored_at_writes_shards_in_order`, `test_async_file_positioned_writes_match_reference_model` |
+| `IORING_OP_STATX` | `AsyncFile::metadata` returning owned `fs::FileMetadata` (`STATX_*` masks in `src/fs.rs`) | io_uring `IORING_OP_STATX` (empty path + `AT_EMPTY_PATH`; builder takes `Fd` only, so fixed-file submissions use the leased raw fd); epoll thread pool `statx(2)`; macOS `Unsupported` | `test_async_file_metadata_reports_snapshot`, `test_async_file_metadata_matches_write_model` |
 
 Both are fd-based unit completions mirroring `Fsync` exactly:
 `Op`/`CompletionKind` (`src/io/mod.rs`), `PendingOp` + `FileTarget`
@@ -57,9 +58,7 @@ flaky timing symptom.
 
 ## Missing, VM-testable — sequenced
 
-- **P1 file metadata/data:** `STATX` (owned snapshot
-  completion type; replaces blocking metadata reads), `FTRUNCATE`,
-  `FADVISE`, `MADVISE`.
+- **P1 file metadata/data:** `FTRUNCATE`, `FADVISE`, `MADVISE`.
 - **P1 path operations:** `OPENAT`/`OPENAT2` (needs path storage lifetime in
   `PendingOp` and an async-open design; `AsyncFile` construction is
   documented-synchronous today — API decision first), `RENAMEAT`,

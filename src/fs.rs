@@ -34,6 +34,146 @@ pub const SYNC_FILE_RANGE_WRITE: u32 = 4;
 /// call. Equals POSIX `IOV_MAX` and Linux `UIO_MAXIOV`, so the bound is
 /// identical on every backend and kernel instead of backend specific.
 pub const IOV_MAX: usize = 1024;
+/// `statx(2)` mask bit: file type is present in the snapshot.
+pub const STATX_TYPE: u32 = 0x0001;
+/// `statx(2)` mask bit: file mode is present in the snapshot.
+pub const STATX_MODE: u32 = 0x0002;
+/// `statx(2)` mask bit: link count is present in the snapshot.
+pub const STATX_NLINK: u32 = 0x0004;
+/// `statx(2)` mask bit: user id is present in the snapshot.
+pub const STATX_UID: u32 = 0x0008;
+/// `statx(2)` mask bit: group id is present in the snapshot.
+pub const STATX_GID: u32 = 0x0010;
+/// `statx(2)` mask bit: last access time is present in the snapshot.
+pub const STATX_ATIME: u32 = 0x0020;
+/// `statx(2)` mask bit: last modification time is present in the snapshot.
+pub const STATX_MTIME: u32 = 0x0040;
+/// `statx(2)` mask bit: last status change time is present in the snapshot.
+pub const STATX_CTIME: u32 = 0x0080;
+/// `statx(2)` mask bit: inode number is present in the snapshot.
+pub const STATX_INO: u32 = 0x0100;
+/// `statx(2)` mask bit: file size is present in the snapshot.
+pub const STATX_SIZE: u32 = 0x0200;
+/// `statx(2)` mask bit: allocated blocks are present in the snapshot.
+pub const STATX_BLOCKS: u32 = 0x0400;
+/// `statx(2)` mask bit: creation time is present in the snapshot.
+pub const STATX_BTIME: u32 = 0x0800;
+/// `statx(2)` basic-stats mask: every field of `std::fs::Metadata` plus btime.
+pub const STATX_BASIC_STATS: u32 = 0x07ff;
+/// `statx(2)` mount id is present in the snapshot.
+pub const STATX_MNT_ID: u32 = 0x1000;
+
+/// Owned `statx(2)` snapshot returned by [`AsyncFile::metadata`].
+/// Fields that the kernel did not report are zero; consult `mask` before
+/// trusting a field. Mirrors the `libc::statx` basic-stats shape without
+/// exposing the raw C struct across the public API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMetadata {
+    mask: u32,
+    mode: u16,
+    size: u64,
+    inode: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    blocks: u64,
+    atime: (i64, u32),
+    mtime: (i64, u32),
+    ctime: (i64, u32),
+    btime: (i64, u32),
+}
+
+impl FileMetadata {
+    /// Which fields the kernel actually filled (a [`STATX_*`] bitmask).
+    pub fn mask(&self) -> u32 {
+        self.mask
+    }
+    /// Raw `st_mode` word (file type in `0o170000`, permissions below).
+    pub fn mode(&self) -> u16 {
+        self.mode
+    }
+    /// File size in bytes when [`STATX_SIZE`] is set, else `0`.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    /// Inode number when [`STATX_INO`] is set, else `0`.
+    pub fn inode(&self) -> u64 {
+        self.inode
+    }
+    /// Hard-link count when [`STATX_NLINK`] is set, else `0`.
+    pub fn nlink(&self) -> u32 {
+        self.nlink
+    }
+    /// Owner user id when [`STATX_UID`] is set, else `0`.
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+    /// Owner group id when [`STATX_GID`] is set, else `0`.
+    pub fn gid(&self) -> u32 {
+        self.gid
+    }
+    /// Allocated 512-byte blocks when [`STATX_BLOCKS`] is set, else `0`.
+    pub fn blocks(&self) -> u64 {
+        self.blocks
+    }
+    /// `(sec, nsec)` access time when [`STATX_ATIME`] is set.
+    pub fn atime(&self) -> (i64, u32) {
+        self.atime
+    }
+    /// `(sec, nsec)` modification time when [`STATX_MTIME`] is set.
+    pub fn mtime(&self) -> (i64, u32) {
+        self.mtime
+    }
+    /// `(sec, nsec)` status-change time when [`STATX_CTIME`] is set.
+    pub fn ctime(&self) -> (i64, u32) {
+        self.ctime
+    }
+    /// `(sec, nsec)` creation time when [`STATX_BTIME`] is set.
+    pub fn btime(&self) -> (i64, u32) {
+        self.btime
+    }
+    /// True when the mode word names a regular file.
+    pub fn is_file(&self) -> bool {
+        self.mode & 0o170000 == 0o100000
+    }
+    /// True when the mode word names a directory.
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0o170000 == 0o040000
+    }
+
+    /// Decode one kernel-filled snapshot. Crate-private: only the two
+    /// backends construct snapshots, from their own kernel buffer.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn from_raw(
+        mask: u32,
+        mode: u16,
+        size: u64,
+        inode: u64,
+        nlink: u32,
+        uid: u32,
+        gid: u32,
+        blocks: u64,
+        atime: (i64, u32),
+        mtime: (i64, u32),
+        ctime: (i64, u32),
+        btime: (i64, u32),
+    ) -> Self {
+        Self {
+            mask,
+            mode,
+            size,
+            inode,
+            nlink,
+            uid,
+            gid,
+            blocks,
+            atime,
+            mtime,
+            ctime,
+            btime,
+        }
+    }
+}
 
 /// An asynchronous file handle.
 ///
@@ -347,6 +487,30 @@ impl AsyncFile {
     /// Architecture audit: shard-local pending op + descriptor lease only;
     /// no shared state, locks, atomics, runtime creation, blocking calls on
     /// the shard thread, or cross-core traffic.
+    /// Asynchronous `statx(2)` snapshot of this file (`AT_EMPTY_PATH` on
+    /// the descriptor itself; the path is never consulted).
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `statx(fd, "", AT_EMPTY_PATH, mask, buf)` fills `buf` before returning | `Ok(FileMetadata)` only after the terminal completion carrying the kernel-filled snapshot; unreported fields are zero and `mask` says which are real | io_uring: one `IORING_OP_STATX` through the ring; mio/epoll: one `statx` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_metadata_reports_snapshot`, `test_async_file_metadata_matches_write_model` |
+    ///
+    /// Architecture audit: shard-local pending op plus boxed kernel-visible
+    /// snapshot storage only; no shared state, locks, atomics, runtime
+    /// creation, blocking calls on the shard thread, or cross-core traffic.
+    pub async fn metadata(&self) -> io::Result<FileMetadata> {
+        let op = Op::Statx {
+            fd: self.descriptor.as_raw_fd(),
+            mask: STATX_BASIC_STATS | STATX_BTIME,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::Statx(metadata) => Some(metadata),
+            _ => None,
+        })
+        .await
+    }
+
     pub async fn sync_file_range(&self, offset: u64, nbytes: u32, flags: u32) -> io::Result<()> {
         let op = Op::SyncFileRange {
             fd: self.descriptor.as_raw_fd(),

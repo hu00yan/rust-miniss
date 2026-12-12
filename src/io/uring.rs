@@ -184,6 +184,12 @@ enum PendingOp {
     Fdatasync,
     Fallocate,
     SyncFileRange,
+    /// Boxed before SQE construction so the kernel-visible `statx` buffer
+    /// address survives moves into the slab; decoded into an owned
+    /// snapshot at the terminal CQE. Mirrors the `WriteVectored` iovec rule.
+    Statx {
+        buf: Box<libc::statx>,
+    },
     Close,
     ReadFile {
         buf: Buffer,
@@ -403,6 +409,31 @@ impl FileTarget {
                     .flags(flags)
                     .build()
             }
+        }
+    }
+
+    /// `IORING_OP_STATX` on this descriptor: empty path with
+    /// `AT_EMPTY_PATH`, so the descriptor itself is the subject and no
+    /// path storage lifetime is needed.
+    #[inline]
+    fn statx(self, buf: *mut libc::statx, mask: u32) -> io_uring::squeue::Entry {
+        const EMPTY_PATH: *const libc::c_char = b"\0".as_ptr() as *const libc::c_char;
+        match self {
+            FileTarget::Normal(fd) => opcode::Statx::new(
+                types::Fd(fd),
+                EMPTY_PATH,
+                // SAFETY: the buffer is heap storage owned by the pending
+                // op; io-uring's `types::statx` is the opaque spelling of
+                // `libc::statx`, same size and alignment.
+                unsafe { &mut *(buf as *mut types::statx) },
+            )
+            .flags(libc::AT_EMPTY_PATH)
+            .mask(mask)
+            .build(),
+            // io-uring 0.7's `Statx` builder only accepts `Fd`, not
+            // `Fixed`: fixed-file submissions fall back to the raw fd,
+            // which the descriptor lease keeps valid for this op.
+            FileTarget::Fixed { fd, .. } => Self::Normal(fd).statx(buf, mask),
         }
     }
 
@@ -966,6 +997,7 @@ impl UringBackend {
             | Op::Fdatasync { fd }
             | Op::Fallocate { fd, .. }
             | Op::SyncFileRange { fd, .. }
+            | Op::Statx { fd, .. }
             | Op::Close { fd }
             | Op::ReadFile { fd, .. }
             | Op::WriteFile { fd, .. }
@@ -2430,6 +2462,16 @@ impl UringBackend {
                     let entry = target(fd).sync_file_range(offset, nbytes, flags);
                     (entry, PendingOp::SyncFileRange)
                 }
+                Op::Statx { fd, mask } => {
+                    // Box the kernel-visible snapshot storage before SQE
+                    // construction so its address survives the move into
+                    // PendingOp and the slab (same rule as WriteVectored).
+                    let mut buf: Box<libc::statx> =
+                        // SAFETY: plain C storage; the kernel overwrites it.
+                        Box::new(unsafe { std::mem::zeroed() });
+                    let entry = target(fd).statx(&mut *buf, mask);
+                    (entry, PendingOp::Statx { buf })
+                }
                 Op::Close { fd } => {
                     // Never close *through* a fixed-file index: the kernel drops
                     // the fixed-table entry for a fixed-file close, which would
@@ -2969,6 +3011,27 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 Ok(CompletionKind::SyncFileRange)
+            }
+        }
+        PendingOp::Statx { buf } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                let raw = *buf;
+                Ok(CompletionKind::Statx(crate::fs::FileMetadata::from_raw(
+                    raw.stx_mask,
+                    raw.stx_mode,
+                    raw.stx_size,
+                    raw.stx_ino,
+                    raw.stx_nlink,
+                    raw.stx_uid,
+                    raw.stx_gid,
+                    raw.stx_blocks,
+                    (raw.stx_atime.tv_sec, raw.stx_atime.tv_nsec),
+                    (raw.stx_mtime.tv_sec, raw.stx_mtime.tv_nsec),
+                    (raw.stx_ctime.tv_sec, raw.stx_ctime.tv_nsec),
+                    (raw.stx_btime.tv_sec, raw.stx_btime.tv_nsec),
+                )))
             }
         }
         PendingOp::Close => {

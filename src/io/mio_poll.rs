@@ -252,6 +252,55 @@ fn sync_file_range_file(
     }
 }
 
+/// One `statx(2)` snapshot on Linux (descriptor subject, empty path);
+/// every other platform reports `Unsupported`. Runs on the file thread
+/// pool like `fallocate_file`. The raw buffer is decoded into the owned
+/// public snapshot here so no kernel storage escapes the job.
+#[cfg(target_os = "linux")]
+fn statx_file(fd: RawFd, mask: u32) -> io::Result<CompletionKind> {
+    // SAFETY: `fd` is held by the caller's descriptor lease for the
+    // duration of this call; the buffer is plain C storage the kernel
+    // fills, and the empty path is valid because AT_EMPTY_PATH makes the
+    // descriptor the subject.
+    let mut raw: libc::statx = unsafe { std::mem::zeroed() };
+    let empty: &[u8] = b"\0";
+    let rc = unsafe {
+        libc::statx(
+            fd,
+            empty.as_ptr() as *const libc::c_char,
+            libc::AT_EMPTY_PATH,
+            mask,
+            &mut raw,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(CompletionKind::Statx(crate::fs::FileMetadata::from_raw(
+        raw.stx_mask,
+        raw.stx_mode,
+        raw.stx_size,
+        raw.stx_ino,
+        raw.stx_nlink,
+        raw.stx_uid,
+        raw.stx_gid,
+        raw.stx_blocks,
+        (raw.stx_atime.tv_sec, raw.stx_atime.tv_nsec),
+        (raw.stx_mtime.tv_sec, raw.stx_mtime.tv_nsec),
+        (raw.stx_ctime.tv_sec, raw.stx_ctime.tv_nsec),
+        (raw.stx_btime.tv_sec, raw.stx_btime.tv_nsec),
+    )))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn statx_file(fd: RawFd, mask: u32) -> io::Result<CompletionKind> {
+    let _ = (fd, mask);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "statx requires Linux",
+    ))
+}
+
 #[cfg(target_os = "macos")]
 const SOCKET_WRITE_FLAGS: libc::c_int = 0;
 #[cfg(not(target_os = "macos"))]
@@ -1125,6 +1174,36 @@ impl IoProvider for MioBackend {
                         let result =
                             sync_file_range_file(fd_copy, offset_copy, nbytes_copy, flags_copy)
                                 .map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::Statx { mask, .. } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted statx retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let mask_copy = *mask;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = statx_file(fd_copy, mask_copy).map_err(IoError::Io);
                         drop(worker_lease);
                         let _ = completed_tx.send((io_token_copy, result));
                         let _ = waker.wake();
@@ -2238,6 +2317,7 @@ impl AsRawFd for Op {
             Op::Fdatasync { fd, .. } => fd,
             Op::Fallocate { fd, .. } => fd,
             Op::SyncFileRange { fd, .. } => fd,
+            Op::Statx { fd, .. } => fd,
             Op::Close { fd, .. } => fd,
             Op::ReadFile { fd, .. } => fd,
             Op::WriteFile { fd, .. } => fd,

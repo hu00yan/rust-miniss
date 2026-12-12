@@ -1053,6 +1053,17 @@ pub enum Op {
         nbytes: u32,
         flags: u32,
     },
+    /// `statx(2)` / `IORING_OP_STATX` on this descriptor with an empty
+    /// path and `AT_EMPTY_PATH` (the descriptor is the subject). `mask`
+    /// is the raw `STATX_*` request word; the completion carries an owned
+    /// snapshot, never a pointer into backend storage.
+    /// Architecture audit: shard-local `PendingOp` only, descriptor lease
+    /// pins fd identity to terminal completion; no new channels, locks,
+    /// atomics, runtime creation, or cross-core traffic.
+    Statx {
+        fd: i32,
+        mask: u32,
+    },
     Close {
         fd: i32,
     },
@@ -1262,6 +1273,10 @@ pub enum CompletionKind {
     Fallocate,
     /// Terminal result of [`Op::SyncFileRange`].
     SyncFileRange,
+    /// Terminal result of [`Op::Statx`]: an owned snapshot decoded from
+    /// the kernel-filled buffer. Unreported fields are zero; `mask` on
+    /// the snapshot says which fields are real.
+    Statx(crate::fs::FileMetadata),
     Close,
     ReadFile {
         bytes_read: usize,

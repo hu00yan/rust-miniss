@@ -219,3 +219,7 @@ before/after timings on unchanged code.
 
 The positioned vectored-write batch reused the same loop. The host numbers
 were a warm-cache rebuild rather than a new compiler result: `cargo check --lib` 1.076s wall after `cargo fmt`, and the filtered `test_io` pair 0.423s wall. The VM legs rebuilt the crate in the separate target and then passed the same two pins on io_uring and epoll. The useful change is not a faster toolchain. It is the failure location: the deterministic byte-image model failed at step 0 by name, so the fix changed model expectations for the empty shard list instead of perturbing the implementation until green appeared.
+
+## 2026-12-13 (statx batch, measured)
+
+The `STATX` batch found the one compile error the host cannot see: `io-uring 0.7`'s `Statx` builder requires `Fd`, so the fixed-file arm fell back to the leased raw fd. Host `cargo check --lib` was 1.70s after the edit; the VM rebuild in the separate target was the real verdict (6.89s io_uring leg, 6.28s epoll leg, both green). Lesson unchanged: batch the edits, run one host check for the exhaustive-match surface, then let the VM legs judge the Linux-only code.

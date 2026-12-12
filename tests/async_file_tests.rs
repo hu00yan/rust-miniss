@@ -479,3 +479,103 @@ fn test_async_file_positioned_writes_match_reference_model() {
         }
     });
 }
+
+/// Pin for `AsyncFile::metadata` (`IORING_OP_STATX` on io_uring,
+/// `statx(2)` on the epoll thread pool): an owned snapshot reports the
+/// same size, mode, and inode as the blocking reference, and a size
+/// change is visible on the next call. Timestamps are only checked for
+/// presence (`mask` reporting), never for exact values.
+#[test]
+fn test_async_file_metadata_reports_snapshot() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("metadata.txt");
+        let file = AsyncFile::create(&path).expect("create");
+        file.write_at(0, b"0123456789").await.expect("write");
+
+        #[cfg(target_os = "linux")]
+        {
+            let snap = file.metadata().await.expect("statx metadata");
+            let reference = std::fs::metadata(&path).expect("blocking metadata");
+            assert_eq!(snap.size(), reference.len());
+            assert_eq!(snap.is_file(), reference.is_file());
+            assert!(snap.mask() & rust_miniss::fs::STATX_SIZE != 0);
+            assert!(snap.mask() & rust_miniss::fs::STATX_TYPE != 0);
+            assert_eq!(snap.mode() & 0o170000, 0o100000);
+
+            file.write_at(10, b"more").await.expect("grow");
+            let grown = file.metadata().await.expect("statx metadata after grow");
+            assert_eq!(grown.size(), 14);
+            assert_eq!(grown.inode(), snap.inode());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = file.metadata().await.expect_err("statx requires Linux");
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        }
+    });
+}
+
+/// Deterministic model for metadata snapshots. Fixed-seed LCG generates
+/// positioned writes; a model byte image tracks size as the maximum end
+/// reached. After each step the async snapshot size must equal the model
+/// size and the inode must stay constant. This fails if a backend reads a
+/// stale descriptor, caches metadata, or reports a shared cursor size.
+#[test]
+fn test_async_file_metadata_matches_write_model() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("metadata-model.txt");
+        let file = AsyncFile::create(&path).expect("create");
+        let mut rng = Lcg(0x5eed_2026_1214);
+        let mut model_size: u64 = 0;
+        let mut model_inode: Option<u64> = None;
+        for step in 0..32u64 {
+            let offset = rng.next() % 48;
+            let len = (rng.next() % 9) as usize;
+            let byte = ((step * 13 + 7) % 251) as u8;
+            let data = vec![byte; len];
+            let written = file.write_at(offset, &data).await.expect("model write");
+            assert_eq!(written, len, "step {step} write count");
+            if len > 0 {
+                model_size = model_size.max(offset + len as u64);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let snap = file.metadata().await.expect("model metadata");
+                assert_eq!(snap.size(), model_size, "step {step} size");
+                assert!(
+                    snap.mask() & rust_miniss::fs::STATX_SIZE != 0,
+                    "step {step} mask"
+                );
+                match model_inode {
+                    None => model_inode = Some(snap.inode()),
+                    Some(inode) => assert_eq!(snap.inode(), inode, "step {step} inode"),
+                }
+                assert_eq!(
+                    std::fs::metadata(&path).expect("ref").len(),
+                    model_size,
+                    "step {step} ref size"
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let err = file.metadata().await.expect_err("statx requires Linux");
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+                break;
+            }
+        }
+    });
+}
