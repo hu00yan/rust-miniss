@@ -111,6 +111,27 @@ pub const MADV_HUGEPAGE: i32 = 14;
 /// `unlinkat(2)` flag: remove a directory (must be empty) instead of a file.
 pub const AT_REMOVEDIR: i32 = 0x200;
 
+/// Read-only open access (`O_RDONLY` = 0 on Linux; named here so flag
+/// combinations read as words, not numbers).
+pub const OPEN_READ_ONLY: i32 = 0o0;
+/// Write-only open access (`O_WRONLY`).
+pub const OPEN_WRITE_ONLY: i32 = libc::O_WRONLY;
+/// Read-write open access (`O_RDWR`).
+pub const OPEN_READ_WRITE: i32 = libc::O_RDWR;
+/// Create the file if it does not exist (`O_CREAT`); `mode` applies.
+pub const OPEN_CREATE: i32 = libc::O_CREAT;
+/// Truncate an existing regular file on open (`O_TRUNC`).
+pub const OPEN_TRUNCATE: i32 = libc::O_TRUNC;
+/// Append writes at end of file (`O_APPEND`).
+pub const OPEN_APPEND: i32 = libc::O_APPEND;
+/// Always added to every async-open request (see `AsyncFile::open_at`):
+/// the `AsyncFile` nonblocking invariant holds from birth regardless
+/// of what the caller passed, because every later operation assumes it.
+pub(crate) const OPEN_FORCE_NONBLOCK: i32 = libc::O_NONBLOCK;
+/// Permissions for an async-open creation, subject to umask (matches
+/// `std::fs::File::create`'s 0o666 policy).
+pub const OPEN_MODE_DEFAULT: u32 = 0o666;
+
 /// Convert a path to the owned NUL-terminated bytes every backend
 /// carries. Interior NULs are rejected at the API boundary with
 /// `InvalidInput` before anything is submitted.
@@ -414,6 +435,53 @@ pub struct AsyncFile {
 }
 
 impl AsyncFile {
+    /// Asynchronous open (`openat(2)` / `IORING_OP_OPENAT`): completes
+    /// when the descriptor exists; the returned `AsyncFile` owns it
+    /// outright and is nonblocking from birth.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `openat` returns a descriptor or a kernel error (`ENOENT` without `O_CREAT`) | `Ok(file)` only after the terminal completion; the kernel error kind surfaces unchanged; `O_NONBLOCK` is force-added whatever the caller passed (the `AsyncFile` invariant), and `OPEN_CREATE` files get `OPEN_MODE_DEFAULT` subject to umask | io_uring: one `IORING_OP_OPENAT` through the ring (path allocation owned by the pending op); mio/epoll: one `openat` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_open_at_round_trips`, `test_async_file_open_at_matches_reference_model` |
+    ///
+    /// Architecture audit: shard-local pending op plus one owned path
+    /// allocation; the new descriptor is born inside the completion and
+    /// moved straight into the caller's `RegisteredDescriptor` — no
+    /// backend registry, shared state, locks, atomics, runtime creation,
+    /// blocking calls on the shard thread, or cross-core traffic.
+    pub async fn open_at<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<Self> {
+        let op = Op::OpenAt {
+            dirfd: libc::AT_FDCWD,
+            path: path_cstring(path.as_ref())?,
+            flags: flags | OPEN_FORCE_NONBLOCK,
+            mode: OPEN_MODE_DEFAULT,
+        };
+        let token = with_io_state(|state| state.io_backend.submit(op));
+        let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+        let fd = match completion {
+            CompletionKind::OpenAt { fd } => fd,
+            other => {
+                return Err(io::Error::other(format!(
+                    "open_at completed with a foreign completion kind: {other:?}"
+                )))
+            }
+        };
+        // SAFETY (fs.rs side): `fd` was just produced by the backend
+        // open; wrapping it as a `std::fs::File` transfers its single
+        // ownership to the `RegisteredDescriptor` below. The blocking
+        // flag setup happens on the already-owned descriptor (a
+        // single fcntl pair) — the open itself was entirely async.
+        let file = {
+            use std::os::fd::{FromRawFd, IntoRawFd};
+            // SAFETY: documented just above.
+            let file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
+            Self::set_nonblocking(&file)?;
+            file
+        };
+        Ok(Self::from_nonblocking(file))
+    }
+
     /// Opens an existing file in read-only mode.
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = std::fs::File::open(path)?;

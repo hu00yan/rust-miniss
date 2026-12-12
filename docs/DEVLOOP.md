@@ -239,3 +239,7 @@ Path bytes are the new kernel-visible storage class: owned `CString` in the shar
 ## 2026-12-13 (renameat/linkat/symlinkat batch, measured)
 
 Two-path ops reuse the owned-path shape from the unlink/mkdir batch; the only new facts were io-uring builder details the host cannot see: `SymlinkAt::new` is fd-first (unlike `symlinkat(2)`), and the mio submit lease gate is a *fourth* `matches!` site for fd-less ops (the earlier batch extended three; the compiler's exhaustiveness on `AsRawFd` caught the panic arm, but only running the host Unsupported branch caught the gate). VM rebuilds 6.51s/5.66s both green after the two fixes; host check 2.39s.
+
+## 2026-12-13 (openat batch, measured)
+
+Async open reuses the owned-path shape; the completion carrying `OwnedFd` needs no backend registry (the descriptor is born in the completion value). Host/macOS toolchain (1.96) compiled `buf.as_slice()` where the VM does not (`str_as_str` unstable) — rewritten with `as_ref`; two mio/uring fd-less arms were missed by the earlier regex (their `=> None,` endings differ), caught by VM compile errors, not by host check (io_uring code is cfg'd out on macOS). VM rebuild 40.05s was a cold target dir; the pins themselves run in 0.01s.

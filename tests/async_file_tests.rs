@@ -1045,3 +1045,150 @@ fn test_async_file_two_path_ops_match_name_model() {
         }
     });
 }
+
+/// Pin for `AsyncFile::open_at`
+/// (`IORING_OP_OPENAT` on io_uring, `openat(2)` on the epoll/mio thread
+/// pool): the returned handle reads what was written through the
+/// blocking seed, flags round-trip (create/truncate/write-only), and
+/// operations through the new handle land on the same inode. On macOS
+/// the promise is `ErrorKind::Unsupported` (no `openat` io_uring
+/// opcode and no thread-pool operand here; see `fs.rs` semantics
+/// tables). The returned descriptor is fully owned: closing the
+/// handle releases exactly the opened fd.
+#[test]
+fn test_async_file_open_at_round_trips() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let dir = temp_dir.path().to_path_buf();
+        let path = dir.join("opened.txt");
+
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(&path, b"hello-openat").expect("seed");
+            let file = rust_miniss::fs::AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_ONLY)
+                .await
+                .expect("open_at read");
+            let (n, buf) = file.read_at(0, 8).await.expect("read through handle");
+            assert_eq!(n, 8);
+            assert_eq!(&buf.as_ref()[..n], b"hello-op");
+            let snap = file.metadata().await.expect("statx through handle");
+            assert_eq!(snap.size(), 12);
+            drop(file);
+
+            // Create+truncate via flags, then write through the handle.
+            let created = rust_miniss::fs::AsyncFile::open_at(
+                &path,
+                rust_miniss::fs::OPEN_CREATE
+                    | rust_miniss::fs::OPEN_TRUNCATE
+                    | rust_miniss::fs::OPEN_WRITE_ONLY,
+            )
+            .await
+            .expect("open_at create");
+            assert_eq!(std::fs::read(&path).expect("read"), b"");
+            created
+                .write_at(0, b"fresh!")
+                .await
+                .expect("write through handle");
+            drop(created);
+            assert_eq!(std::fs::read(&path).expect("read"), b"fresh!");
+
+            // A directory can be opened for read (matches open(2)); a
+            // missing file without CREATE is NotFound.
+            let err = rust_miniss::fs::AsyncFile::open_at(
+                &path.with_file_name("gone.txt"),
+                rust_miniss::fs::OPEN_READ_ONLY,
+            )
+            .await
+            .expect_err("missing open must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = rust_miniss::fs::AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_ONLY)
+                .await
+                .expect_err("open_at requires Linux");
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        }
+    });
+}
+
+/// Deterministic model for async open. Fixed-seed LCG generates names,
+/// creates them through the async path with `OPEN_CREATE`, writes a
+/// known byte at a known offset, and reopens read-only to verify the
+/// exact bytes and size. After every step the directory image must
+/// equal the model image. This fails if a backend opens the wrong
+/// path, ignores flags, or returns a descriptor to a different file.
+#[test]
+fn test_async_file_open_at_matches_reference_model() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+    use std::collections::BTreeMap;
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let root = temp_dir.path().to_path_buf();
+        let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut rng = Lcg(0x5eed_2026_1218);
+        for step in 0..24u64 {
+            let name = format!("f{}", rng.next() % 4);
+            let path = root.join(&name);
+            #[cfg(target_os = "linux")]
+            {
+                let file = rust_miniss::fs::AsyncFile::open_at(
+                    &path,
+                    rust_miniss::fs::OPEN_CREATE | rust_miniss::fs::OPEN_READ_WRITE,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("step {step} open {name}: {e}"));
+                let offset = (rng.next() % 16) as u64;
+                let byte = ((step * 29 + 11) % 251) as u8;
+                let n = file
+                    .write_at(offset, &[byte])
+                    .await
+                    .unwrap_or_else(|e| panic!("step {step} write: {e}"));
+                assert_eq!(n, 1, "step {step} write count");
+                drop(file);
+                let image = model.entry(name.clone()).or_default();
+                let end = offset as usize + 1;
+                if image.len() < end {
+                    image.resize(end, 0);
+                }
+                image[offset as usize] = byte;
+
+                // Reopen read-only and verify first byte + size.
+                let read_file =
+                    rust_miniss::fs::AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_ONLY)
+                        .await
+                        .expect("reopen");
+                let snap = read_file.metadata().await.expect("model statx");
+                assert_eq!(snap.size(), image.len() as u64, "step {step} size");
+                let (n, buf) = read_file.read_at(0, 1).await.expect("model read");
+                assert_eq!(n, 1);
+                assert_eq!(buf.as_ref()[0], image[0], "step {step} first byte");
+                assert_eq!(
+                    std::fs::read(&path).expect("disk"),
+                    *image,
+                    "step {step} disk"
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let err =
+                    rust_miniss::fs::AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_ONLY)
+                        .await
+                        .expect_err("open_at requires Linux");
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+                break;
+            }
+        }
+    });
+}

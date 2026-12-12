@@ -519,6 +519,45 @@ fn symlink_at_paths(
     }
 }
 
+/// `openat(2)` on Linux; every other platform reports `Unsupported`.
+/// The owned path travels into the thread-pool job; `flags` already
+/// contains `O_NONBLOCK` (the `AsyncFile` invariant, forced by the
+/// public API). The returned `OwnedFd` is the single owner of the new
+/// descriptor — the caller wraps it immediately.
+fn open_at_path(
+    dirfd: i32,
+    path: std::ffi::CString,
+    flags: i32,
+    mode: u32,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: `dirfd` is `AT_FDCWD` from the public API (or
+        // caller-kept-valid); `path` is owned NUL-terminated storage
+        // living in this job until the call returns; the variadic mode
+        // argument is always passed so `O_CREAT` reads it.
+        let fd = unsafe { libc::openat(dirfd, path.as_ptr(), flags, mode as libc::mode_t) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: `fd` is the brand-new descriptor just returned by
+            // openat; this `OwnedFd` is its single owner from here.
+            Ok(CompletionKind::OpenAt {
+                fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dirfd, path, flags, mode);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "openat requires Linux",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 const SOCKET_WRITE_FLAGS: libc::c_int = 0;
 #[cfg(not(target_os = "macos"))]
@@ -1010,6 +1049,7 @@ impl IoProvider for MioBackend {
                 | Op::RenameAt { .. }
                 | Op::LinkAt { .. }
                 | Op::SymlinkAt { .. }
+                | Op::OpenAt { .. }
         ) {
             None
         } else {
@@ -1678,6 +1718,38 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::OpenAt {
+                    dirfd,
+                    path,
+                    flags,
+                    mode,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let dir_copy = *dirfd;
+                    let owned = path.clone();
+                    let (flags_copy, mode_copy) = (*flags, *mode);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = open_at_path(dir_copy, owned, flags_copy, mode_copy)
+                            .map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Close { fd } => {
                     let result = {
                         // SAFETY: Close consumes the raw fd for this operation;
@@ -2054,7 +2126,8 @@ impl IoProvider for MioBackend {
                     | Op::MkdirAt { .. }
                     | Op::RenameAt { .. }
                     | Op::LinkAt { .. }
-                    | Op::SymlinkAt { .. } => None,
+                    | Op::SymlinkAt { .. }
+                    | Op::OpenAt { .. } => None,
                     other => Some(leased_fd.unwrap_or_else(|| other.as_raw_fd())),
                 };
                 if let Some(raw_fd) = op_fd {
@@ -2821,7 +2894,8 @@ impl AsRawFd for Op {
             | Op::MkdirAt { .. }
             | Op::RenameAt { .. }
             | Op::LinkAt { .. }
-            | Op::SymlinkAt { .. } => {
+            | Op::SymlinkAt { .. }
+            | Op::OpenAt { .. } => {
                 panic!("no file descriptor")
             }
         }

@@ -1159,6 +1159,25 @@ pub enum Op {
         newdirfd: i32,
         linkpath: std::ffi::CString,
     },
+    /// Open a file by path (`openat(2)` / `IORING_OP_OPENAT`): the
+    /// completion owns the freshly opened descriptor, which the caller
+    /// must immediately take ownership of — it is not registered with
+    /// any backend table. `flags` must already contain `O_NONBLOCK`
+    /// (the `AsyncFile` nonblocking invariant); `mode` applies only
+    /// when `O_CREAT` is present. No lease: there is no caller-owned
+    /// descriptor yet, and the `dirfd` anchor is caller-kept-valid
+    /// (`AT_FDCWD` from the public API).
+    /// Architecture audit: shard-local pending op plus one owned path
+    /// allocation; the new descriptor is born inside the completion
+    /// value and moved straight into the caller's `RegisteredDescriptor`
+    /// — no backend registry, no locks, no atomics, no runtime creation,
+    /// no blocking calls on the shard thread, no cross-core traffic.
+    OpenAt {
+        dirfd: i32,
+        path: std::ffi::CString,
+        flags: i32,
+        mode: u32,
+    },
     Close {
         fd: i32,
     },
@@ -1388,6 +1407,11 @@ pub enum CompletionKind {
     LinkAt,
     /// Terminal result of [`Op::SymlinkAt`].
     SymlinkAt,
+    /// Terminal result of [`Op::OpenAt`]: the newly opened descriptor,
+    /// owned by the completion until the caller wraps it.
+    OpenAt {
+        fd: std::os::fd::OwnedFd,
+    },
     Close,
     ReadFile {
         bytes_read: usize,

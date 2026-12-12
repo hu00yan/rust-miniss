@@ -49,6 +49,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_RENAMEAT` | `fs::rename_at` (two owned path allocations; `renameat2` flags 0) | io_uring `IORING_OP_RENAMEAT` (both paths kept alive by the slab pending op); epoll thread pool `renameat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at`, `test_async_file_two_path_ops_match_name_model` |
 | `IORING_OP_LINKAT` | `fs::hard_link_at` (flags 0, never `AT_SYMLINK_FOLLOW`) | io_uring `IORING_OP_LINKAT`; epoll thread pool `linkat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at`, `test_async_file_two_path_ops_match_name_model` |
 | `IORING_OP_SYMLINKAT` | `fs::sym_link_at` (target bytes stored verbatim) | io_uring `IORING_OP_SYMLINKAT` (builder order is fd-first, unlike `symlinkat(2)`); epoll thread pool `symlinkat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at` |
+| `IORING_OP_OPENAT` | `AsyncFile::open_at(path, flags)` with `OPEN_*` words; `O_NONBLOCK` force-added; create mode `OPEN_MODE_DEFAULT` (0o666, umask applies); new descriptor born in the completion and wrapped directly | io_uring `IORING_OP_OPENAT` (path owned by the slab pending op); epoll thread pool `openat(2)`; macOS `Unsupported` | `test_async_file_open_at_round_trips`, `test_async_file_open_at_matches_reference_model` |
 
 Both are fd-based unit completions mirroring `Fsync` exactly:
 `Op`/`CompletionKind` (`src/io/mod.rs`), `PendingOp` + `FileTarget`
@@ -66,10 +67,9 @@ flaky timing symptom.
 
 ## Missing, VM-testable — sequenced
 
-- **P1 path operations:** `OPENAT`/`OPENAT2` (needs path storage lifetime in
-  `PendingOp` and an async-open design; `AsyncFile` construction is
-  documented-synchronous today — API decision first; path-storage
-  lifetime now proven by the `UNLINKAT`/`MKDIRAT`/`RENAMEAT` batches).
+- **P1 path operations:** `OPENAT2` (needs a `libc::open_how` owner in
+  `PendingOp` and a flags-plus-how API; `OPENAT` covers the common
+  cases with flag words today).
 - **P2 syscalls:** `EPOLL_CTL`, `SPLICE`, `TEE`, `SHUTDOWN` (likely folds
   into existing socket close shapes), `WAITID`, `FUTEX_WAIT/WAKE/WAITV`,
   `SOCKET`, `BIND`, `LISTEN` (accept-listener construction is sync today).

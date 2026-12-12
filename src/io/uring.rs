@@ -235,6 +235,10 @@ enum PendingOp {
         target: std::ffi::CString,
         linkpath: std::ffi::CString,
     },
+    #[allow(dead_code)]
+    OpenAt {
+        path: std::ffi::CString,
+    },
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1081,7 +1085,8 @@ impl UringBackend {
             | Op::MkdirAt { .. }
             | Op::RenameAt { .. }
             | Op::LinkAt { .. }
-            | Op::SymlinkAt { .. } => None,
+            | Op::SymlinkAt { .. }
+            | Op::OpenAt { .. } => None,
         }
     }
 
@@ -2884,6 +2889,19 @@ impl UringBackend {
                         },
                     )
                 }
+                Op::OpenAt {
+                    dirfd,
+                    path,
+                    flags,
+                    mode,
+                } => {
+                    let owned = path.clone();
+                    let entry = opcode::OpenAt::new(types::Fd(dirfd), owned.as_ptr())
+                        .flags(flags)
+                        .mode(mode)
+                        .build();
+                    (entry, PendingOp::OpenAt { path: owned })
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -3480,6 +3498,20 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 Ok(CompletionKind::SymlinkAt)
+            }
+        }
+        PendingOp::OpenAt { .. } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                // SAFETY: io_uring returns the new descriptor number in
+                // `result`; this `OwnedFd` is its single owner from
+                // here (the caller wraps it immediately). The kernel
+                // set `O_NONBLOCK` because the submit flags forced it.
+                use std::os::fd::{FromRawFd, OwnedFd};
+                Ok(CompletionKind::OpenAt {
+                    fd: unsafe { OwnedFd::from_raw_fd(result) },
+                })
             }
         }
         PendingOp::Nop => {
