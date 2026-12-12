@@ -380,6 +380,56 @@ fn madvise_range(addr: usize, len: usize, advice: i32) -> io::Result<CompletionK
     }
 }
 
+/// `unlinkat(2)` on Linux; every other platform reports `Unsupported`.
+/// Runs on the file thread pool. The owned `CString` travels into the
+/// job, so the kernel-visible bytes outlive the call by construction.
+fn unlink_at_path(dirfd: i32, path: std::ffi::CString, flags: i32) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `dirfd` is `AT_FDCWD` from the public API (or a
+        // caller-kept-valid anchor); `path` is NUL-terminated owned
+        // storage living in this job until the call returns.
+        let rc = unsafe { libc::unlinkat(dirfd, path.as_ptr(), flags) };
+        if rc == 0 {
+            Ok(CompletionKind::UnlinkAt)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dirfd, path, flags);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unlinkat requires Linux",
+        ))
+    }
+}
+
+/// `mkdirat(2)` on Linux; every other platform reports `Unsupported`.
+/// Same ownership shape as `unlink_at_path`.
+fn mkdir_at_path(dirfd: i32, path: std::ffi::CString, mode: u32) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: same contract as `unlink_at_path`; `mode` is a plain
+        // permission word the kernel masks with the umask.
+        let rc = unsafe { libc::mkdirat(dirfd, path.as_ptr(), mode as libc::mode_t) };
+        if rc == 0 {
+            Ok(CompletionKind::MkdirAt)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dirfd, path, mode);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mkdirat requires Linux",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 const SOCKET_WRITE_FLAGS: libc::c_int = 0;
 #[cfg(not(target_os = "macos"))]
@@ -861,7 +911,14 @@ impl IoProvider for MioBackend {
     fn submit(&self, op: Op) -> Result<IoToken, IoError> {
         // Acquire the lease before allocating a slot. File operations retain it
         // there until their worker completion is drained by the owner thread.
-        let descriptor_lease = if matches!(&op, Op::Nop | Op::Close { .. } | Op::Madvise { .. }) {
+        let descriptor_lease = if matches!(
+            &op,
+            Op::Nop
+                | Op::Close { .. }
+                | Op::Madvise { .. }
+                | Op::UnlinkAt { .. }
+                | Op::MkdirAt { .. }
+        ) {
             None
         } else {
             match DescriptorLease::acquire(op.as_raw_fd()) {
@@ -1383,6 +1440,58 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::UnlinkAt { dirfd, path, flags } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let (dirfd_copy, flags_copy) = (*dirfd, *flags);
+                    let path_owned = path.clone();
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            unlink_at_path(dirfd_copy, path_owned, flags_copy).map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::MkdirAt { dirfd, path, mode } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let (dirfd_copy, mode_copy) = (*dirfd, *mode);
+                    let path_owned = path.clone();
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            mkdir_at_path(dirfd_copy, path_owned, mode_copy).map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Close { fd } => {
                     let result = {
                         // SAFETY: Close consumes the raw fd for this operation;
@@ -1753,7 +1862,7 @@ impl IoProvider for MioBackend {
                 // fd-less ops (Nop/Madvise) were never registered; every
                 // other op deregisters on its leased (or raw) fd.
                 let op_fd = match &op {
-                    Op::Nop | Op::Madvise { .. } => None,
+                    Op::Nop | Op::Madvise { .. } | Op::UnlinkAt { .. } | Op::MkdirAt { .. } => None,
                     other => Some(leased_fd.unwrap_or_else(|| other.as_raw_fd())),
                 };
                 if let Some(raw_fd) = op_fd {
@@ -2514,7 +2623,9 @@ impl AsRawFd for Op {
             Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => fd,
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
-            Op::Nop | Op::Madvise { .. } => panic!("no file descriptor"),
+            Op::Nop | Op::Madvise { .. } | Op::UnlinkAt { .. } | Op::MkdirAt { .. } => {
+                panic!("no file descriptor")
+            }
         }
     }
 }

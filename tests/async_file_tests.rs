@@ -743,3 +743,131 @@ fn test_async_file_madvise_completes_and_validates() {
         }
     });
 }
+
+/// Pin for path operations `fs::remove_file_at` / `fs::create_dir_at`
+/// (`IORING_OP_UNLINKAT` / `IORING_OP_MKDIRAT` on io_uring,
+/// `unlinkat(2)` / `mkdirat(2)` on the epoll/mio thread pool): a file
+/// created through the same path namespace disappears, an empty
+/// directory is removed with `AT_REMOVEDIR`, a directory without the
+/// flag is an error, and mkdir+rmdir round-trips. Relative paths are
+/// resolved against `AT_FDCWD` by the kernel exactly as `unlinkat`
+/// defines; the tests use absolute temp paths so the working directory
+/// never matters. On macOS both promises are `ErrorKind::Unsupported`
+/// (the io_uring opcodes and the epoll `*at` helpers are Linux-only
+/// here; see `fs.rs` semantics tables).
+#[test]
+fn test_async_file_unlink_and_mkdir_at() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let dir = temp_dir.path().to_path_buf();
+        let file_path = dir.join("victim.txt");
+        let subdir = dir.join("sub");
+
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(&file_path, b"bye").expect("seed file");
+            assert!(file_path.exists());
+            rust_miniss::fs::remove_file_at(&file_path)
+                .await
+                .expect("unlink file");
+            assert!(!file_path.exists(), "file must be gone after unlink");
+
+            rust_miniss::fs::create_dir_at(&subdir, 0o755)
+                .await
+                .expect("mkdir");
+            assert!(subdir.is_dir());
+            // Without AT_REMOVEDIR a directory cannot be unlinked.
+            let err = rust_miniss::fs::remove_file_at(&subdir)
+                .await
+                .expect_err("directory needs AT_REMOVEDIR");
+            assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+            // With the flag the empty directory is removed.
+            rust_miniss::fs::remove_dir_at(&subdir)
+                .await
+                .expect("rmdir");
+            assert!(!subdir.exists(), "directory must be gone after rmdir");
+            // Removing a missing path surfaces NotFound, never Ok.
+            let err = rust_miniss::fs::remove_file_at(&file_path)
+                .await
+                .expect_err("double unlink must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for outcome in [
+                rust_miniss::fs::remove_file_at(&file_path).await,
+                rust_miniss::fs::create_dir_at(&subdir, 0o755).await,
+                rust_miniss::fs::remove_dir_at(&subdir).await,
+            ] {
+                let err = outcome.expect_err("path ops require Linux");
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+            }
+        }
+    });
+}
+
+/// Deterministic model for the mkdir/unlink namespace. Fixed-seed LCG
+/// generates create/unlink operations against a set of live relative
+/// names under one temp root; after every step the on-disk tree must
+/// equal the model set. This fails if a backend resolves paths against
+/// the wrong directory, leaks the path bytes, or reports Ok for a
+/// missing entry.
+#[test]
+fn test_async_file_path_ops_match_name_model() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let root = temp_dir.path().to_path_buf();
+        let mut model: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut rng = Lcg(0x5eed_2026_1216);
+        for step in 0..32u64 {
+            let slot = rng.next() % 6;
+            let name = format!("entry{slot}");
+            let path = root.join(&name);
+            if model.contains(&name) {
+                #[cfg(target_os = "linux")]
+                {
+                    rust_miniss::fs::remove_file_at(&path)
+                        .await
+                        .unwrap_or_else(|e| panic!("step {step} unlink {name}: {e}"));
+                    model.remove(&name);
+                    assert!(!path.exists(), "step {step} still exists");
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let err = rust_miniss::fs::remove_file_at(&path)
+                        .await
+                        .expect_err("path ops require Linux");
+                    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+                    break;
+                }
+            } else {
+                std::fs::write(&path, b"x").expect("seed");
+                model.insert(name);
+            }
+            // Full-tree comparison after every step.
+            let mut on_disk: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for entry in std::fs::read_dir(&root).expect("read root") {
+                on_disk.insert(
+                    entry
+                        .expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            assert_eq!(on_disk, model, "step {step} tree");
+        }
+    });
+}

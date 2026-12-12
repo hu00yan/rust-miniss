@@ -231,3 +231,7 @@ Host `cargo check --lib` was 1.37-2.43s after the edits; the VM rebuilds (5.8-6.
 ## 2026-12-13 (madvise batch, measured)
 
 The fd-less op needed three mio spots the host compiler also flags only when exercised: the `AsRawFd` impl (now `Nop | Madvise` panic, matching the existing no-fd arm), the submit-time lease gate (`Nop | Close | Madvise` skip `DescriptorLease::acquire`), and the two `as_raw_fd()` call sites in `cancel`/drain (both now match fd-less ops to `None` and skip `SourceFd` deregistration). Host exercises the `Unsupported` branch and the panic paths; the VM legs (5.96s/5.35s rebuilds) were the verdict and caught one test bug the host cannot: `madvise` requires a page-aligned address, and `Buffer::with_capacity` does not guarantee that — the pin now uses `new_aligned_uninitialized(4096, 4096)` and asserts the alignment before submitting.
+
+## 2026-12-13 (unlinkat/mkdirat batch, measured)
+
+Path bytes are the new kernel-visible storage class: owned `CString` in the shard-local pending op (io_uring) or inside the thread-pool closure (epoll), never a borrowed `&Path` across the await. The host `cargo check --lib` was 2.86s green; the VM io_uring leg (9.05s) caught the one thing the host cannot see — `PendingOp::UnlinkAt/MkdirAt::path` is keep-alive-only, and `#![deny(warnings)]` makes that a hard compile error, hence the scoped `#[allow(dead_code)]` with the lifetime comment. Epoll leg green at 5.27s on the first VM run. Rule stands: batch the edits, one host check for the exhaustive-match surface, VM legs judge the Linux-only code.

@@ -209,6 +209,17 @@ enum PendingOp {
     },
     PollAdd,
     Madvise,
+    // Path bytes: owned for the kernel-visible lifetime only; the
+    // decoder never reads them, and dropping the pending op after the
+    // terminal CQE is exactly when the allocation may die.
+    #[allow(dead_code)]
+    UnlinkAt {
+        path: std::ffi::CString,
+    },
+    #[allow(dead_code)]
+    MkdirAt {
+        path: std::ffi::CString,
+    },
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1049,7 +1060,7 @@ impl UringBackend {
             | Op::WriteRent { fd, .. }
             | Op::SendZc { fd, .. }
             | Op::RecvMultishot { fd, .. } => Some(*fd),
-            Op::Nop | Op::Madvise { .. } => None,
+            Op::Nop | Op::Madvise { .. } | Op::UnlinkAt { .. } | Op::MkdirAt { .. } => None,
         }
     }
 
@@ -2768,6 +2779,23 @@ impl UringBackend {
                     .build();
                     (entry, PendingOp::Madvise)
                 }
+                Op::UnlinkAt { dirfd, path, flags } => {
+                    // Path bytes are owned by the pending op below; the
+                    // SQE borrows them only until submission, and the
+                    // slab copy keeps the allocation until the CQE.
+                    let cpath = path.clone();
+                    let entry = opcode::UnlinkAt::new(types::Fd(dirfd), cpath.as_ptr())
+                        .flags(flags)
+                        .build();
+                    (entry, PendingOp::UnlinkAt { path: cpath })
+                }
+                Op::MkdirAt { dirfd, path, mode } => {
+                    let cpath = path.clone();
+                    let entry = opcode::MkDirAt::new(types::Fd(dirfd), cpath.as_ptr())
+                        .mode(mode as libc::mode_t)
+                        .build();
+                    (entry, PendingOp::MkdirAt { path: cpath })
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -3329,6 +3357,20 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 Ok(CompletionKind::Madvise)
+            }
+        }
+        PendingOp::UnlinkAt { .. } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::UnlinkAt)
+            }
+        }
+        PendingOp::MkdirAt { .. } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::MkdirAt)
             }
         }
         PendingOp::Nop => {

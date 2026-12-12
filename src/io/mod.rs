@@ -1096,6 +1096,33 @@ pub enum Op {
         len: usize,
         advice: i32,
     },
+    /// Delete a name (`unlinkat(2)` / `IORING_OP_UNLINKAT`) relative to
+    /// `dirfd` (`AT_FDCWD` for cwd-relative and absolute paths). `flags`
+    /// is the raw `AT_REMOVEDIR` word: with it a directory may be
+    /// removed, without it only files/symlinks. The path bytes are
+    /// owned by the op (`CString`); the kernel reads them until the
+    /// terminal completion, so ownership rides the pending op exactly
+    /// like `WriteVectored`'s iovecs.
+    /// Architecture audit: shard-local pending op plus owned path
+    /// storage only; no new channels, locks, atomics, runtime creation,
+    /// blocking calls on the shard thread, or cross-core traffic. No
+    /// descriptor lease: `dirfd` here is a path anchor, not a leased
+    /// file descriptor (the caller keeps it valid for the await, same
+    /// proof as `Madvise`'s range).
+    UnlinkAt {
+        dirfd: i32,
+        path: std::ffi::CString,
+        flags: i32,
+    },
+    /// Create a directory (`mkdirat(2)` / `IORING_OP_MKDIRAT`) relative
+    /// to `dirfd` with raw `mode` permissions (subject to umask).
+    /// Architecture audit: same shard-local pending-op/path-storage
+    /// shape as `UnlinkAt`; no lease, locks, or cross-core traffic.
+    MkdirAt {
+        dirfd: i32,
+        path: std::ffi::CString,
+        mode: u32,
+    },
     Close {
         fd: i32,
     },
@@ -1315,6 +1342,10 @@ pub enum CompletionKind {
     Fadvise,
     /// Terminal result of [`Op::Madvise`].
     Madvise,
+    /// Terminal result of [`Op::UnlinkAt`].
+    UnlinkAt,
+    /// Terminal result of [`Op::MkdirAt`].
+    MkdirAt,
     Close,
     ReadFile {
         bytes_read: usize,

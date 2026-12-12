@@ -108,6 +108,92 @@ pub const MADV_HUGEPAGE: i32 = 14;
 /// Architecture audit: shard-local pending op only; no descriptor lease,
 /// no shared state, locks, atomics, runtime creation, blocking calls on
 /// the shard thread, or cross-core traffic.
+/// `unlinkat(2)` flag: remove a directory (must be empty) instead of a file.
+pub const AT_REMOVEDIR: i32 = 0x200;
+
+/// Convert a path to the owned NUL-terminated bytes every backend
+/// carries. Interior NULs are rejected at the API boundary with
+/// `InvalidInput` before anything is submitted.
+fn path_cstring(path: &Path) -> io::Result<std::ffi::CString> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    std::ffi::CString::new(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
+}
+
+/// Asynchronous `unlinkat(2)`: delete `path` relative to the current
+/// working directory (absolute paths ignore the anchor entirely).
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `unlinkat(AT_FDCWD, path, 0)` removes the name before returning; a directory without `AT_REMOVEDIR` is `EISDIR`, a missing name is `ENOENT` | `Ok(())` only after the terminal completion for the same path; the kernel error kind surfaces unchanged | io_uring: one `IORING_OP_UNLINKAT` through the ring (path bytes owned by the pending op); mio/epoll: one `unlinkat` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_unlink_and_mkdir_at`, `test_async_file_path_ops_match_name_model` |
+///
+/// Architecture audit: shard-local pending op plus owned path bytes
+/// only; no descriptor lease (the anchor is `AT_FDCWD`), no shared
+/// state, locks, atomics, runtime creation, blocking calls on the
+/// shard thread, or cross-core traffic.
+pub async fn remove_file_at(path: &Path) -> io::Result<()> {
+    let op = Op::UnlinkAt {
+        dirfd: libc::AT_FDCWD,
+        path: path_cstring(path)?,
+        flags: 0,
+    };
+    run_path_op(op, CompletionKind::UnlinkAt).await
+}
+
+/// Asynchronous `unlinkat(AT_REMOVEDIR)`: remove an empty directory.
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `unlinkat(AT_FDCWD, path, AT_REMOVEDIR)` removes the empty directory before returning; a non-empty directory is `ENOTEMPTY` | `Ok(())` only after the terminal completion; the kernel error kind surfaces unchanged | Same shape as [`remove_file_at`] with the `AT_REMOVEDIR` flag word | `test_async_file_unlink_and_mkdir_at` |
+///
+/// Architecture audit: same as [`remove_file_at`].
+pub async fn remove_dir_at(path: &Path) -> io::Result<()> {
+    let op = Op::UnlinkAt {
+        dirfd: libc::AT_FDCWD,
+        path: path_cstring(path)?,
+        flags: AT_REMOVEDIR,
+    };
+    run_path_op(op, CompletionKind::UnlinkAt).await
+}
+
+/// Asynchronous `mkdirat(2)`: create `path` as a directory with `mode`
+/// permissions (subject to umask) relative to the current working
+/// directory.
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `mkdirat(AT_FDCWD, path, mode)` creates the directory before returning; an existing name is `EEXIST` | `Ok(())` only after the terminal completion; the kernel error kind surfaces unchanged | io_uring: one `IORING_OP_MKDIRAT` through the ring (path bytes owned by the pending op); mio/epoll: one `mkdirat` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_unlink_and_mkdir_at` |
+///
+/// Architecture audit: same as [`remove_file_at`].
+pub async fn create_dir_at(path: &Path, mode: u32) -> io::Result<()> {
+    let op = Op::MkdirAt {
+        dirfd: libc::AT_FDCWD,
+        path: path_cstring(path)?,
+        mode,
+    };
+    run_path_op(op, CompletionKind::MkdirAt).await
+}
+
+/// Submit a path op and require its exact terminal completion kind.
+async fn run_path_op(op: Op, expect: CompletionKind) -> io::Result<()> {
+    let token = with_io_state(|state| state.io_backend.submit(op));
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    if std::mem::discriminant(&completion) == std::mem::discriminant(&expect) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected completion kind",
+        ))
+    }
+}
+
 pub async fn advise_memory(addr: usize, len: usize, advice: i32) -> io::Result<()> {
     let op = Op::Madvise { addr, len, advice };
     let token = with_io_state(|state| state.io_backend.submit(op));

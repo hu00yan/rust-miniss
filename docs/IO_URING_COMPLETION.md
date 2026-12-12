@@ -44,6 +44,8 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_FTRUNCATE` | `AsyncFile::set_len` | io_uring `IORING_OP_FTRUNCATE`; epoll thread pool `ftruncate(2)`; macOS `Unsupported` | `test_async_file_set_len_and_advise`, `test_async_file_truncate_matches_reference_model` |
 | `IORING_OP_FADVISE` | `AsyncFile::advise` (`POSIX_FADV_*` constants in `src/fs.rs`) | io_uring `IORING_OP_FADVISE` (`advice` is a constructor argument, not a builder method); epoll thread pool `posix_fadvise(2)` returning errno directly; macOS `Unsupported` | `test_async_file_set_len_and_advise` |
 | `IORING_OP_MADVISE` | `fs::advise_memory` free function (`MADV_*` constants in `src/fs.rs`); no fd and no descriptor lease — range validity is the caller's proof | io_uring `IORING_OP_MADVISE` (SQE built directly, `descriptor_fd` is `None`); epoll thread pool `madvise(2)` with the same no-lease gate as `Nop`; macOS `Unsupported` | `test_async_file_madvise_completes_and_validates` |
+| `IORING_OP_UNLINKAT` | `fs::remove_file_at` / `fs::remove_dir_at` (`AT_REMOVEDIR` in `src/fs.rs`); owned `CString` path bytes ride the pending op — no lease (`AT_FDCWD` anchor) | io_uring `IORING_OP_UNLINKAT` (`flags` builder; path allocation kept alive by the slab pending op); epoll thread pool `unlinkat(2)` with the same no-lease gate as `Madvise`; macOS `Unsupported` | `test_async_file_unlink_and_mkdir_at`, `test_async_file_path_ops_match_name_model` |
+| `IORING_OP_MKDIRAT` | `fs::create_dir_at` (raw mode word, umask applies); same owned-path shape | io_uring `IORING_OP_MKDIRAT` (`MkDirAt` opcode, `mode` builder); epoll thread pool `mkdirat(2)`; macOS `Unsupported` | `test_async_file_unlink_and_mkdir_at` |
 
 Both are fd-based unit completions mirroring `Fsync` exactly:
 `Op`/`CompletionKind` (`src/io/mod.rs`), `PendingOp` + `FileTarget`
@@ -64,7 +66,8 @@ flaky timing symptom.
 - **P1 path operations:** `OPENAT`/`OPENAT2` (needs path storage lifetime in
   `PendingOp` and an async-open design; `AsyncFile` construction is
   documented-synchronous today — API decision first), `RENAMEAT`,
-  `UNLINKAT`, `MKDIRAT`, `LINKAT`, `SYMLINKAT`.
+  `LINKAT`, `SYMLINKAT` (path-storage lifetime now proven by the
+  `UNLINKAT`/`MKDIRAT` batch).
 - **P2 syscalls:** `EPOLL_CTL`, `SPLICE`, `TEE`, `SHUTDOWN` (likely folds
   into existing socket close shapes), `WAITID`, `FUTEX_WAIT/WAKE/WAITV`,
   `SOCKET`, `BIND`, `LISTEN` (accept-listener construction is sync today).
