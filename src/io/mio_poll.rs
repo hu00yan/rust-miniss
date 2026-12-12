@@ -301,6 +301,58 @@ fn statx_file(fd: RawFd, mask: u32) -> io::Result<CompletionKind> {
     ))
 }
 
+/// `ftruncate(2)` on Linux; every other platform reports `Unsupported`.
+/// Runs on the file thread pool like `fallocate_file`.
+fn ftruncate_file(fd: RawFd, len: u64) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fd` is held by the caller's descriptor lease for the
+        // duration of this call; `len` is a plain value.
+        let rc = unsafe { libc::ftruncate(fd, len as libc::off_t) };
+        if rc == 0 {
+            Ok(CompletionKind::Ftruncate)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, len);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "ftruncate requires Linux",
+        ))
+    }
+}
+
+/// `posix_fadvise(2)` on Linux; every other platform reports
+/// `Unsupported`. Unlike most syscalls this one returns the errno number
+/// directly (never -1 with `errno` set), so the helper maps the
+/// return value through `from_raw_os_error(rc)`. Runs on the file
+/// thread pool.
+fn fadvise_file(fd: RawFd, offset: u64, len: u64, advice: i32) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fd` is held by the caller's descriptor lease for the
+        // duration of this call; the range and advice are plain values.
+        let rc =
+            unsafe { libc::posix_fadvise(fd, offset as libc::off_t, len as libc::off_t, advice) };
+        if rc == 0 {
+            Ok(CompletionKind::Fadvise)
+        } else {
+            Err(io::Error::from_raw_os_error(rc))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, offset, len, advice);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "posix_fadvise requires Linux",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 const SOCKET_WRITE_FLAGS: libc::c_int = 0;
 #[cfg(not(target_os = "macos"))]
@@ -1204,6 +1256,72 @@ impl IoProvider for MioBackend {
                             gate.before_work();
                         }
                         let result = statx_file(fd_copy, mask_copy).map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::Ftruncate { len, .. } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted ftruncate retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let len_copy = *len;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = ftruncate_file(fd_copy, len_copy).map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::Fadvise {
+                    offset,
+                    len,
+                    advice,
+                    ..
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted fadvise retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let (offset_copy, len_copy, advice_copy) = (*offset, *len, *advice);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = fadvise_file(fd_copy, offset_copy, len_copy, advice_copy)
+                            .map_err(IoError::Io);
                         drop(worker_lease);
                         let _ = completed_tx.send((io_token_copy, result));
                         let _ = waker.wake();
@@ -2318,6 +2436,8 @@ impl AsRawFd for Op {
             Op::Fallocate { fd, .. } => fd,
             Op::SyncFileRange { fd, .. } => fd,
             Op::Statx { fd, .. } => fd,
+            Op::Ftruncate { fd, .. } => fd,
+            Op::Fadvise { fd, .. } => fd,
             Op::Close { fd, .. } => fd,
             Op::ReadFile { fd, .. } => fd,
             Op::WriteFile { fd, .. } => fd,

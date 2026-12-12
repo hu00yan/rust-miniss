@@ -1064,6 +1064,25 @@ pub enum Op {
         fd: i32,
         mask: u32,
     },
+    /// Resize the file (`ftruncate(2)` / `IORING_OP_FTRUNCATE`).
+    /// Architecture audit: same shard-local pending-op/lease shape as
+    /// `Fallocate`; no new channels, locks, or cross-core traffic.
+    Ftruncate {
+        fd: i32,
+        len: u64,
+    },
+    /// Declare an access pattern (`posix_fadvise(2)` /
+    /// `IORING_OP_FADVISE`). `len == 0` means through EOF, exactly as
+    /// the syscall defines it. Advice is a hint: the kernel may ignore
+    /// it, but an invalid advice word is an error, not a silent no-op.
+    /// Architecture audit: same shard-local pending-op/lease shape as
+    /// `Ftruncate`; no new channels, locks, or cross-core traffic.
+    Fadvise {
+        fd: i32,
+        offset: u64,
+        len: u64,
+        advice: i32,
+    },
     Close {
         fd: i32,
     },
@@ -1277,6 +1296,10 @@ pub enum CompletionKind {
     /// the kernel-filled buffer. Unreported fields are zero; `mask` on
     /// the snapshot says which fields are real.
     Statx(crate::fs::FileMetadata),
+    /// Terminal result of [`Op::Ftruncate`].
+    Ftruncate,
+    /// Terminal result of [`Op::Fadvise`].
+    Fadvise,
     Close,
     ReadFile {
         bytes_read: usize,

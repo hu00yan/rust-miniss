@@ -62,6 +62,18 @@ pub const STATX_BTIME: u32 = 0x0800;
 pub const STATX_BASIC_STATS: u32 = 0x07ff;
 /// `statx(2)` mount id is present in the snapshot.
 pub const STATX_MNT_ID: u32 = 0x1000;
+/// `posix_fadvise(2)` advice: no special behaviour expected.
+pub const POSIX_FADV_NORMAL: i32 = 0;
+/// `posix_fadvise(2)` advice: random access pattern expected.
+pub const POSIX_FADV_RANDOM: i32 = 1;
+/// `posix_fadvise(2)` advice: sequential access pattern expected.
+pub const POSIX_FADV_SEQUENTIAL: i32 = 2;
+/// `posix_fadvise(2)` advice: data will be needed soon.
+pub const POSIX_FADV_WILLNEED: i32 = 3;
+/// `posix_fadvise(2)` advice: data will not be needed soon.
+pub const POSIX_FADV_DONTNEED: i32 = 4;
+/// `posix_fadvise(2)` advice: access pattern is random within the range.
+pub const POSIX_FADV_NOREUSE: i32 = 5;
 
 /// Owned `statx(2)` snapshot returned by [`AsyncFile::metadata`].
 /// Fields that the kernel did not report are zero; consult `mask` before
@@ -506,6 +518,56 @@ impl AsyncFile {
         };
         self.run(op, |completion| match completion {
             CompletionKind::Statx(metadata) => Some(metadata),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Asynchronous `ftruncate(2)`: set the file length to `len`, cutting
+    /// data past the new end and zero-extending when growing.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `ftruncate(fd, len)` resizes before returning | `Ok(())` only after the terminal completion for the same length | io_uring: one `IORING_OP_FTRUNCATE` through the ring; mio/epoll: one `ftruncate` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_set_len_and_advise`, `test_async_file_truncate_matches_reference_model` |
+    ///
+    /// Architecture audit: shard-local pending op plus descriptor lease
+    /// only; no shared state, locks, atomics, runtime creation, blocking
+    /// calls on the shard thread, or cross-core traffic.
+    pub async fn set_len(&self, len: u64) -> io::Result<()> {
+        let op = Op::Ftruncate {
+            fd: self.descriptor.as_raw_fd(),
+            len,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::Ftruncate => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Asynchronous `posix_fadvise(2)`: declare the access pattern for
+    /// `[offset, offset + len)` (`len == 0` means through EOF, exactly as
+    /// the syscall defines it). `advice` is a raw `POSIX_FADV_*` word.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `posix_fadvise(fd, off, len, advice)` returns 0 only after the advice is registered (negative errno, never -1, on failure) | `Ok(())` only after the terminal completion; a kernel error surfaces as its `io::Error` kind instead of being swallowed | io_uring: one `IORING_OP_FADVISE` through the ring; mio/epoll: one `posix_fadvise` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_set_len_and_advise` |
+    ///
+    /// Architecture audit: same shard-local pending-op/lease shape as
+    /// `set_len`; no new channels, locks, or cross-core traffic.
+    pub async fn advise(&self, offset: u64, len: u64, advice: i32) -> io::Result<()> {
+        let op = Op::Fadvise {
+            fd: self.descriptor.as_raw_fd(),
+            offset,
+            len,
+            advice,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::Fadvise => Some(()),
             _ => None,
         })
         .await

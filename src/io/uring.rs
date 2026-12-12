@@ -184,6 +184,8 @@ enum PendingOp {
     Fdatasync,
     Fallocate,
     SyncFileRange,
+    Ftruncate,
+    Fadvise,
     /// Boxed before SQE construction so the kernel-visible `statx` buffer
     /// address survives moves into the slab; decoded into an owned
     /// snapshot at the terminal CQE. Mirrors the `WriteVectored` iovec rule.
@@ -434,6 +436,37 @@ impl FileTarget {
             // `Fixed`: fixed-file submissions fall back to the raw fd,
             // which the descriptor lease keeps valid for this op.
             FileTarget::Fixed { fd, .. } => Self::Normal(fd).statx(buf, mask),
+        }
+    }
+
+    /// `IORING_OP_FTRUNCATE`: resize this file to `len` bytes.
+    #[inline]
+    fn ftruncate(self, len: u64) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Ftruncate::new(types::Fd(fd), len).build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::Ftruncate::new(types::Fixed(index), len).build()
+            }
+        }
+    }
+
+    /// `IORING_OP_FADVISE`: declare the access pattern for
+    /// `[offset, offset + len)`; `len == 0` means through EOF.
+    #[inline]
+    fn fadvise(self, offset: u64, len: u64, advice: i32) -> io_uring::squeue::Entry {
+        match self {
+            // `advice` is a third constructor argument in io-uring 0.7,
+            // not a builder method like `Statx::mask`.
+            FileTarget::Normal(fd) => {
+                opcode::Fadvise::new(types::Fd(fd), len as libc::off_t, advice)
+                    .offset(offset)
+                    .build()
+            }
+            FileTarget::Fixed { index, .. } => {
+                opcode::Fadvise::new(types::Fixed(index), len as libc::off_t, advice)
+                    .offset(offset)
+                    .build()
+            }
         }
     }
 
@@ -998,6 +1031,8 @@ impl UringBackend {
             | Op::Fallocate { fd, .. }
             | Op::SyncFileRange { fd, .. }
             | Op::Statx { fd, .. }
+            | Op::Ftruncate { fd, .. }
+            | Op::Fadvise { fd, .. }
             | Op::Close { fd }
             | Op::ReadFile { fd, .. }
             | Op::WriteFile { fd, .. }
@@ -2472,6 +2507,19 @@ impl UringBackend {
                     let entry = target(fd).statx(&mut *buf, mask);
                     (entry, PendingOp::Statx { buf })
                 }
+                Op::Ftruncate { fd, len } => {
+                    let entry = target(fd).ftruncate(len);
+                    (entry, PendingOp::Ftruncate)
+                }
+                Op::Fadvise {
+                    fd,
+                    offset,
+                    len,
+                    advice,
+                } => {
+                    let entry = target(fd).fadvise(offset, len, advice);
+                    (entry, PendingOp::Fadvise)
+                }
                 Op::Close { fd } => {
                     // Never close *through* a fixed-file index: the kernel drops
                     // the fixed-table entry for a fixed-file close, which would
@@ -3032,6 +3080,20 @@ unsafe fn reconstruct_completion(
                     (raw.stx_ctime.tv_sec, raw.stx_ctime.tv_nsec),
                     (raw.stx_btime.tv_sec, raw.stx_btime.tv_nsec),
                 )))
+            }
+        }
+        PendingOp::Ftruncate => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::Ftruncate)
+            }
+        }
+        PendingOp::Fadvise => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::Fadvise)
             }
         }
         PendingOp::Close => {

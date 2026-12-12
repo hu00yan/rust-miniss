@@ -579,3 +579,125 @@ fn test_async_file_metadata_matches_write_model() {
         }
     });
 }
+
+/// Pin for `AsyncFile::set_len` / `AsyncFile::advise`
+/// (`IORING_OP_FTRUNCATE` / `IORING_OP_FADVISE` on io_uring,
+/// `ftruncate(2)` / `posix_fadvise(2)` on the epoll thread pool):
+/// truncation cuts the file and zero-extends it, advice completes over
+/// the whole range and over a subrange. On macOS both promises are
+/// `ErrorKind::Unsupported`.
+#[test]
+fn test_async_file_set_len_and_advise() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("setlen.txt");
+        let file = AsyncFile::create(&path).expect("create");
+        file.write_at(0, b"0123456789").await.expect("seed");
+
+        #[cfg(target_os = "linux")]
+        {
+            file.set_len(4).await.expect("truncate to 4");
+            assert_eq!(std::fs::read(&path).expect("read"), b"0123");
+            file.set_len(8).await.expect("extend to 8");
+            let contents = std::fs::read(&path).expect("read");
+            assert_eq!(&contents[..4], b"0123");
+            assert!(contents[4..].iter().all(|b| *b == 0));
+            file.advise(0, 0, rust_miniss::fs::POSIX_FADV_WILLNEED)
+                .await
+                .expect("advise whole file");
+            file.advise(2, 3, rust_miniss::fs::POSIX_FADV_SEQUENTIAL)
+                .await
+                .expect("advise subrange");
+            let err = file
+                .advise(0, 0, 999)
+                .await
+                .expect_err("invalid advice must surface");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for outcome in [
+                file.set_len(4).await,
+                file.advise(0, 0, rust_miniss::fs::POSIX_FADV_WILLNEED)
+                    .await,
+            ] {
+                let err = outcome.expect_err("non-Linux must be unsupported");
+                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+            }
+        }
+    });
+}
+
+/// Deterministic model for truncate. Fixed-seed LCG generates positioned
+/// writes and truncations against an in-memory byte image. After every
+/// step the on-disk file must equal the model image, and the async statx
+/// size must equal the model size. This fails if a backend truncates to
+/// the wrong length, extends with non-zero bytes, or reports stale size.
+#[test]
+fn test_async_file_truncate_matches_reference_model() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("truncate-model.txt");
+        let file = AsyncFile::create(&path).expect("create");
+        let mut image: Vec<u8> = Vec::new();
+        let mut rng = Lcg(0x5eed_2026_1215);
+        for step in 0..48u64 {
+            if rng.next() % 3 == 0 {
+                let len = (rng.next() % 40) as u64;
+                #[cfg(target_os = "linux")]
+                {
+                    file.set_len(len).await.expect("model truncate");
+                    image.resize(len as usize, 0);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let err = file.set_len(len).await.expect_err("truncate needs Linux");
+                    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+                    continue;
+                }
+            } else {
+                let offset = (rng.next() % 32) as usize;
+                let len = (rng.next() % 9) as usize;
+                let byte = ((step * 17 + 3) % 251) as u8;
+                let data = vec![byte; len];
+                let written = file
+                    .write_at(offset as u64, &data)
+                    .await
+                    .expect("model write");
+                assert_eq!(written, len, "step {step} count");
+                let end = offset + len;
+                // A zero-length positioned write never extends the file,
+                // even at an offset past EOF (kernel `pwrite` semantics);
+                // only a non-empty write grows the model image.
+                if len > 0 && image.len() < end {
+                    image.resize(end, 0);
+                }
+                if len > 0 {
+                    image[offset..end].copy_from_slice(&data);
+                }
+            }
+            assert_eq!(
+                std::fs::read(&path).expect("readback"),
+                image,
+                "step {step} image"
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let snap = file.metadata().await.expect("model metadata");
+                assert_eq!(snap.size(), image.len() as u64, "step {step} size");
+            }
+        }
+    });
+}
