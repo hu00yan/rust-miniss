@@ -43,6 +43,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_STATX` | `AsyncFile::metadata` returning owned `fs::FileMetadata` (`STATX_*` masks in `src/fs.rs`) | io_uring `IORING_OP_STATX` (empty path + `AT_EMPTY_PATH`; builder takes `Fd` only, so fixed-file submissions use the leased raw fd); epoll thread pool `statx(2)`; macOS `Unsupported` | `test_async_file_metadata_reports_snapshot`, `test_async_file_metadata_matches_write_model` |
 | `IORING_OP_FTRUNCATE` | `AsyncFile::set_len` | io_uring `IORING_OP_FTRUNCATE`; epoll thread pool `ftruncate(2)`; macOS `Unsupported` | `test_async_file_set_len_and_advise`, `test_async_file_truncate_matches_reference_model` |
 | `IORING_OP_FADVISE` | `AsyncFile::advise` (`POSIX_FADV_*` constants in `src/fs.rs`) | io_uring `IORING_OP_FADVISE` (`advice` is a constructor argument, not a builder method); epoll thread pool `posix_fadvise(2)` returning errno directly; macOS `Unsupported` | `test_async_file_set_len_and_advise` |
+| `IORING_OP_MADVISE` | `fs::advise_memory` free function (`MADV_*` constants in `src/fs.rs`); no fd and no descriptor lease — range validity is the caller's proof | io_uring `IORING_OP_MADVISE` (SQE built directly, `descriptor_fd` is `None`); epoll thread pool `madvise(2)` with the same no-lease gate as `Nop`; macOS `Unsupported` | `test_async_file_madvise_completes_and_validates` |
 
 Both are fd-based unit completions mirroring `Fsync` exactly:
 `Op`/`CompletionKind` (`src/io/mod.rs`), `PendingOp` + `FileTarget`
@@ -60,7 +61,6 @@ flaky timing symptom.
 
 ## Missing, VM-testable — sequenced
 
-- **P1 file metadata/data:** `MADVISE`.
 - **P1 path operations:** `OPENAT`/`OPENAT2` (needs path storage lifetime in
   `PendingOp` and an async-open design; `AsyncFile` construction is
   documented-synchronous today — API decision first), `RENAMEAT`,

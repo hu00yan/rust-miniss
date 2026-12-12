@@ -1083,6 +1083,19 @@ pub enum Op {
         len: u64,
         advice: i32,
     },
+    /// Memory access advice (`madvise(2)` / `IORING_OP_MADVISE`).
+    /// Unlike the file ops this carries no fd and takes no descriptor
+    /// lease: the range is the caller's proof, not a registered
+    /// descriptor. The completion is only valid while the range stays
+    /// valid, which the caller guarantees for the whole await.
+    /// Architecture audit: shard-local pending op only; no new channels,
+    /// locks, atomics, runtime creation, blocking calls, or cross-core
+    /// traffic.
+    Madvise {
+        addr: usize,
+        len: usize,
+        advice: i32,
+    },
     Close {
         fd: i32,
     },
@@ -1300,6 +1313,8 @@ pub enum CompletionKind {
     Ftruncate,
     /// Terminal result of [`Op::Fadvise`].
     Fadvise,
+    /// Terminal result of [`Op::Madvise`].
+    Madvise,
     Close,
     ReadFile {
         bytes_read: usize,

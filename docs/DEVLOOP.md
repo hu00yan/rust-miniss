@@ -227,3 +227,7 @@ The `STATX` batch found the one compile error the host cannot see: `io-uring 0.7
 ## 2026-12-13 (ftruncate/fadvise batch, measured)
 
 Host `cargo check --lib` was 1.37-2.43s after the edits; the VM rebuilds (5.8-6.1s) were the verdict and caught three things the host cannot: io-uring 0.7's `Fadvise` takes `advice` as a constructor argument (not a builder method), `posix_fadvise` returns a positive errno, and my model's zero-length positioned write wrongly extended the image past EOF. All three fixed from the VM evidence, absent any host signal. Batch edits, then let the Linux legs judge.
+
+## 2026-12-13 (madvise batch, measured)
+
+The fd-less op needed three mio spots the host compiler also flags only when exercised: the `AsRawFd` impl (now `Nop | Madvise` panic, matching the existing no-fd arm), the submit-time lease gate (`Nop | Close | Madvise` skip `DescriptorLease::acquire`), and the two `as_raw_fd()` call sites in `cancel`/drain (both now match fd-less ops to `None` and skip `SourceFd` deregistration). Host exercises the `Unsupported` branch and the panic paths; the VM legs (5.96s/5.35s rebuilds) were the verdict and caught one test bug the host cannot: `madvise` requires a page-aligned address, and `Buffer::with_capacity` does not guarantee that — the pin now uses `new_aligned_uninitialized(4096, 4096)` and asserts the alignment before submitting.

@@ -353,6 +353,33 @@ fn fadvise_file(fd: RawFd, offset: u64, len: u64, advice: i32) -> io::Result<Com
     }
 }
 
+/// `madvise(2)` on Linux; every other platform reports `Unsupported`.
+/// Runs on the file thread pool like `fadvise_file`. Carries no fd and
+/// no lease: `addr`/`len` validity is the caller's proof for the whole
+/// await (see `fs::advise_memory`).
+fn madvise_range(addr: usize, len: usize, advice: i32) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the caller guarantees `[addr, addr+len)` stays valid
+        // and unmoved until the completion returns; the kernel only
+        // reads the range metadata for these advice words.
+        let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, advice) };
+        if rc == 0 {
+            Ok(CompletionKind::Madvise)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (addr, len, advice);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "madvise requires Linux",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 const SOCKET_WRITE_FLAGS: libc::c_int = 0;
 #[cfg(not(target_os = "macos"))]
@@ -834,7 +861,7 @@ impl IoProvider for MioBackend {
     fn submit(&self, op: Op) -> Result<IoToken, IoError> {
         // Acquire the lease before allocating a slot. File operations retain it
         // there until their worker completion is drained by the owner thread.
-        let descriptor_lease = if matches!(&op, Op::Nop | Op::Close { .. }) {
+        let descriptor_lease = if matches!(&op, Op::Nop | Op::Close { .. } | Op::Madvise { .. }) {
             None
         } else {
             match DescriptorLease::acquire(op.as_raw_fd()) {
@@ -1331,6 +1358,31 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::Madvise { addr, len, advice } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let (addr_copy, len_copy, advice_copy) = (*addr, *len, *advice);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            madvise_range(addr_copy, len_copy, advice_copy).map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Close { fd } => {
                     let result = {
                         // SAFETY: Close consumes the raw fd for this operation;
@@ -1511,7 +1563,10 @@ impl IoProvider for MioBackend {
         else {
             return false;
         };
-        let op_fd = entry.as_ref().map(|(_, op)| op.as_raw_fd());
+        let op_fd = entry.as_ref().and_then(|(_, op)| match op {
+            Op::Nop | Op::Madvise { .. } => None,
+            other => Some(other.as_raw_fd()),
+        });
         // SAFETY: read-only borrow of the shard-local lease table for this slot.
         let fd = unsafe { &*self.descriptor_leases.get() }[slot]
             .as_ref()
@@ -1695,9 +1750,16 @@ impl IoProvider for MioBackend {
                     .get(slot)
                     .and_then(Option::as_ref)
                     .map(DescriptorLease::as_raw_fd);
-                let raw_fd = leased_fd.unwrap_or_else(|| op.as_raw_fd());
-                let mut source = SourceFd(&raw_fd);
-                let _ = poll.registry().deregister(&mut source);
+                // fd-less ops (Nop/Madvise) were never registered; every
+                // other op deregisters on its leased (or raw) fd.
+                let op_fd = match &op {
+                    Op::Nop | Op::Madvise { .. } => None,
+                    other => Some(leased_fd.unwrap_or_else(|| other.as_raw_fd())),
+                };
+                if let Some(raw_fd) = op_fd {
+                    let mut source = SourceFd(&raw_fd);
+                    let _ = poll.registry().deregister(&mut source);
+                }
 
                 // Match by value so the rent arms can move the caller's buffer
                 // out and back without a payload copy, and so a WouldBlock
@@ -2452,7 +2514,7 @@ impl AsRawFd for Op {
             Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => fd,
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
-            Op::Nop => panic!("Nop has no file descriptor"),
+            Op::Nop | Op::Madvise { .. } => panic!("no file descriptor"),
         }
     }
 }

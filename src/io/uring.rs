@@ -208,6 +208,7 @@ enum PendingOp {
         iovecs: Box<[iovec]>,
     },
     PollAdd,
+    Madvise,
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1048,7 +1049,7 @@ impl UringBackend {
             | Op::WriteRent { fd, .. }
             | Op::SendZc { fd, .. }
             | Op::RecvMultishot { fd, .. } => Some(*fd),
-            Op::Nop => None,
+            Op::Nop | Op::Madvise { .. } => None,
         }
     }
 
@@ -2755,6 +2756,18 @@ impl UringBackend {
                     let entry = target(fd).poll_add(events, multishot);
                     (entry, PendingOp::PollAdd)
                 }
+                Op::Madvise { addr, len, advice } => {
+                    // No fd and no fixed-file target: build the SQE
+                    // directly (fd = -1 inside the opcode), so no lease
+                    // or target resolution is involved.
+                    let entry = opcode::Madvise::new(
+                        addr as *const libc::c_void,
+                        len as libc::off_t,
+                        advice,
+                    )
+                    .build();
+                    (entry, PendingOp::Madvise)
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -3310,6 +3323,13 @@ unsafe fn reconstruct_completion(
             Err(IoError::Other(
                 "multishot recv CQE reached the generic completion decoder".into(),
             ))
+        }
+        PendingOp::Madvise => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::Madvise)
+            }
         }
         PendingOp::Nop => {
             if result < 0 {

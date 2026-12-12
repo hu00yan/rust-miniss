@@ -701,3 +701,45 @@ fn test_async_file_truncate_matches_reference_model() {
         }
     });
 }
+
+/// Pin for `fs::advise_memory` (`IORING_OP_MADVISE` on io_uring,
+/// `madvise(2)` on the epoll/mio thread pool): valid advice over a
+/// page-aligned range completes, an invalid advice word surfaces
+/// `InvalidInput` instead of being swallowed. On macOS the promise is
+/// `ErrorKind::Unsupported`. The range is a page-aligned allocation
+/// owned by this test, so it stays valid and unmoved for the whole
+/// await by construction (an unaligned heap address is `EINVAL`).
+#[test]
+fn test_async_file_madvise_completes_and_validates() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let page = 4096usize;
+        let boxed = rust_miniss::Buffer::new_aligned_uninitialized(page, page);
+        let addr = boxed.as_ptr() as usize;
+        let len = boxed.capacity();
+        assert_eq!(addr % page, 0, "madvise range must be page aligned");
+        // Keep the storage alive across the awaits.
+        let _keep = &boxed;
+
+        #[cfg(target_os = "linux")]
+        {
+            rust_miniss::fs::advise_memory(addr, len, rust_miniss::fs::MADV_WILLNEED)
+                .await
+                .expect("madvise willneed");
+            rust_miniss::fs::advise_memory(addr, len, rust_miniss::fs::MADV_RANDOM)
+                .await
+                .expect("madvise random");
+            let err = rust_miniss::fs::advise_memory(addr, len, 999)
+                .await
+                .expect_err("invalid advice must surface");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = rust_miniss::fs::advise_memory(addr, len, rust_miniss::fs::MADV_WILLNEED)
+                .await
+                .expect_err("madvise requires Linux");
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        }
+    });
+}

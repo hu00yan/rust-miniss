@@ -74,6 +74,52 @@ pub const POSIX_FADV_WILLNEED: i32 = 3;
 pub const POSIX_FADV_DONTNEED: i32 = 4;
 /// `posix_fadvise(2)` advice: access pattern is random within the range.
 pub const POSIX_FADV_NOREUSE: i32 = 5;
+/// `madvise(2)` advice: normal access pattern expected.
+pub const MADV_NORMAL: i32 = 0;
+/// `madvise(2)` advice: random access pattern expected.
+pub const MADV_RANDOM: i32 = 1;
+/// `madvise(2)` advice: sequential access pattern expected.
+pub const MADV_SEQUENTIAL: i32 = 2;
+/// `madvise(2)` advice: access in the near future is likely.
+pub const MADV_WILLNEED: i32 = 3;
+/// `madvise(2)` advice: access is unlikely (pages may be dropped).
+pub const MADV_DONTNEED: i32 = 4;
+/// `madvise(2)` advice: data has been used and will not be reused.
+pub const MADV_FREE: i32 = 8;
+/// `madvise(2)` advice: prevent fall-through to the next VMA.
+pub const MADV_NOHUGEPAGE: i32 = 15;
+/// `madvise(2)` advice: enable transparent-huge-page use in the range.
+pub const MADV_HUGEPAGE: i32 = 14;
+
+/// Asynchronous `madvise(2)` over `[addr, addr + len)`.
+///
+/// This is a free function, not an `AsyncFile` method: memory advice has
+/// no descriptor, so it cannot take a descriptor lease, and it must never
+/// be piggy-backed onto a file operation's fd. The range must stay valid
+/// and unmoved for the whole call; the caller owns that proof, exactly as
+/// with `libc::madvise`.
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `madvise(addr, len, advice)` returns 0 only after the advice is registered (negative errno on failure) | `Ok(())` only after the terminal completion for the same range; an invalid advice word surfaces its kernel error kind instead of being swallowed | io_uring: one `IORING_OP_MADVISE` through the ring (no fd, no lease); mio/epoll: one `madvise` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_madvise_completes_and_validates` |
+///
+/// Architecture audit: shard-local pending op only; no descriptor lease,
+/// no shared state, locks, atomics, runtime creation, blocking calls on
+/// the shard thread, or cross-core traffic.
+pub async fn advise_memory(addr: usize, len: usize, advice: i32) -> io::Result<()> {
+    let op = Op::Madvise { addr, len, advice };
+    let token = with_io_state(|state| state.io_backend.submit(op));
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    match completion {
+        CompletionKind::Madvise => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected completion kind",
+        )),
+    }
+}
 
 /// Owned `statx(2)` snapshot returned by [`AsyncFile::metadata`].
 /// Fields that the kernel did not report are zero; consult `mask` before
