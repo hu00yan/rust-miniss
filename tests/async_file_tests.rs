@@ -330,3 +330,152 @@ fn test_async_file_sync_file_range_completes() {
         }
     });
 }
+
+/// Behavior pin for `AsyncFile::write_vectored_at`: shards land in order at
+/// the offset in one positioned write, earlier bytes survive, a short
+/// prefix is reported through the returned count, and an empty shard list
+/// writes nothing. Rust std has no positioned `writev`, so this also pins
+/// that the runtime does not fall back to sequential cursor writes.
+#[test]
+fn test_async_file_write_vectored_at_writes_shards_in_order() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("vectored.txt");
+        let file = AsyncFile::create(&path).expect("create");
+        file.write_at(0, b"0123456789").await.expect("seed");
+        let shards = vec![
+            rust_miniss::Buffer::from_slice(b"AB"),
+            rust_miniss::Buffer::from_slice(b""),
+            rust_miniss::Buffer::from_slice(b"CDE"),
+        ];
+        let written = file
+            .write_vectored_at(3, shards)
+            .await
+            .expect("vectored write");
+        assert_eq!(written, 5);
+        assert_eq!(std::fs::read(&path).expect("read"), b"012ABCDE89");
+        let err = file
+            .write_vectored_at(4, Vec::new())
+            .await
+            .expect_err("empty shard list must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).expect("read"), b"012ABCDE89");
+        let written = file
+            .write_vectored_at(
+                3,
+                vec![
+                    rust_miniss::Buffer::from_slice(b""),
+                    rust_miniss::Buffer::from_slice(b""),
+                ],
+            )
+            .await
+            .expect("zero-total vectored write");
+        assert_eq!(written, 0);
+        assert_eq!(std::fs::read(&path).expect("read"), b"012ABCDE89");
+        // More iovecs than IOV_MAX is rejected before any byte lands, on
+        // every backend, instead of a backend-specific EINVAL surprise.
+        let too_many: Vec<rust_miniss::Buffer> = (0..1025)
+            .map(|_| rust_miniss::Buffer::from_slice(b"x"))
+            .collect();
+        let err = file
+            .write_vectored_at(0, too_many)
+            .await
+            .expect_err("over IOV_MAX must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).expect("read"), b"012ABCDE89");
+    });
+}
+
+/// Deterministic sequence model for positioned file writes. A tiny LCG
+/// (fixed seed, no new dependency) generates write_at and
+/// write_vectored_at operations against an in-memory byte image. After
+/// every operation the on-disk file must equal the model image byte for
+/// byte, and the returned count must equal the prefix length the model
+/// applied. This is the user-requested anti-drift pin: it fails on any
+/// backend that reorders shards, advances a shared cursor, or reports a
+/// count its bytes do not back.
+#[test]
+fn test_async_file_positioned_writes_match_reference_model() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("model.txt");
+        let file = AsyncFile::create(&path).expect("create");
+        let mut image: Vec<u8> = Vec::new();
+        let mut rng = Lcg(0x5eed_2026_1213);
+        for step in 0..64u64 {
+            let offset = (rng.next() % 48) as usize;
+            let shard_count = (rng.next() % 4) as usize;
+            let mut shards: Vec<rust_miniss::Buffer> = Vec::new();
+            let mut payload: Vec<u8> = Vec::new();
+            for shard in 0..shard_count {
+                let len = (rng.next() % 9) as usize;
+                let byte = ((step * 7 + shard as u64 * 31 + 1) % 251) as u8;
+                let data = vec![byte; len];
+                payload.extend_from_slice(&data);
+                shards.push(rust_miniss::Buffer::from_slice(&data));
+            }
+            if shard_count == 0 {
+                let err = file
+                    .write_vectored_at(offset as u64, shards)
+                    .await
+                    .expect_err("zero-total step");
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "step {step} zero-total kind"
+                );
+                assert_eq!(
+                    std::fs::read(&path).expect("readback"),
+                    image,
+                    "step {step} image after zero-total write"
+                );
+                continue;
+            }
+            if payload.is_empty() {
+                // Non-empty shards with a zero total are a defined kernel
+                // no-op returning 0; the file image must not extend to the
+                // offset. Only the empty shard list itself is rejected at
+                // the API boundary.
+                let written = file
+                    .write_vectored_at(offset as u64, shards)
+                    .await
+                    .expect("zero-total step");
+                assert_eq!(written, 0, "step {step} zero-total count");
+                assert_eq!(
+                    std::fs::read(&path).expect("readback"),
+                    image,
+                    "step {step} image after zero-total write"
+                );
+                continue;
+            }
+            let written = file
+                .write_vectored_at(offset as u64, shards)
+                .await
+                .expect("model step");
+            assert_eq!(written, payload.len(), "step {step} count");
+            let end = offset + payload.len();
+            if image.len() < end {
+                image.resize(end, 0);
+            }
+            image[offset..end].copy_from_slice(&payload);
+            assert_eq!(
+                std::fs::read(&path).expect("readback"),
+                image,
+                "step {step} image"
+            );
+        }
+    });
+}

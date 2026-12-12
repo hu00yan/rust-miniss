@@ -214,3 +214,8 @@ No Cargo profile or `.cargo/config.toml` change is committed: the gains above
 are from cache state and build discipline, not config, and host-specific
 config would break other machines. Revisit only with same-command
 before/after timings on unchanged code.
+
+## 2026-12-13 (second batch, measured)
+
+The positioned vectored-write batch reused the same loop. The host numbers
+were a warm-cache rebuild rather than a new compiler result: `cargo check --lib` 1.076s wall after `cargo fmt`, and the filtered `test_io` pair 0.423s wall. The VM legs rebuilt the crate in the separate target and then passed the same two pins on io_uring and epoll. The useful change is not a faster toolchain. It is the failure location: the deterministic byte-image model failed at step 0 by name, so the fix changed model expectations for the empty shard list instead of perturbing the implementation until green appeared.

@@ -156,6 +156,46 @@ fn write_file_at(file: &std::fs::File, offset: u64, data: Buffer) -> io::Result<
     })
 }
 
+type ShardsVec = smallvec::SmallVec<[Buffer; 4]>;
+
+/// One positioned vectored write via `pwritev(2)`. A single call reports a
+/// prefix length; only `EINTR` retries, mirroring the ReadVectored arm.
+/// Short writes are never looped here because the count must back the
+/// bytes the caller can observe landing at the offset. The IOV_MAX bound
+/// is enforced at the public API boundary; this helper trusts it.
+fn write_vectored_file(fd: RawFd, offset: u64, shards: ShardsVec) -> io::Result<CompletionKind> {
+    let iovecs: Vec<libc::iovec> = shards
+        .iter()
+        .map(|buf| libc::iovec {
+            iov_base: buf.as_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        })
+        .collect();
+    loop {
+        // SAFETY: every iovec points at live bytes inside shards, which
+        // outlives the call; fd validity is held by the caller lease.
+        let ret = unsafe {
+            libc::pwritev(
+                fd,
+                iovecs.as_ptr(),
+                iovecs.len() as libc::c_int,
+                offset as libc::off_t,
+            )
+        };
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(CompletionKind::WriteVectored {
+            bytes_written: ret as usize,
+            shards,
+        });
+    }
+}
+
 /// `fallocate(2)` on Linux; every other platform reports `Unsupported`
 /// instead of pretending space was allocated. Runs on the file thread pool,
 /// never on the owner thread (it can block on storage).
@@ -853,6 +893,42 @@ impl IoProvider for MioBackend {
                     // SAFETY: `worker_lease` guarantees `fd_copy` remains valid until dropped below.
                     let file = unsafe { borrow_file(fd_copy) };
                     let result = write_file_at(&file, offset_copy, data).map_err(IoError::Io);
+                    drop(worker_lease);
+                    let _ = completed_tx.send((io_token_copy, result));
+                    let _ = waker.wake();
+                    #[cfg(test)]
+                    if let Some(gate) = &test_gate {
+                        gate.after_send();
+                    }
+                });
+            }
+            Op::WriteVectored {
+                fd: _,
+                offset,
+                shards,
+            } => {
+                let completed_tx = self.completed_tx.clone();
+                let thread_pool = self.thread_pool.clone();
+                let waker = self.waker.clone();
+                let io_token_copy = io_token;
+                let worker_lease = descriptor_leases[slot]
+                    .as_ref()
+                    .expect("accepted file write retains its descriptor lease")
+                    .lease();
+                let fd_copy = worker_lease.as_raw_fd();
+                let offset_copy = offset;
+                #[cfg(test)]
+                let test_gate = self.blocking_test_gate();
+                self.blocking_operations
+                    .set(self.blocking_operations.get() + 1);
+                thread_pool.execute(move || {
+                    #[cfg(test)]
+                    if let Some(gate) = &test_gate {
+                        gate.before_work();
+                    }
+                    // SAFETY: `worker_lease` guarantees `fd_copy` remains valid until dropped below.
+                    let result =
+                        write_vectored_file(fd_copy, offset_copy, shards).map_err(IoError::Io);
                     drop(worker_lease);
                     let _ = completed_tx.send((io_token_copy, result));
                     let _ = waker.wake();
@@ -2170,6 +2246,7 @@ impl AsRawFd for Op {
             Op::UdpRecvVectored { fd, .. } => fd,
             Op::UdpSendVectored { fd, .. } => fd,
             Op::ReadVectored { fd, .. } => fd,
+            Op::WriteVectored { fd, .. } => fd,
             Op::Connect { fd, .. } => fd,
             Op::ReadRent { fd, .. } => fd,
             Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => fd,

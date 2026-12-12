@@ -39,6 +39,7 @@ linked timeouts are a P2 design question, not a duplicate.
 |---|---|---|---|
 | `IORING_OP_FALLOCATE` | `AsyncFile::allocate`, `AsyncFile::punch_hole` (mode words `FALLOC_FL_*` in `src/fs.rs`) | io_uring `IORING_OP_FALLOCATE`; epoll thread pool `fallocate(2)`; macOS `Unsupported` | `test_async_file_fallocate_allocate_and_punch_hole` |
 | `IORING_OP_SYNC_FILE_RANGE` | `AsyncFile::sync_file_range` (raw flags, `SYNC_FILE_RANGE_*` consts; `nbytes: u32` matches SQE width on both backends) | io_uring `IORING_OP_SYNC_FILE_RANGE`; epoll thread pool `sync_file_range(2)`; macOS `Unsupported` | `test_async_file_sync_file_range_completes` |
+| `IORING_OP_WRITEV` (files) | `AsyncFile::write_vectored_at` (`IOV_MAX` bound in `src/fs.rs`) | io_uring `IORING_OP_WRITEV` positioned; epoll thread pool `pwritev(2)`; macOS `pwritev` thread pool | `test_async_file_write_vectored_at_writes_shards_in_order`, `test_async_file_positioned_writes_match_reference_model` |
 
 Both are fd-based unit completions mirroring `Fsync` exactly:
 `Op`/`CompletionKind` (`src/io/mod.rs`), `PendingOp` + `FileTarget`
@@ -46,11 +47,17 @@ constructors + submit/decode arms (`src/io/uring.rs`), thread-pool job with
 cloned descriptor lease (`src/io/mio_poll.rs`). No version gate: both
 opcodes long predate the 6.12 build floor.
 
+`WRITEV` is a one-shot positioned write of a shard sequence. It is not a
+revival of the deleted TCP queue mechanism: there is no queue state, no
+cursor advance, and a kernel prefix answer stays a caller-visible short
+write. The deterministic model generates 64 positioned writes against an
+in-memory byte image and compares the file after every step, so shard
+reordering or shared cursor drift fails as data mismatch rather than a
+flaky timing symptom.
+
 ## Missing, VM-testable — sequenced
 
-- **P1 file metadata/data:** `WRITEV` for files (opcode exists; only
-  `READV` is wired — symmetric `AsyncFile::write_vectored_at` candidate;
-  distinct from the deleted TCP `WriteVectored`), `STATX` (owned snapshot
+- **P1 file metadata/data:** `STATX` (owned snapshot
   completion type; replaces blocking metadata reads), `FTRUNCATE`,
   `FADVISE`, `MADVISE`.
 - **P1 path operations:** `OPENAT`/`OPENAT2` (needs path storage lifetime in

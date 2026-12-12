@@ -1088,6 +1088,19 @@ pub enum Op {
         fd: i32,
         buffers: SmallVec<[Buffer; 4]>,
     },
+    /// Positioned vectored file write (`pwritev(2)` /
+    /// `IORING_OP_WRITEV` with an offset). Distinct from the deleted TCP
+    /// queued write vectored: this names one positioned kernel write whose
+    /// completion reports a prefix length.
+    /// Architecture audit: shard-local `PendingOp` only, descriptor lease
+    /// pins fd identity to terminal completion; the IOV_MAX bound is
+    /// enforced before submit so both backends reject identically. No new
+    /// channels, locks, atomics, runtime creation, or cross-core traffic.
+    WriteVectored {
+        fd: i32,
+        offset: u64,
+        shards: SmallVec<[Buffer; 4]>,
+    },
     Connect {
         fd: i32,
         addr: SocketAddr,
@@ -1232,6 +1245,13 @@ pub enum CompletionKind {
     ReadVectored {
         bytes_read: usize,
         buffers: SmallVec<[Buffer; 4]>,
+    },
+    /// Terminal result of [`Op::WriteVectored`]. `shards` are the caller's
+    /// buffers handed back whole; a short write is reported through
+    /// `bytes_written` and never by truncating a shard.
+    WriteVectored {
+        bytes_written: usize,
+        shards: SmallVec<[Buffer; 4]>,
     },
     Fsync,
     /// Terminal result of [`Op::Fdatasync`]. Distinct from `Fsync` so callers

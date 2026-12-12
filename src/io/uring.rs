@@ -195,6 +195,10 @@ enum PendingOp {
     WriteFile {
         data: Buffer,
     },
+    WriteVectored {
+        shards: SmallVec<[Buffer; 4]>,
+        iovecs: Box<[iovec]>,
+    },
     PollAdd,
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
@@ -416,6 +420,25 @@ impl FileTarget {
             FileTarget::Normal(fd) => opcode::Readv::new(types::Fd(fd), iovecs, count).build(),
             FileTarget::Fixed { index, .. } => {
                 opcode::Readv::new(types::Fixed(index), iovecs, count).build()
+            }
+        }
+    }
+
+    #[inline]
+    fn writev(
+        self,
+        iovecs: *const libc::iovec,
+        count: u32,
+        offset: u64,
+    ) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Writev::new(types::Fd(fd), iovecs, count)
+                .offset(offset)
+                .build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::Writev::new(types::Fixed(index), iovecs, count)
+                    .offset(offset)
+                    .build()
             }
         }
     }
@@ -951,6 +974,7 @@ impl UringBackend {
             | Op::UdpRecvVectored { fd, .. }
             | Op::UdpSendVectored { fd, .. }
             | Op::ReadVectored { fd, .. }
+            | Op::WriteVectored { fd, .. }
             | Op::Connect { fd, .. }
             | Op::PollAdd { fd, .. }
             | Op::ReadRent { fd, .. }
@@ -2485,6 +2509,25 @@ impl UringBackend {
                     };
                     (entry, pending_op)
                 }
+                Op::WriteVectored { fd, offset, shards } => {
+                    // Mirror ReadVectored (S0-4): box the kernel-visible
+                    // iovec array before SQE construction so its pointer
+                    // survives the move into PendingOp and the slab.
+                    let mut pending_shards = shards;
+                    let iovecs: Box<[iovec]> = pending_shards
+                        .iter_mut()
+                        .map(|buf| iovec {
+                            iov_base: buf.as_mut_ptr() as *mut _,
+                            iov_len: buf.len(),
+                        })
+                        .collect();
+                    let entry = target(fd).writev(iovecs.as_ptr(), iovecs.len() as u32, offset);
+                    let pending_op = PendingOp::WriteVectored {
+                        shards: pending_shards,
+                        iovecs,
+                    };
+                    (entry, pending_op)
+                }
                 Op::Connect { fd, addr } => {
                     let mut addr_storage: Box<sockaddr_storage> =
                         // SAFETY: sockaddr_storage is plain C storage and will be
@@ -3105,6 +3148,23 @@ unsafe fn reconstruct_completion(
                 Ok(CompletionKind::ReadVectored {
                     bytes_read,
                     buffers,
+                })
+            }
+        }
+        PendingOp::WriteVectored { shards, iovecs } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                let bytes_written = result as usize;
+                let requested: usize = iovecs.iter().map(|iov| iov.iov_len).sum();
+                if bytes_written > requested {
+                    return Err(IoError::Other(format!(
+                        "writev reported {bytes_written} bytes for {requested} byte shards"
+                    )));
+                }
+                Ok(CompletionKind::WriteVectored {
+                    bytes_written,
+                    shards,
                 })
             }
         }

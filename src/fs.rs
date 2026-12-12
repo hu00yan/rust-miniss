@@ -30,6 +30,10 @@ pub const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
 pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 2;
 /// `sync_file_range(2)` flag: queue writeback of the range (dirty pages only).
 pub const SYNC_FILE_RANGE_WRITE: u32 = 4;
+/// Upper bound on shards accepted by [`AsyncFile::write_vectored_at`] in one
+/// call. Equals POSIX `IOV_MAX` and Linux `UIO_MAXIOV`, so the bound is
+/// identical on every backend and kernel instead of backend specific.
+pub const IOV_MAX: usize = 1024;
 
 /// An asynchronous file handle.
 ///
@@ -193,6 +197,60 @@ impl AsyncFile {
             .write_rent_at(offset, crate::buffer::Buffer::from_slice(buf))
             .await?;
         Ok(bytes_written)
+    }
+
+    /// Writes `shards` in order at `offset` as one positioned vectored
+    /// write, returning the bytes written.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `pwritev(fd, iov, count, off)` returns a prefix byte count, or -1 with errno | `Ok(bytes_written)` only after the terminal completion, with the count never exceeding the shard total; an empty shard list is `InvalidInput` before submit (the kernel returns `EINVAL` for a zero iovec count on both backends, so the boundary rejects it identically instead) | io_uring: one `IORING_OP_WRITEV` through the ring; mio/epoll: one `pwritev` on the file thread pool, never the shard thread | `test_async_file_write_vectored_at_writes_shards_in_order`, `test_async_file_positioned_writes_match_reference_model` |
+    ///
+    /// A short write is reported through the returned count and retrying
+    /// the remainder is the caller's job, exactly as in
+    /// [`AsyncFile::write_rent_at`]. More than [`IOV_MAX`] shards, or a
+    /// shard total above `i32::MAX`, is rejected with `InvalidInput`
+    /// before any byte lands, identically on every backend.
+    ///
+    /// Architecture audit: shard-local pending op plus descriptor lease
+    /// only; no shared state, locks, atomics, runtime creation, blocking
+    /// calls on the shard thread, or cross-core traffic.
+    pub async fn write_vectored_at(
+        &self,
+        offset: u64,
+        shards: Vec<crate::buffer::Buffer>,
+    ) -> io::Result<usize> {
+        if shards.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write_vectored_at requires at least one shard",
+            ));
+        }
+        if shards.len() > IOV_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write_vectored_at shard count exceeds IOV_MAX",
+            ));
+        }
+        let total: usize = shards.iter().map(crate::buffer::Buffer::len).sum();
+        if total > i32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write_vectored_at shard total exceeds i32::MAX",
+            ));
+        }
+        let op = Op::WriteVectored {
+            fd: self.descriptor.as_raw_fd(),
+            offset,
+            shards: shards.into_iter().collect(),
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::WriteVectored { bytes_written, .. } => Some(bytes_written),
+            _ => None,
+        })
+        .await
     }
 
     /// Asynchronous `fsync(2)`: data plus metadata.
