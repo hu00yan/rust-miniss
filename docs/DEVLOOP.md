@@ -167,3 +167,50 @@ Do not add a `just` recipe for Relax until (1) and (2) are fixed upstream: a
 recipe that fails on `main` for every developer is worse than the documented
 command. The decision and its revisit conditions are in
 `docs/DECISION_LOG.md` (2026-11-12, Relax entry).
+
+## 2026-12-13: io_uring exploration branch timing (measured, host macOS)
+
+Commands run on this host, same checkout, wall time:
+
+| Command | Result |
+|---|---|
+| `cargo check --lib` cold (mbx cache miss) | 30.20s — `mbx[cache]: 74 hits, 391 misses, 41 not looked up, 15 bypassed; 53.3 MiB stored` |
+| `cargo check --lib` immediate no-op repeat | 0.38s |
+| `cargo check --lib` after batch edits (5 files) | 2.69s (incremental, only the crate recompiled) |
+| `cargo test --test test_io` first build after edits | 33.62s build + 0.18s run; full re-run 0.87s warm |
+| `just fast` | passes; wall 1m47s but only ~11s user CPU — most of it is mbx/progress wait, the tests themselves take 0.4s |
+
+Findings:
+
+1. `target/` is a symlink into the mbx cache dir
+   (`~/Library/Caches/mbx/targets/v1/<hash>`). "Slow compile" on this machine
+   is overwhelmingly cache-miss/cold-start, not code size: the same edit that
+   took 30s cold took 2.69s warm. No compiler swap is warranted; `sccache`,
+   `mold`, `lld`, `zig` are not installed and Relax was already rejected
+   above (2026-11-12 verdict stands).
+2. The host (rustc 1.98) and the OrbStack VM (rustc 1.96) share the source
+   tree. Building the same `target/` with both toolchains thrashes
+   fingerprints. Rule: VM builds always use a separate target dir.
+3. Working loop that avoids edit-one-line-compile-one-time: batch all edits,
+   then ONE `cargo check --lib` (exhaustive-match errors enumerate every
+   remaining site across both backends), fix everything, then filtered
+   tests only.
+
+```bash
+# host (macOS, mio/kqueue leg + Tier-1 gate)
+cargo check --lib
+cargo test --test test_io                 # async file + regression legs
+just fast
+
+# VM (Linux, native; io_uring auto-selected on kernel 7.2, epoll via env)
+orbctl run -m ubuntu bash -lc '
+  cd /Users/huyan00/mycode/rust-miniss
+  export CARGO_TARGET_DIR=/tmp/miniss-vm-target
+  cargo test --test test_io -- test_async_file_fallocate_allocate_and_punch_hole test_async_file_sync_file_range_completes
+  MINISS_IO_BACKEND=epoll cargo test --test test_io -- test_async_file_fallocate_allocate_and_punch_hole test_async_file_sync_file_range_completes'
+```
+
+No Cargo profile or `.cargo/config.toml` change is committed: the gains above
+are from cache state and build discipline, not config, and host-specific
+config would break other machines. Revisit only with same-command
+before/after timings on unchanged code.

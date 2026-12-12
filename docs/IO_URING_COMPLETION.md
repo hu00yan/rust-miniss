@@ -1,0 +1,99 @@
+# io_uring completion backlog (2026-12-13, branch `feat/io-uring-completion-explore`)
+
+Exploration branch. Goal: close the gap with monoio/compio-class runtimes on
+Linux io_uring, except capabilities that need NIC/driver offload this machine
+cannot exercise. VM evidence host: OrbStack Ubuntu (plucky, aarch64),
+kernel `7.2.12-orbstack`, `io_uring_disabled=0`, 64 `IORING_OP_*` in
+`/usr/include/linux/io_uring.h`. Host is macOS; Linux backends are exercised
+natively in the VM (separate `CARGO_TARGET_DIR`, see `docs/DEVLOOP.md`).
+
+Every new public promise below carries a named pin test (AGENTS.md MUST #10)
+and an architecture audit (MUST #8): shard-local pending ops + descriptor
+lease only; no shared state, locks, atomics, runtime creation, unbounded
+channels, or cross-core traffic. Any new type/op registered here first
+(MUST NOT #10).
+
+## Implemented before this branch
+
+Opcodes (via `FileTarget` in `src/io/uring.rs`): `READ`, `WRITE`, `SEND`,
+`RECV`, `FSYNC` (+`DATASYNC` spelling of fdatasync), `CLOSE`, `READV`,
+`CONNECT`, `POLL_ADD`, `RECV_MULTISHOT` (flag on `RECV`, provided-buffer
+ring), `RECVMSG`, `SENDMSG`, `ACCEPT_MULTISHOT` (flag on `ACCEPT`), `ACCEPT`,
+`SEND_ZC`, `READ_FIXED`, `WRITE_FIXED`, `NOP`, `ASYNC_CANCEL` (internal).
+
+Setup/resources (three-state knobs in `src/io/uring_features.rs`, defaults
+unchanged unless same-host A/B evidence promotes them per owner directive):
+`COOP_TASKRUN` (auto-on), `DEFER_TASKRUN`, `SINGLE_ISSUER`, `SQPOLL`,
+provided buffer ring, fixed files, fixed buffers. Probe-gated: multishot
+accept (5.19+), multishot recv (6.0+), send-zc (6.0+). Build floor: kernel
+6.12 selects io_uring, below falls back to epoll (`build.rs`).
+
+Deliberately not revived: TCP queued `WriteVectored` (deleted 2026-10-17,
+zero callers; see `docs/DECISION_LOG.md`). `Timeout` opcode not added:
+`src/timer/` already provides timer-wheel `timeout()`/`sleep()`; kernel
+linked timeouts are a P2 design question, not a duplicate.
+
+## Implemented by this branch (VM-testable, no NIC needed)
+
+| Opcode | Public API | Backends | Pin test |
+|---|---|---|---|
+| `IORING_OP_FALLOCATE` | `AsyncFile::allocate`, `AsyncFile::punch_hole` (mode words `FALLOC_FL_*` in `src/fs.rs`) | io_uring `IORING_OP_FALLOCATE`; epoll thread pool `fallocate(2)`; macOS `Unsupported` | `test_async_file_fallocate_allocate_and_punch_hole` |
+| `IORING_OP_SYNC_FILE_RANGE` | `AsyncFile::sync_file_range` (raw flags, `SYNC_FILE_RANGE_*` consts; `nbytes: u32` matches SQE width on both backends) | io_uring `IORING_OP_SYNC_FILE_RANGE`; epoll thread pool `sync_file_range(2)`; macOS `Unsupported` | `test_async_file_sync_file_range_completes` |
+
+Both are fd-based unit completions mirroring `Fsync` exactly:
+`Op`/`CompletionKind` (`src/io/mod.rs`), `PendingOp` + `FileTarget`
+constructors + submit/decode arms (`src/io/uring.rs`), thread-pool job with
+cloned descriptor lease (`src/io/mio_poll.rs`). No version gate: both
+opcodes long predate the 6.12 build floor.
+
+## Missing, VM-testable — sequenced
+
+- **P1 file metadata/data:** `WRITEV` for files (opcode exists; only
+  `READV` is wired — symmetric `AsyncFile::write_vectored_at` candidate;
+  distinct from the deleted TCP `WriteVectored`), `STATX` (owned snapshot
+  completion type; replaces blocking metadata reads), `FTRUNCATE`,
+  `FADVISE`, `MADVISE`.
+- **P1 path operations:** `OPENAT`/`OPENAT2` (needs path storage lifetime in
+  `PendingOp` and an async-open design; `AsyncFile` construction is
+  documented-synchronous today — API decision first), `RENAMEAT`,
+  `UNLINKAT`, `MKDIRAT`, `LINKAT`, `SYMLINKAT`.
+- **P2 syscalls:** `EPOLL_CTL`, `SPLICE`, `TEE`, `SHUTDOWN` (likely folds
+  into existing socket close shapes), `WAITID`, `FUTEX_WAIT/WAKE/WAITV`,
+  `SOCKET`, `BIND`, `LISTEN` (accept-listener construction is sync today).
+- **P2 kernel timeouts:** `TIMEOUT`, `TIMEOUT_REMOVE`, `LINK_TIMEOUT` —
+  evaluate against the timer wheel before adding; linked timeouts only
+  earn their place if they retire scheduler work measurably.
+- **P2 lifecycle/registration:** `POLL_REMOVE` (poll lifetime currently
+  rides leases), `FILES_UPDATE` (fixed-file install is already dynamic),
+  `FIXED_FD_INSTALL`, `PROVIDE_BUFFERS`/`REMOVE_BUFFERS` (legacy ring
+  spelling; superseded by the buf-ring registration path),
+  `FSETXATTR`/`SETXATTR`/`FGETXATTR`/`GETXATTR`, `URING_CMD` (device
+  commands; needs a real device to be meaningful).
+- **P2 network perf:** `SENDMSG_ZC`, `READ_MULTISHOT` standalone opcode —
+  functional on loopback, but the wins are offload-shaped; see below.
+
+## Deferred: needs NIC/driver support this machine cannot validate
+
+`SENDMSG_ZC` benefit, zero-copy receive notifications, and any
+`URING_CMD`/device-offload path depend on NIC/driver behavior (OrbStack's
+virtual NIC cannot evidence them). Status: **design-only**. No throughput
+or latency claim may be made for these from this VM; revisit on metal with
+a same-host baseline. `SQPOLL` is already knobbed and testable.
+
+## Setup flags not yet wired
+
+`IORING_SETUP_CQSIZE` (separate CQ sizing), `IORING_SETUP_SQE128` (128-byte
+SQEs): both need kernel-feature probes plus same-host A/B before any default
+change (`just bench-smoke` is a ±40%-class instrument and cannot support a
+±5% claim alone — 10 s interleaved runs are the bar).
+
+## Performance plan (to surpass, with evidence discipline)
+
+1. Same-host, same-boot interleaved A/B only; no cross-machine claims.
+2. Candidates in order: promote opt-in defaults (`DEFER_TASKRUN` +
+   `SINGLE_ISSUER` pairing, multishot accept/recv, fixed files/buffers)
+   only where A/B shows no regression; large-response `SEND_ZC` branch is
+   already plumbed in the TCP write path.
+3. File-path wins first `WRITEV`/`STATX` (fewer syscalls per op) once P1
+   lands; measure with the existing bench harness plus a file-op microbench
+   in the VM before claiming anything.

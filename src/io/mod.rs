@@ -1026,6 +1026,33 @@ pub enum Op {
     Fdatasync {
         fd: i32,
     },
+    /// Allocate or deallocate file space (`fallocate(2)` /
+    /// `IORING_OP_FALLOCATE`). `mode` is the raw `fallocate` mode word
+    /// (0 = allocate and extend the file size as needed).
+    /// Architecture audit: shard-local `PendingOp` only, descriptor lease
+    /// keeps the fd identity pinned to terminal completion; no shared
+    /// state, locks, atomics, runtime creation, blocking calls on the
+    /// owner thread, or cross-core traffic.
+    Fallocate {
+        fd: i32,
+        offset: u64,
+        len: u64,
+        mode: i32,
+    },
+    /// Initiate writeback of dirty pages in a byte range
+    /// (`sync_file_range(2)` / `IORING_OP_SYNC_FILE_RANGE`). `flags` is the
+    /// raw syscall flag word. `nbytes` is `u32` because that is the width
+    /// of the io_uring SQE length field for this opcode; both backends
+    /// therefore share identical range semantics (`0` means through EOF,
+    /// exactly as the syscall defines it).
+    /// Architecture audit: same shard-local pending-op/lease shape as
+    /// `Fallocate`; no new channels, locks, or cross-core traffic.
+    SyncFileRange {
+        fd: i32,
+        offset: u64,
+        nbytes: u32,
+        flags: u32,
+    },
     Close {
         fd: i32,
     },
@@ -1211,6 +1238,10 @@ pub enum CompletionKind {
     /// can tell which guarantee they were given, even when group commit served
     /// their request with a stronger `fsync(2)`.
     Fdatasync,
+    /// Terminal result of [`Op::Fallocate`].
+    Fallocate,
+    /// Terminal result of [`Op::SyncFileRange`].
+    SyncFileRange,
     Close,
     ReadFile {
         bytes_read: usize,

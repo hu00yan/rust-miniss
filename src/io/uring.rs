@@ -182,6 +182,8 @@ enum PendingOp {
     },
     Fsync,
     Fdatasync,
+    Fallocate,
+    SyncFileRange,
     Close,
     ReadFile {
         buf: Buffer,
@@ -363,6 +365,39 @@ impl FileTarget {
                 } else {
                     entry.build()
                 }
+            }
+        }
+    }
+
+    /// `IORING_OP_FALLOCATE`: `mode` is the raw `fallocate(2)` mode word.
+    #[inline]
+    fn fallocate(self, offset: u64, len: u64, mode: i32) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Fallocate::new(types::Fd(fd), len)
+                .offset(offset)
+                .mode(mode)
+                .build(),
+            FileTarget::Fixed { index, .. } => opcode::Fallocate::new(types::Fixed(index), len)
+                .offset(offset)
+                .mode(mode)
+                .build(),
+        }
+    }
+
+    /// `IORING_OP_SYNC_FILE_RANGE`: initiate writeback for a byte range;
+    /// `flags` is the raw `sync_file_range(2)` flag word.
+    #[inline]
+    fn sync_file_range(self, offset: u64, nbytes: u32, flags: u32) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::SyncFileRange::new(types::Fd(fd), nbytes)
+                .offset(offset)
+                .flags(flags)
+                .build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::SyncFileRange::new(types::Fixed(index), nbytes)
+                    .offset(offset)
+                    .flags(flags)
+                    .build()
             }
         }
     }
@@ -906,6 +941,8 @@ impl UringBackend {
             | Op::WriteStatic { fd, .. }
             | Op::Fsync { fd }
             | Op::Fdatasync { fd }
+            | Op::Fallocate { fd, .. }
+            | Op::SyncFileRange { fd, .. }
             | Op::Close { fd }
             | Op::ReadFile { fd, .. }
             | Op::WriteFile { fd, .. }
@@ -2351,6 +2388,24 @@ impl UringBackend {
                     let entry = target(fd).fsync(true);
                     (entry, PendingOp::Fdatasync)
                 }
+                Op::Fallocate {
+                    fd,
+                    offset,
+                    len,
+                    mode,
+                } => {
+                    let entry = target(fd).fallocate(offset, len, mode);
+                    (entry, PendingOp::Fallocate)
+                }
+                Op::SyncFileRange {
+                    fd,
+                    offset,
+                    nbytes,
+                    flags,
+                } => {
+                    let entry = target(fd).sync_file_range(offset, nbytes, flags);
+                    (entry, PendingOp::SyncFileRange)
+                }
                 Op::Close { fd } => {
                     // Never close *through* a fixed-file index: the kernel drops
                     // the fixed-table entry for a fixed-file close, which would
@@ -2857,6 +2912,20 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 Ok(CompletionKind::Fdatasync)
+            }
+        }
+        PendingOp::Fallocate => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::Fallocate)
+            }
+        }
+        PendingOp::SyncFileRange => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::SyncFileRange)
             }
         }
         PendingOp::Close => {

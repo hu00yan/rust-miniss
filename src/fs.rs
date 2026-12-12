@@ -20,6 +20,17 @@ use std::os::fd::OwnedFd;
 use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
 use std::path::Path;
 
+/// `fallocate(2)` mode bit: keep the file size unchanged.
+pub const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+/// `fallocate(2)` mode bit: deallocate the range (punch a hole).
+pub const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+/// `sync_file_range(2)` flag: wait for writeback of the range before loading it.
+pub const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
+/// `sync_file_range(2)` flag: wait for writeback of the range to complete.
+pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 2;
+/// `sync_file_range(2)` flag: queue writeback of the range (dirty pages only).
+pub const SYNC_FILE_RANGE_WRITE: u32 = 4;
+
 /// An asynchronous file handle.
 ///
 /// The descriptor is held as a [`RegisteredDescriptor`] (the same
@@ -34,7 +45,8 @@ use std::path::Path;
 /// - Linux with an io_uring-capable kernel: io_uring (asynchronous, one kernel
 ///   copy per operation — not zero-copy).
 /// - Linux and macOS otherwise: the `mio` readiness backend, which offloads
-///   reads, writes, `sync_all` and `sync_data` to its thread pool. Flushes of
+///   reads, writes, `sync_all`, `sync_data`, `allocate`, `punch_hole` and
+///   `sync_file_range` to its thread pool. Flushes of
 ///   one file requested in the same shard round share a single syscall (see
 ///   `crate::io::mio_poll`).
 ///
@@ -209,6 +221,83 @@ impl AsyncFile {
         };
         self.run(op, |completion| match completion {
             CompletionKind::Fdatasync => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Allocates `len` bytes of disk space starting at `offset`
+    /// (`fallocate(2)` with mode 0): the file grows if the range extends past
+    /// its current end, and the allocated bytes read back as zeros.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `fallocate(fd, 0, off, len)` returns 0 only after allocation | `Ok(())` only after the terminal completion for the same range | io_uring: completes through the ring; mio/epoll: runs on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_fallocate_allocate_and_punch_hole` |
+    ///
+    /// Architecture audit: shard-local pending op + descriptor lease only;
+    /// no shared state, locks, atomics, runtime creation, blocking calls on
+    /// the shard thread, or cross-core traffic.
+    pub async fn allocate(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.fallocate_mode(offset, len, 0).await
+    }
+
+    /// Deallocates the range `[offset, offset + len)`, turning it into a
+    /// hole that reads back as zeros, without changing the file size
+    /// (`fallocate(2)` with `PUNCH_HOLE | KEEP_SIZE`).
+    ///
+    /// Semantics mapping is identical to [`AsyncFile::allocate`] except the
+    /// mode word; the pinning test is the same
+    /// `test_async_file_fallocate_allocate_and_punch_hole`, which asserts the
+    /// file size is unchanged after the punch while the range still reads as
+    /// zeros. On non-Linux platforms this returns `ErrorKind::Unsupported`
+    /// rather than silently doing nothing.
+    pub async fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.fallocate_mode(offset, len, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)
+            .await
+    }
+
+    async fn fallocate_mode(&self, offset: u64, len: u64, mode: i32) -> io::Result<()> {
+        let op = Op::Fallocate {
+            fd: self.descriptor.as_raw_fd(),
+            offset,
+            len,
+            mode,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::Fallocate => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Initiates writeback of dirty pages in `[offset, offset + nbytes)`
+    /// (`sync_file_range(2)`) without the full-flush guarantee of
+    /// [`AsyncFile::sync_all`]: what is waited on depends on `flags`
+    /// ([`SYNC_FILE_RANGE_WAIT_BEFORE`], [`SYNC_FILE_RANGE_WAIT_AFTER`],
+    /// [`SYNC_FILE_RANGE_WRITE`]). `nbytes == 0` means "through end of file"
+    /// exactly as the syscall defines it, and the `u32` width matches the
+    /// io_uring SQE length field so both backends behave identically.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `sync_file_range(fd, off, n, flags)` initiates/waits per `flags` | `Ok(())` only after the terminal completion for the same range/flags | io_uring: ring completion; mio/epoll: file thread pool; macOS: `ErrorKind::Unsupported` | `test_async_file_sync_file_range_completes` |
+    ///
+    /// Architecture audit: shard-local pending op + descriptor lease only;
+    /// no shared state, locks, atomics, runtime creation, blocking calls on
+    /// the shard thread, or cross-core traffic.
+    pub async fn sync_file_range(&self, offset: u64, nbytes: u32, flags: u32) -> io::Result<()> {
+        let op = Op::SyncFileRange {
+            fd: self.descriptor.as_raw_fd(),
+            offset,
+            nbytes,
+            flags,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::SyncFileRange => Some(()),
             _ => None,
         })
         .await

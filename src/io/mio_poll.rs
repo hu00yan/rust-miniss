@@ -156,6 +156,62 @@ fn write_file_at(file: &std::fs::File, offset: u64, data: Buffer) -> io::Result<
     })
 }
 
+/// `fallocate(2)` on Linux; every other platform reports `Unsupported`
+/// instead of pretending space was allocated. Runs on the file thread pool,
+/// never on the owner thread (it can block on storage).
+fn fallocate_file(fd: RawFd, offset: u64, len: u64, mode: i32) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fd` is held by the caller's descriptor lease for the
+        // duration of this call; offset/len/mode are plain values.
+        let rc = unsafe { libc::fallocate(fd, mode, offset as libc::off_t, len as libc::off_t) };
+        if rc == 0 {
+            Ok(CompletionKind::Fallocate)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, offset, len, mode);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fallocate requires Linux",
+        ))
+    }
+}
+
+/// `sync_file_range(2)` on Linux; every other platform reports
+/// `Unsupported`. Runs on the file thread pool like `fallocate_file`.
+fn sync_file_range_file(
+    fd: RawFd,
+    offset: u64,
+    nbytes: u32,
+    flags: u32,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fd` is held by the caller's descriptor lease for the
+        // duration of this call; offset/nbytes/flags are plain values.
+        let rc = unsafe {
+            libc::sync_file_range(fd, offset as libc::off_t, nbytes as libc::off_t, flags)
+        };
+        if rc == 0 {
+            Ok(CompletionKind::SyncFileRange)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, offset, nbytes, flags);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "sync_file_range requires Linux",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 const SOCKET_WRITE_FLAGS: libc::c_int = 0;
 #[cfg(not(target_os = "macos"))]
@@ -924,6 +980,83 @@ impl IoProvider for MioBackend {
                             ));
                         }
                     }
+                }
+                // `fallocate(2)` and `sync_file_range(2)` can block on
+                // storage, so they take the same thread-pool path as file
+                // reads/writes instead of running inline on the owner
+                // thread. Architecture audit: reuses the existing bounded
+                // pool and completion channel; the job holds a cloned
+                // descriptor lease, adds no shared state, locks, atomics,
+                // or cross-core traffic beyond the pre-existing job handoff.
+                Op::Fallocate {
+                    offset, len, mode, ..
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted fallocate retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let (offset_copy, len_copy, mode_copy) = (*offset, *len, *mode);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = fallocate_file(fd_copy, offset_copy, len_copy, mode_copy)
+                            .map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::SyncFileRange {
+                    offset,
+                    nbytes,
+                    flags,
+                    ..
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted sync_file_range retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let (offset_copy, nbytes_copy, flags_copy) = (*offset, *nbytes, *flags);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            sync_file_range_file(fd_copy, offset_copy, nbytes_copy, flags_copy)
+                                .map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
                 }
                 Op::Close { fd } => {
                     let result = {
@@ -2027,6 +2160,8 @@ impl AsRawFd for Op {
             Op::WriteStatic { fd, .. } => fd,
             Op::Fsync { fd, .. } => fd,
             Op::Fdatasync { fd, .. } => fd,
+            Op::Fallocate { fd, .. } => fd,
+            Op::SyncFileRange { fd, .. } => fd,
             Op::Close { fd, .. } => fd,
             Op::ReadFile { fd, .. } => fd,
             Op::WriteFile { fd, .. } => fd,

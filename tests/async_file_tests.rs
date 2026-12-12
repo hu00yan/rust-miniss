@@ -4,7 +4,10 @@
 //! thread pool, so a failure here is a real one on a backend that does not
 //! share the io_uring code path.
 
-use rust_miniss::{fs::AsyncFile, Runtime};
+use rust_miniss::{
+    fs::{AsyncFile, SYNC_FILE_RANGE_WAIT_AFTER},
+    Runtime,
+};
 use std::io::Write;
 use std::sync::Arc;
 use tempfile::NamedTempFile;
@@ -227,5 +230,103 @@ fn test_grouped_flushes_of_one_file_all_complete() {
             std::fs::read(&temp_path).expect("Failed to read file contents"),
             test_data
         );
+    });
+}
+
+/// Pin for `AsyncFile::allocate` / `AsyncFile::punch_hole`
+/// (`IORING_OP_FALLOCATE` on io_uring, `fallocate(2)` on the epoll thread
+/// pool): allocating extends the file with a zero-filled range; punching a
+/// hole keeps the size, zeroes the range, and leaves neighbours intact.
+/// On macOS both promises are `ErrorKind::Unsupported` — asserted here so
+/// the platform split stays explicit instead of silently degrading.
+#[test]
+fn test_async_file_fallocate_allocate_and_punch_hole() {
+    let runtime = Runtime::new();
+
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path().join("fallocate.txt");
+        let file = AsyncFile::create(&temp_path).expect("Failed to create file");
+
+        #[cfg(target_os = "linux")]
+        {
+            file.write_at(0, b"0123456789")
+                .await
+                .expect("write initial contents");
+
+            // Allocate past EOF: size grows, new range is zeros.
+            file.allocate(10, 6).await.expect("allocate past EOF");
+            assert_eq!(std::fs::metadata(&temp_path).expect("metadata").len(), 16);
+            let contents = std::fs::read(&temp_path).expect("read file");
+            assert_eq!(&contents[..10], b"0123456789");
+            assert!(contents[10..].iter().all(|byte| *byte == 0));
+
+            // Punch a hole over bytes 2..5: size unchanged, range zeroed,
+            // the rest of the original payload intact.
+            file.punch_hole(2, 3).await.expect("punch hole");
+            assert_eq!(std::fs::metadata(&temp_path).expect("metadata").len(), 16);
+            let contents = std::fs::read(&temp_path).expect("read file");
+            assert_eq!(&contents[..2], b"01");
+            assert!(contents[2..5].iter().all(|byte| *byte == 0));
+            assert_eq!(&contents[5..10], b"56789");
+
+            // A zero length is rejected with EINVAL by the kernel (mode 0
+            // with len == 0), on both backends — the error must surface,
+            // not be silently swallowed as a successful no-op.
+            let error = file.allocate(0, 0).await.expect_err("zero-length allocate");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for outcome in [file.allocate(0, 16).await, file.punch_hole(0, 16).await] {
+                let error = outcome.expect_err("non-Linux fallocate must be unsupported");
+                assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            }
+        }
+    });
+}
+
+/// Pin for `AsyncFile::sync_file_range`
+/// (`IORING_OP_SYNC_FILE_RANGE` / `sync_file_range(2)`): after a write, a
+/// ranged writeback initiation with `WAIT_AFTER` completes successfully and
+/// the data is intact; `nbytes == 0` (through EOF) is accepted too. On
+/// macOS the promise is `ErrorKind::Unsupported`.
+#[test]
+fn test_async_file_sync_file_range_completes() {
+    let runtime = Runtime::new();
+
+    runtime.block_on(async {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path().join("sync_range.txt");
+        let file = AsyncFile::create(&temp_path).expect("Failed to create file");
+
+        #[cfg(target_os = "linux")]
+        {
+            file.write_at(0, b"writeback candidate")
+                .await
+                .expect("write payload");
+            file.sync_file_range(
+                0,
+                19,
+                rust_miniss::fs::SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER,
+            )
+            .await
+            .expect("sync_file_range over written range");
+            file.sync_file_range(0, 0, SYNC_FILE_RANGE_WAIT_AFTER)
+                .await
+                .expect("sync_file_range through EOF");
+            assert_eq!(
+                std::fs::read(&temp_path).expect("read file"),
+                b"writeback candidate"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let error = file
+                .sync_file_range(0, 0, SYNC_FILE_RANGE_WAIT_AFTER)
+                .await
+                .expect_err("non-Linux sync_file_range must be unsupported");
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        }
     });
 }
