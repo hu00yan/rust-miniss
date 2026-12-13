@@ -1073,8 +1073,9 @@ pub struct UringOptions {
     /// `0`-via-`Some`-equivalent and `< entries` fail `EINVAL` at setup).
     /// Read back the effective value with
     /// [`UringBackend::ring_params`] / `params.cq_entries` rather than
-    /// assuming equality. Struct-field only by design: no environment knob
-    /// in this batch (see commit CQSIZE rationale).
+    /// assuming equality. The `MINISS_URING_CQ_ENTRIES` environment knob
+    /// (`UringOptions::from_env`) feeds this field for benchmark sweeps;
+    /// absent/`0` leaves the field unset.
     pub cq_entries: u32,
     /// 128-byte SQEs (`IORING_SETUP_SQE128`). `false` (default) keeps the
     /// standard 64-byte entry: exact current behavior, no flag written.
@@ -1153,6 +1154,7 @@ impl UringOptions {
                 }
             }
         }
+        options.cq_entries = cq_entries_from_env();
         if let Ok(raw) = std::env::var("MINISS_URING_SQE128") {
             match raw.as_str() {
                 "1" | "on" => options.sqe128 = true,
@@ -1165,6 +1167,29 @@ impl UringOptions {
         }
         options
     }
+}
+
+/// Parse one `MINISS_URING_CQ_ENTRIES` raw value. Pure (no env read) so
+/// the contract is testable without mutating process env: absent/`0`
+/// yields `0` (unset — kernel default, no CQSIZE flag), a valid `u32`
+/// passes through verbatim (the kernel rounds and refuses `< entries`
+/// loudly at setup, see the CQSIZE pin), and anything else refuses
+/// startup loudly, mirroring the `MINISS_URING_SQE128` precedent.
+fn cq_entries_from_raw(raw: Option<&str>) -> u32 {
+    match raw {
+        None | Some("") | Some("0") => 0,
+        Some(text) => match text.parse::<u32>() {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "invalid MINISS_URING_CQ_ENTRIES={text}: expected a u32 completion-entry count (0 = kernel default); \
+                 refusing to start with an unreadable io_uring geometry knob"
+            ),
+        },
+    }
+}
+
+fn cq_entries_from_env() -> u32 {
+    cq_entries_from_raw(std::env::var("MINISS_URING_CQ_ENTRIES").ok().as_deref())
 }
 
 impl FeatureRequest {
@@ -5847,6 +5872,22 @@ mod tests {
             refused.is_err(),
             "cq_entries below sq entries must refuse at construction, got a live ring"
         );
+    }
+
+    #[test]
+    fn cq_entries_env_parser_defaults_unset_and_refuses_garbage() {
+        // Env-knob contract (pure parse, no env mutation): absent/empty/0
+        // stays unset (kernel-derived default, no flag), a valid count
+        // passes through verbatim for the kernel to round/refuse, and
+        // garbage refuses startup loudly instead of silently defaulting.
+        assert_eq!(cq_entries_from_raw(None), 0);
+        assert_eq!(cq_entries_from_raw(Some("")), 0);
+        assert_eq!(cq_entries_from_raw(Some("0")), 0);
+        assert_eq!(cq_entries_from_raw(Some("8192")), 8192);
+        let refused = std::panic::catch_unwind(|| cq_entries_from_raw(Some("abc")));
+        assert!(refused.is_err(), "garbage CQ env must refuse, not default");
+        let refused = std::panic::catch_unwind(|| cq_entries_from_raw(Some("-1")));
+        assert!(refused.is_err(), "negative CQ env must refuse, not default");
     }
 
     #[test]
