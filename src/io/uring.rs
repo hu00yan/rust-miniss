@@ -167,6 +167,28 @@ fn write_sockaddr(addr: &std::net::SocketAddr, storage: &mut sockaddr_storage) -
 /// Not `Clone`: several variants hold raw pointers into sibling heap allocations
 /// (boxed `iovec` arrays, `msghdr`, `sockaddr_storage`). Cloning would duplicate
 /// those pointers without duplicating pointees and would be unsound.
+/// Ring-buffer identity of a queued multishot data result.
+///
+/// Both multishot completion kinds (`RecvMultishot`, `ReadMultishot`)
+/// hold one provided-ring buffer from drain until pop/discard; this
+/// helper is the single place that names that shared shape so the
+/// republish paths (discard, pop, teardown) cannot drift apart.
+/// Returns `None` for the empty-payload EOF marker (holds nothing) and
+/// for every non-multishot completion.
+fn multishot_held_buffer(kind: &CompletionKind) -> Option<u16> {
+    match kind {
+        CompletionKind::RecvMultishot { buffer_id, data }
+        | CompletionKind::ReadMultishot { buffer_id, data } => {
+            if data.is_empty() {
+                None
+            } else {
+                Some(*buffer_id)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// In-flight stage of a staged `PendingOp::SocketBindListener`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SocketBindStage {
@@ -364,6 +386,9 @@ enum PendingOp {
     /// the shared decoder copies the payload out at drain time. The slot
     /// stays occupied from arming until the terminal CQE.
     RecvMultishot,
+    /// Long-lived multishot read arm (`Op::ReadMultishot`); same shared
+    /// decoder and queue as `RecvMultishot`, distinct completion kind.
+    ReadMultishot,
 }
 
 /// Registered fixed-buffer region a `READ_FIXED` filled, held until the
@@ -706,6 +731,19 @@ impl FileTarget {
     }
 
     #[inline]
+    fn read_multi(self, buf_group: u16, len: u32, offset: u64) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::ReadMulti::new(types::Fd(fd), len, buf_group)
+                .offset(offset)
+                .build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::ReadMulti::new(types::Fixed(index), len, buf_group)
+                    .offset(offset)
+                    .build()
+            }
+        }
+    }
+
     fn recv_multi(self, buf_group: u16) -> io_uring::squeue::Entry {
         match self {
             FileTarget::Normal(fd) => opcode::RecvMulti::new(types::Fd(fd), buf_group).build(),
@@ -918,6 +956,11 @@ fn kernel_supports_multishot_recv() -> bool {
 /// Zero-copy send (`IORING_OP_SEND_ZC`) landed in Linux 6.0.
 fn kernel_supports_send_zc() -> bool {
     kernel_version_at_least(6, 0)
+}
+
+/// Multishot read (`IORING_OP_READ_MULTISHOT`) landed in Linux 6.7.
+fn kernel_supports_read_multishot() -> bool {
+    kernel_version_at_least(6, 7)
 }
 
 /// Zero-copy msghdr send (`IORING_OP_SENDMSG_ZC`) landed in Linux 6.1.
@@ -1163,6 +1206,7 @@ pub struct UringBackend {
     /// Runtime probe result for IORING_OP_SEND_ZC (Linux 6.0+).
     supports_send_zc: bool,
     supports_send_msg_zc: bool,
+    supports_read_multishot: bool,
     /// High watermark for proactive submission. When pending SQEs reach this
     /// point, submit() flushes before the ring gets too full.
     flush_high_watermark: usize,
@@ -1239,7 +1283,8 @@ impl UringBackend {
             | Op::WriteRent { fd, .. }
             | Op::SendZc { fd, .. }
             | Op::SendMsgZc { fd, .. }
-            | Op::RecvMultishot { fd, .. } => Some(*fd),
+            | Op::RecvMultishot { fd, .. }
+            | Op::ReadMultishot { fd, .. } => Some(*fd),
             Op::Nop
             | Op::Madvise { .. }
             | Op::SetXattrAt { .. }
@@ -1567,8 +1612,8 @@ impl UringBackend {
         }
         if let Some(queue) = results[idx].take() {
             for result in queue {
-                if let Ok(CompletionKind::RecvMultishot { buffer_id, data }) = result {
-                    if !data.is_empty() {
+                if let Ok(kind) = &result {
+                    if let Some(buffer_id) = multishot_held_buffer(kind) {
                         self.republish_multishot_buffer(buffer_id);
                     }
                 }
@@ -1623,7 +1668,8 @@ impl UringBackend {
         flags: u32,
         wake: &mut dyn FnMut(IoToken),
     ) -> Option<bool> {
-        if !matches!(pending_ops.get(idx), Some(PendingOp::RecvMultishot)) {
+        let is_read_multi = matches!(pending_ops.get(idx), Some(PendingOp::ReadMultishot));
+        if !is_read_multi && !matches!(pending_ops.get(idx), Some(PendingOp::RecvMultishot)) {
             return None;
         }
         let discarded = slot_meta[idx].discard_queued_results;
@@ -1644,10 +1690,12 @@ impl UringBackend {
                             // straight back so the pool is not depleted.
                             self.republish_multishot_buffer(buffer_id);
                         } else {
-                            self.push_multishot_result(
-                                token,
-                                Ok(CompletionKind::RecvMultishot { buffer_id, data }),
-                            );
+                            let completion = if is_read_multi {
+                                CompletionKind::ReadMultishot { buffer_id, data }
+                            } else {
+                                CompletionKind::RecvMultishot { buffer_id, data }
+                            };
+                            self.push_multishot_result(token, Ok(completion));
                             wake(token);
                         }
                     }
@@ -1673,7 +1721,13 @@ impl UringBackend {
         let is_terminal = decode_error.is_some() || !has_more || result <= 0;
         if is_terminal {
             let pending = pending_ops.try_remove(idx);
-            debug_assert!(matches!(pending, Some(PendingOp::RecvMultishot)));
+            debug_assert!(
+                matches!(pending, Some(PendingOp::RecvMultishot))
+                    || matches!(pending, Some(PendingOp::ReadMultishot))
+            );
+            if pending.is_some() {
+                self.ledger.op_released();
+            }
             self.release_descriptor_lease(idx);
             if let Some(meta) = slot_meta.get_mut(idx) {
                 meta.token_id = 0;
@@ -1686,10 +1740,17 @@ impl UringBackend {
             } else if result == 0 {
                 // Peer closed: the empty payload is the EOF marker (see
                 // `CompletionKind::RecvMultishot`).
-                Ok(CompletionKind::RecvMultishot {
-                    buffer_id: 0,
-                    data: Buffer::empty(),
-                })
+                if is_read_multi {
+                    Ok(CompletionKind::ReadMultishot {
+                        buffer_id: 0,
+                        data: Buffer::empty(),
+                    })
+                } else {
+                    Ok(CompletionKind::RecvMultishot {
+                        buffer_id: 0,
+                        data: Buffer::empty(),
+                    })
+                }
             } else {
                 // Final CQE still carried data (delivered above). Queue the
                 // synthetic arm-dead marker so the consumer re-arms instead
@@ -2161,6 +2222,8 @@ impl UringBackend {
             probe.is_supported(opcode::SendZc::CODE) && kernel_supports_send_zc();
         let supports_send_msg_zc =
             probe.is_supported(opcode::SendMsgZc::CODE) && kernel_supports_send_msg_zc();
+        let supports_read_multishot =
+            probe.is_supported(opcode::ReadMulti::CODE) && kernel_supports_read_multishot();
 
         // Provided buffer ring: a registration failure degrades with a
         // recorded resolution whenever the request was not explicit `on`
@@ -2339,6 +2402,7 @@ impl UringBackend {
             supports_multishot_accept,
             supports_send_zc,
             supports_send_msg_zc,
+            supports_read_multishot,
             flush_high_watermark,
             flush_batch_size,
             drain_batch_size,
@@ -2405,8 +2469,8 @@ impl UringBackend {
         let results = unsafe { &mut *self.multishot_results.get() };
         for queue in results.iter_mut().filter_map(Option::take) {
             for result in queue {
-                if let Ok(CompletionKind::RecvMultishot { buffer_id, data }) = result {
-                    if !data.is_empty() {
+                if let Ok(kind) = &result {
+                    if let Some(buffer_id) = multishot_held_buffer(kind) {
                         self.republish_multishot_buffer(buffer_id);
                     }
                 }
@@ -2577,7 +2641,9 @@ impl UringBackend {
             // terminal CQE takes the shared cleanup. One helper for every
             // drain path — ledger #5 (io_uring terminal cleanup duplication)
             // consolidation point.
-            if matches!(pending_ops.get(idx), Some(PendingOp::RecvMultishot)) {
+            if matches!(pending_ops.get(idx), Some(PendingOp::RecvMultishot))
+                || matches!(pending_ops.get(idx), Some(PendingOp::ReadMultishot))
+            {
                 let mut wake = |woken: IoToken| {
                     if let Some(waker) = io_state.take_waker(woken) {
                         wakeups += 1;
@@ -3429,6 +3495,32 @@ impl UringBackend {
                     let entry = target(fd).recv_multi(buf_group);
                     (entry, PendingOp::RecvMultishot)
                 }
+                Op::ReadMultishot {
+                    fd,
+                    buf_group,
+                    len,
+                    offset,
+                } => {
+                    // Same provided-ring contract as RecvMultishot, plus
+                    // the 6.7+ opcode gate.
+                    if self.buf_ring.is_none() || !self.supports_read_multishot {
+                        self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
+                        return Err(IoError::Io(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "Op::ReadMultishot requires a registered provided buffer ring and Linux 6.7+ with IORING_OP_READ_MULTISHOT support",
+                        )));
+                    }
+                    debug_assert_eq!(buf_group, MULTISHOT_BUF_GROUP);
+                    // Kernel admission (VM probe, 7.2.12-orbstack): len>0 is
+                    // rejected -EINVAL on every fd type, len==0 is admitted
+                    // and selects a provided-ring buffer per chunk. The
+                    // caller's len is kept in the op shape for API symmetry
+                    // but the SQE always carries 0; each CQE's buffer size
+                    // already bounds the delivered chunk.
+                    let _ = len;
+                    let entry = target(fd).read_multi(buf_group, 0, offset);
+                    (entry, PendingOp::ReadMultishot)
+                }
                 Op::PollAdd {
                     fd,
                     events,
@@ -3751,7 +3843,10 @@ impl UringBackend {
             }
         };
         let is_accept = matches!(&pending_op, PendingOp::Accept { .. });
-        let is_multishot_recv = matches!(&pending_op, PendingOp::RecvMultishot);
+        let is_multishot_recv = matches!(
+            &pending_op,
+            PendingOp::RecvMultishot | PendingOp::ReadMultishot
+        );
 
         // Allocate the public token identity before taking a slab slot so an
         // exhausted identity space fails without post-insert cleanup.
@@ -4390,6 +4485,13 @@ unsafe fn reconstruct_completion(
                 "multishot recv CQE reached the generic completion decoder".into(),
             ))
         }
+        PendingOp::ReadMultishot => {
+            // Decoded by `handle_multishot_cqe` in every drain path (shared
+            // with RecvMultishot; only the completion kind differs).
+            Err(IoError::Other(
+                "multishot read CQE reached the generic completion decoder".into(),
+            ))
+        }
         PendingOp::Madvise => {
             if result < 0 {
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
@@ -4865,6 +4967,7 @@ impl IoProvider for UringBackend {
         // Verify the queue contains a terminal entry (empty data for EOF, or any Err including MULTISHOT_ARM_TERMINATED)
         let has_terminal_entry = queue.iter().any(|item| match item {
             Ok(CompletionKind::RecvMultishot { data, .. }) => data.is_empty(),
+            Ok(CompletionKind::ReadMultishot { data, .. }) => data.is_empty(),
             Err(_) => true,
             _ => false,
         });
@@ -5010,7 +5113,9 @@ impl IoProvider for UringBackend {
             // terminal CQE takes the shared cleanup. One helper for every
             // drain path — ledger #5 (io_uring terminal cleanup duplication)
             // consolidation point.
-            if matches!(pending_ops.get(idx), Some(PendingOp::RecvMultishot)) {
+            if matches!(pending_ops.get(idx), Some(PendingOp::RecvMultishot))
+                || matches!(pending_ops.get(idx), Some(PendingOp::ReadMultishot))
+            {
                 let mut wake = |woken: IoToken| {
                     // This drain can also run without a runtime context
                     // (direct backend tests and teardown sweeps): deliver the
@@ -5318,12 +5423,12 @@ impl IoProvider for UringBackend {
             }
             result
         };
-        if let Ok(CompletionKind::RecvMultishot { buffer_id, data }) = &popped {
+        if let Ok(kind) = &popped {
             // A data result held one ring buffer from drain until now; hand
             // it back to the kernel's selection pool. An empty payload is
             // the EOF marker and holds nothing.
-            if !data.is_empty() {
-                self.republish_multishot_buffer(*buffer_id);
+            if let Some(buffer_id) = multishot_held_buffer(kind) {
+                self.republish_multishot_buffer(buffer_id);
             }
         }
         Some(popped)
@@ -6471,6 +6576,95 @@ mod multishot_recv_tests {
         ));
         // Dropping both ends closes the socketpair exactly once each.
         drop(writer);
+        drop(reader);
+    }
+
+    #[test]
+    fn read_multishot_arm_serves_pipe_chunks_then_eof_marker() {
+        // READ_MULTISHOT twin of the RecvMultishot arm: same provided-ring
+        // queue, file-side source. Behavioral contract: sequential reads
+        // deliver the pipe bytes in order, then an empty-payload EOF
+        // marker terminates the arm and releases the slot + lease.
+        // Measured admission (VM 7.2.12): len must be 0; regular files are
+        // refused -EBADFD by this kernel, pipes/sockets are admitted.
+        let backend =
+            UringBackend::new_with_options(8, multishot_options(8, 4096)).expect("backend");
+        if !kernel_supports_read_multishot() {
+            // Kernel gate (6.7+): submit must refuse, not queue a dying arm.
+            let mut fds = [-1; 2];
+            // SAFETY: fds is a live pipe output pair owned by this test.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let error = backend
+                .submit(Op::ReadMultishot {
+                    fd: fds[0],
+                    buf_group: MULTISHOT_BUF_GROUP,
+                    len: 0,
+                    offset: 0,
+                })
+                .expect_err("read multishot must be refused below kernel 6.7");
+            assert!(matches!(error, IoError::Io(e) if e.kind() == io::ErrorKind::Unsupported));
+            // SAFETY: both pipe descriptors are owned by this test.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return;
+        }
+        // Pipe with known contents (regular files are refused by this
+        // kernel with -EBADFD; see the doc line above).
+        let payload: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        let mut fds = [-1; 2];
+        // SAFETY: fds is a live pipe output pair owned by this test.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (reader, writer) = unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+                std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+            )
+        };
+        let token = backend
+            .submit(Op::ReadMultishot {
+                fd: reader.as_raw_fd(),
+                buf_group: MULTISHOT_BUF_GROUP,
+                len: 0,
+                offset: 0,
+            })
+            .expect("read multishot arm admission");
+        backend.flush_logged();
+        {
+            use std::io::Write as _;
+            let mut w = std::fs::File::from(writer.try_clone().expect("clone pipe writer"));
+            let _ = w.write_all(&payload).expect("write pipe payload");
+        }
+        drop(writer);
+
+        // Collect until the empty-payload EOF marker; bounded so a stuck
+        // arm fails the test instead of hanging it.
+        let mut got: Vec<u8> = Vec::new();
+        let mut saw_eof = false;
+        for _ in 0..200 {
+            let _ = backend.park(Duration::from_millis(20));
+            let _ = backend.drain_completions();
+            for result in queued_results(&backend, token) {
+                match result {
+                    Ok(CompletionKind::ReadMultishot { data, .. }) if data.is_empty() => {
+                        saw_eof = true;
+                    }
+                    Ok(CompletionKind::ReadMultishot { data, .. }) => {
+                        got.extend_from_slice(data.as_ref());
+                    }
+                    other => panic!("unexpected read multishot completion: {other:?}"),
+                }
+            }
+            if saw_eof {
+                break;
+            }
+        }
+        assert!(saw_eof, "arm must terminate with the EOF marker");
+        assert_eq!(got, payload, "multishot read must deliver exact pipe bytes");
+        // Terminal cleanup ran: slot and descriptor lease released.
+        assert_eq!(backend.pending_operation_count(), 0);
+        assert_eq!(backend.retained_descriptor_count(), 0);
         drop(reader);
     }
 

@@ -1508,6 +1508,24 @@ pub enum Op {
         fd: i32,
         buf_group: u16,
     },
+    /// Arm one long-lived multishot read on `fd`
+    /// (`IORING_OP_READ_MULTISHOT`, Linux 6.7+).
+    ///
+    /// File twin of [`Op::RecvMultishot`]: same provided-buffer-ring group,
+    /// same queue-twice-then-EOF-marker completion stream, but the source
+    /// is a regular file / pipe / block device and each CQE carries a
+    /// positioned read into a ring buffer selected by the kernel. The
+    /// offset advances by each delivered chunk inside the kernel; a
+    /// zero-length final CQE is the EOF marker (empty `data` payload),
+    /// exactly like the socket arm.
+    ///
+    /// Readiness backends reject this variant with a clear error.
+    ReadMultishot {
+        fd: i32,
+        buf_group: u16,
+        len: u32,
+        offset: u64,
+    },
 }
 
 /// A unique identifier for a submitted I/O operation.
@@ -1761,6 +1779,13 @@ pub enum CompletionKind {
     /// receive result, i.e. the peer closed. Non-empty payloads are always
     /// data CQEs; termination for other reasons surfaces as `Err`.
     RecvMultishot {
+        buffer_id: u16,
+        data: Buffer,
+    },
+    /// One delivered multishot-read chunk. Semantics mirror
+    /// [`CompletionKind::RecvMultishot`] on the file side: an empty
+    /// `data` payload is the EOF marker.
+    ReadMultishot {
         buffer_id: u16,
         data: Buffer,
     },

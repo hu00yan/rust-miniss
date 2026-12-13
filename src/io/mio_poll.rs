@@ -2988,7 +2988,7 @@ impl IoProvider for MioBackend {
                 // readiness registration. Reject it explicitly so a
                 // mis-routed op fails loudly instead of panicking or
                 // silently degrading semantics.
-                Op::RecvMultishot { .. } => {
+                Op::RecvMultishot { .. } | Op::ReadMultishot { .. } => {
                     self.recycle_slot(
                         slot,
                         &mut SlotTables {
@@ -3004,7 +3004,7 @@ impl IoProvider for MioBackend {
                     );
                     self.recycle_io_slot(io_token);
                     return Err(IoError::Other(
-                        "RecvMultishot requires the io_uring backend".into(),
+                        "Multishot receive/read requires the io_uring backend".into(),
                     ));
                 }
                 _ => {
@@ -4146,6 +4146,7 @@ impl AsRawFd for Op {
             Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } | Op::SendMsgZc { fd, .. } => fd,
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
+            Op::ReadMultishot { fd, .. } => fd,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => fd_in,
             Op::WaitId { fd, .. } => fd,
             Op::SetXattr { fd, .. }
