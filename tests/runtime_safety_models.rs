@@ -829,3 +829,294 @@ proptest! {
         model.owner_shutdown_finalize();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Differential model: TimerWheel (production) vs virtual-time oracle.
+//
+// Semantics mapping (MUST #10):
+//   source semantics (io_uring TIMEOUT / wheel contract): a timer fires
+//   exactly once at its deadline tick, never before; cancelling a live
+//   timer prevents firing and reports success; cancelling a fired,
+//   cancelled, or superseded (same slot/key, older generation) id reports
+//   failure and never disturbs the current occupant.
+//   miniss semantics: `TimerWheel::schedule(at, waker)` / `cancel(id)` /
+//   `expire(now, ready)`. The observable contract pinned here is the set
+//   of wakers collected by `expire` plus `pending_count` — NOT internal
+//   tick/slot/round layout, which stays free to change.
+//   blocking/wait difference: none; both sides are driven synchronously.
+//   quantization: midpoint instants make a requested deadline tick d
+//   eligible at expire tick d+1 (ceil schedule / floor expire); the
+//   oracle stores eligible ticks, the wheel receives requested ticks.
+//   pinning tests: `timer_wheel_differential_matches_virtual_oracle` and
+//   `timer_wheel_stale_cancel_never_kills_replacement` below.
+//
+// The only real-clock read is the wheel's own construction anchor
+// (`start_time = Instant::now()` inside `TimerWheel::new`, unavoidable
+// through the production API; the fast-forward path in `schedule` reads
+// the monotonic clock the same way). All test-driven instants are
+// synthetic offsets from a captured base with 100ms ticks, so
+// microsecond-scale jitter between construction and the first schedule
+// cannot cross a tick boundary — provided every deadline/expiry instant
+// stays on or after the wheel's anchor. `expire` before the anchor tick
+// is a no-op in both implementations by construction (floor tick 0), so
+// early virtual times are still well-defined; see the tick-0 note in
+// `WheelPair::apply`.
+
+use rust_miniss::timer::TimerWheel;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::task::{Wake, Waker};
+use std::time::{Duration, Instant};
+
+const WHEEL_SLOTS: usize = 4;
+const TICK_MS: u64 = 100;
+
+/// Identity waker: each mark is a distinct `Arc` allocation, so
+/// `Waker::will_wake` (ptr+ vtable equality) identifies it after the
+/// wheel hands the clone back to us in the ready vec. No statics, no
+/// atomics — the `ArcWake` here is `std::task::Wake`, not a shared
+/// counter.
+#[derive(Debug)]
+struct MarkWake {
+    _mark: u64,
+}
+
+impl Wake for MarkWake {
+    fn wake(self: Arc<Self>) {}
+    fn wake_by_ref(self: &Arc<Self>) {}
+}
+
+fn marking_waker(mark: u64) -> Waker {
+    Waker::from(Arc::new(MarkWake { _mark: mark }))
+}
+
+fn mark_of(waker: &Waker, marks: &BTreeMap<u64, Waker>) -> Option<u64> {
+    marks
+        .iter()
+        .find(|(_, candidate)| candidate.will_wake(waker))
+        .map(|(mark, _)| *mark)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WheelAction {
+    /// Schedule a timer `delta` ticks after current virtual now.
+    Schedule(u64),
+    /// Cancel the timer recorded under `mark`, if any.
+    CancelMark(u64),
+    /// Advance virtual time and expire.
+    Advance(u64),
+}
+
+fn wheel_action() -> impl Strategy<Value = WheelAction> {
+    prop_oneof![
+        (0u64..12).prop_map(WheelAction::Schedule),
+        (0u64..12).prop_map(WheelAction::CancelMark),
+        (0u64..3).prop_map(|extra| WheelAction::Advance(extra + 1)),
+    ]
+}
+
+/// Both sides are advanced in lockstep; every observable (fired waker
+/// set, cancel result, pending count) must agree after every action.
+struct WheelPair {
+    wheel: TimerWheel,
+    base: Instant,
+    now_tick: u64,
+    /// mark -> deadline tick (oracle live set).
+    deadlines: BTreeMap<u64, u64>,
+    ids: BTreeMap<u64, rust_miniss::TimerId>,
+    wakers: BTreeMap<u64, Waker>,
+    fired: BTreeMap<u64, u64>,
+}
+
+impl WheelPair {
+    fn new() -> Self {
+        // `base` is captured BEFORE the wheel so every synthetic instant
+        // is at or after the wheel's internal anchor. Schedule/expire
+        // offsets below use tick midpoints (+50ms), so anchor-to-base
+        // jitter (microseconds) can never cross a 100ms tick boundary.
+        let base = Instant::now();
+        Self {
+            wheel: TimerWheel::new(WHEEL_SLOTS, TICK_MS),
+            base,
+            now_tick: 0,
+            deadlines: BTreeMap::new(),
+            ids: BTreeMap::new(),
+            wakers: BTreeMap::new(),
+            fired: BTreeMap::new(),
+        }
+    }
+
+    fn at(&self, tick: u64) -> Instant {
+        // Midpoint of tick `tick`: floor tick = tick, ceil tick = tick+1.
+        self.base + Duration::from_millis(tick * TICK_MS + TICK_MS / 2)
+    }
+
+    fn expected_fired(&self) -> BTreeSet<u64> {
+        self.deadlines
+            .iter()
+            .filter(|(_, deadline)| **deadline <= self.now_tick)
+            .map(|(mark, _)| *mark)
+            .collect()
+    }
+
+    fn apply(&mut self, action: WheelAction) {
+        match action {
+            WheelAction::Schedule(delta) => {
+                let mark = delta % 12;
+                if self.ids.contains_key(&mark) {
+                    return;
+                }
+                // Eligible tick under midpoint quantization: scheduling
+                // at midpoint(d) yields ceil tick d+1, expiring at
+                // midpoint(now) reaches floor tick now, so the timer
+                // becomes due exactly when now_tick reaches d+1.
+                // Wheel is scheduled at the REQUESTED tick; the oracle
+                // stores the eligible tick (requested+1) under midpoint
+                // quantization (ceil on schedule, floor on expire).
+                let requested = self.now_tick + delta;
+                let deadline = requested + 1;
+                let waker = marking_waker(mark);
+                let id = self.wheel.schedule(self.at(requested), &waker);
+                self.deadlines.insert(mark, deadline);
+                self.ids.insert(mark, id);
+                self.wakers.insert(mark, waker);
+            }
+            WheelAction::CancelMark(mark) => {
+                let Some(id) = self.ids.get(&mark).copied() else {
+                    return;
+                };
+                let was_live = self.deadlines.contains_key(&mark);
+                let cancelled = self.wheel.cancel(id);
+                assert_eq!(
+                    cancelled, was_live,
+                    "cancel(mark={mark}) disagrees with oracle liveness"
+                );
+                if was_live {
+                    self.deadlines.remove(&mark);
+                    self.ids.remove(&mark);
+                    self.wakers.remove(&mark);
+                }
+            }
+            WheelAction::Advance(ticks) => {
+                self.now_tick += ticks;
+                // Cumulative multiset oracle: every scheduled registration
+                // whose eligible tick has been reached must have fired
+                // exactly once; marks are reusable identities, so counts
+                // (not mere presence) are compared.
+                let mut expected_total = self.fired.clone();
+                for (mark, deadline) in &self.deadlines {
+                    if *deadline <= self.now_tick {
+                        *expected_total.entry(*mark).or_insert(0) += 1;
+                    }
+                }
+                let mut ready = Vec::new();
+                self.wheel.expire(self.at(self.now_tick), &mut ready);
+                for waker in &ready {
+                    let mark = mark_of(waker, &self.wakers).unwrap_or_else(|| {
+                        panic!("expire returned a waker belonging to no live mark")
+                    });
+                    *self.fired.entry(mark).or_insert(0) += 1;
+                }
+                assert_eq!(
+                    self.fired, expected_total,
+                    "fired counts disagree with oracle at tick {}",
+                    self.now_tick
+                );
+                let due: Vec<u64> = self
+                    .deadlines
+                    .iter()
+                    .filter(|(_, deadline)| **deadline <= self.now_tick)
+                    .map(|(mark, _)| *mark)
+                    .collect();
+                for mark in due {
+                    self.deadlines.remove(&mark);
+                    self.ids.remove(&mark);
+                    self.wakers.remove(&mark);
+                }
+            }
+        }
+        assert_eq!(
+            self.wheel.pending_count(),
+            self.deadlines.len(),
+            "pending_count disagrees with oracle live set after {action:?}"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn timer_wheel_differential_matches_virtual_oracle(
+        actions in prop::collection::vec(wheel_action(), 0..32)
+    ) {
+        let mut pair = WheelPair::new();
+        for action in actions {
+            pair.apply(action);
+        }
+    }
+}
+
+/// Named replay complementing the proptest (mirrors the documented
+/// shortest-sequence style of `task_slot_stale_message_replay_is_harmless`):
+/// a timer cancelled and replaced in the same slot must survive a second
+/// cancel delivered through the stale id. Slot reuse is forced by using
+/// a 1-slot wheel so the replacement lands on the same slot/key.
+#[test]
+fn timer_wheel_stale_cancel_never_kills_replacement() {
+    let base = Instant::now();
+    let mut wheel = TimerWheel::new(1, TICK_MS);
+    // Midpoint instants (see WheelPair::at): a deadline at midpoint(t)
+    // becomes due at expire(midpoint(t+1)) under ceil/floor quantization.
+    let at = |tick: u64| base + Duration::from_millis(tick * TICK_MS + TICK_MS / 2);
+
+    let waker_a = marking_waker(1);
+    let stale = wheel.schedule(at(2), &waker_a);
+    assert!(
+        wheel.cancel(stale),
+        "first cancel of a live timer must succeed"
+    );
+
+    let waker_b = marking_waker(2);
+    let live = wheel.schedule(at(2), &waker_b);
+    assert_ne!(stale, live, "replacement must carry a fresh generation");
+
+    assert!(
+        !wheel.cancel(stale),
+        "stale cancel must report failure against the replacement"
+    );
+    assert_eq!(wheel.pending_count(), 1, "replacement must survive");
+
+    let mut ready = Vec::new();
+    wheel.expire(at(2), &mut ready);
+    assert_eq!(ready.len(), 0, "midpoint(2) expire must not fire early");
+    wheel.expire(at(3), &mut ready);
+    assert_eq!(ready.len(), 1, "replacement must fire once due");
+    assert!(
+        ready[0].will_wake(&waker_b),
+        "the fired waker must be the replacement's"
+    );
+    assert_eq!(wheel.pending_count(), 0);
+    assert!(
+        !wheel.cancel(live),
+        "cancel after firing must report failure"
+    );
+}
+
+/// Deadline-in-the-past / tick-0 edge: schedule at the base instant and
+/// expire without advancing — both sides agree the timer is due at tick
+/// 0 (ceil tick of the base is 0, floor tick of the base is 0).
+#[test]
+fn timer_wheel_deadline_at_base_fires_on_first_expire() {
+    let base = Instant::now();
+    let mut wheel = TimerWheel::new(WHEEL_SLOTS, TICK_MS);
+    let waker = marking_waker(3);
+    wheel.schedule(base, &waker);
+    let mut ready = Vec::new();
+    // Due by base + one tick under ceil scheduling (deadline tick is 0 or
+    // 1 depending on anchor jitter); expire at base+200ms covers both.
+    wheel.expire(base + Duration::from_millis(2 * TICK_MS), &mut ready);
+    assert_eq!(ready.len(), 1, "deadline at base must fire by base+2 ticks");
+    assert!(ready[0].will_wake(&waker));
+    assert_eq!(wheel.pending_count(), 0);
+}
