@@ -1446,6 +1446,10 @@ chaos 跑 5s），并断言生产默认值有限且非零。
 1. `examples/http_hyper_h2_echo.rs` 仍直接调 `serve_connection`，因此示例形态
    还没有截止时间；生产路径（`MinissGrpcServer`）与 chaos harness 的复刻形态已接
    有界 helper。示例需要同一行调用，属 `allowed_files` 之外的独立改动。
+   **处置（feat/io-uring-completion-explore 已修）：** 示例已接同一形状
+   （`gate_http2_handshake` Server + `handshake_deadline_expired` 截止臂）。
+   实测（宿主单核）：半开 preface 连接在 5.0s 被驱逐且健康 GET 不受影响；
+   已完成握手的连接在截止窗口后仍存活（截止臂永久 pending）。
 2. 驱逐目前的可观测性是 `tracing::warn!` + 对端可观测的关闭，**没有** per-shard
    计数器/指标槽位；把它做成指标属于 metrics-slot 工作。
 3. 容量上限仍然存在：本探针用 16 条，`ulimit -n` 为 1048575 的机器上攻击者可以

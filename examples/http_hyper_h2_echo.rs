@@ -22,7 +22,10 @@ use hyper::body::Incoming;
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use rust_miniss::hyper_rt::{MinissHyperExecutor, MinissHyperTimer};
+use rust_miniss::hyper_rt::{
+    gate_http2_handshake, handshake_deadline_expired, HandshakeRole, MinissHyperExecutor,
+    MinissHyperTimer, DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
+};
 use rust_miniss::multicore::MultiCoreRuntime;
 use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
 use std::convert::Infallible;
@@ -44,9 +47,25 @@ async fn echo_service(_req: Request<Incoming>) -> Result<Response<Full<Bytes>>, 
 async fn serve_connection(executor: MinissHyperExecutor, stream: AsyncTcpStream) {
     let mut builder = http2::Builder::new(executor);
     builder.timer(MinissHyperTimer);
-    let _ = builder
-        .serve_connection(stream, service_fn(echo_service))
-        .await;
+    // Bounded handshake (findings #70): gate the connection so an unfinished
+    // handshake can be evicted after the deadline instead of pinning the
+    // task + descriptor forever. The deadline arm stays pending forever once
+    // the verdict lands, so established (incl. idle) connections are never
+    // closed by it — keep-alive owns those. Same shape as the production
+    // gRPC accept path (`src/grpc.rs`) and the chaos harness replica.
+    let (stream, handshake) = gate_http2_handshake(stream, HandshakeRole::Server);
+    let conn = builder.serve_connection(stream, service_fn(echo_service));
+    futures::pin_mut!(conn);
+    tokio::select! {
+        result = &mut conn => {
+            let _ = result;
+        }
+        _ = handshake_deadline_expired(&handshake, DEFAULT_HTTP2_HANDSHAKE_DEADLINE) => {
+            eprintln!(
+                "evicting an unfinished HTTP/2 handshake after {DEFAULT_HTTP2_HANDSHAKE_DEADLINE:?} (handshake deadline, findings #70)"
+            );
+        }
+    }
 }
 
 fn main() -> io::Result<()> {
