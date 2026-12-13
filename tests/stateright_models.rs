@@ -635,3 +635,221 @@ fn mutation_silent_route_drop_is_caught_by_i4() {
     );
     checker.assert_any_discovery("I4-ledger-closure");
 }
+
+// ---------------------------------------------------------------------------
+// Model 3: `Timeout<F>` (src/timer/timeout.rs) poll precedence
+// ---------------------------------------------------------------------------
+//
+// `Timeout::poll` polls the inner future FIRST, then the sleep future:
+// inner-ready wins over a simultaneously-expired sleep; a pending inner
+// with an expired sleep yields `Err(TimeoutError)`; the sleep is never
+// polled before a ready inner. The flags are the protocol decisions
+// under mutation:
+// - `inner_first`: designed poll order. Off = sleep-first: on a poll where
+//   the inner would complete and the sleep has expired, the mutation
+//   returns timeout instead of the inner value (caught by T1).
+// - `timeout_cancels_inner`: designed behavior is that Timeout's Drop
+//   drops the inner future (pin_project field order / Drop as written).
+//   Off = the inner is forgotten (leaked) on timeout, so its resources
+//   are never released (caught by T3 at the terminal observation).
+//
+// Semantics mapping (MUST #10):
+//   source semantics (tokio `time::timeout`): if the future completes
+//   before the deadline the value is returned; if the deadline passes
+//   first the timeout error is returned and the future is dropped.
+//   tie (both ready on the same poll): tokio polls the future first, so
+//   completion wins the tie.
+//   miniss semantics: `Timeout::poll` polls inner first (src/timer/
+//   timeout.rs), matching the tokio tie rule; on timeout the wrapper is
+//   dropped, dropping the inner future with it.
+//   blocking/wait difference: both are non-blocking polls; the model
+//   abstracts each poll as atomic and explores all environment outcomes.
+//   pinning tests: `timeout_designed_protocol_inner_wins_and_cleans_up`
+//   plus the two mutation tests below.
+
+#[derive(Clone, Copy, Debug)]
+struct TimeoutModel {
+    inner_first: bool,
+    timeout_cancels_inner: bool,
+}
+
+const DESIGNED_TIMEOUT: TimeoutModel = TimeoutModel {
+    inner_first: true,
+    timeout_cancels_inner: true,
+};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum TPhase {
+    /// Wrapper created, never polled. Inner not yet polled/registered.
+    Fresh,
+    /// Polled at least once, both pending. Sleep may be armed.
+    Polling,
+    /// Terminal: wrapper returned Ok(value). Inner resources released by
+    /// completion.
+    DoneOk,
+    /// Terminal: wrapper returned Err(TimeoutError). Inner resources
+    /// released iff timeout_cancels_inner (the mutation forgets it).
+    DoneTimeout,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct TimeoutState {
+    phase: TPhase,
+    /// Sleep deadline reached (virtual clock past the duration).
+    sleep_expired: bool,
+    /// Inner would complete on its next poll.
+    inner_ready: bool,
+    /// Inner guard/resources still held.
+    inner_live: bool,
+    /// Timeout returned while inner was ready (tie broken wrongly).
+    tie_broken_wrongly: bool,
+    /// Timeout returned while inner was still live and never released.
+    inner_leaked: bool,
+    poll_count: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum TimeoutAction {
+    /// Environment: inner becomes ready.
+    InnerReady,
+    /// Environment: virtual clock passes the deadline.
+    SleepExpire,
+    /// One `Timeout::poll` step.
+    Poll,
+}
+
+impl Model for TimeoutModel {
+    type State = TimeoutState;
+    type Action = TimeoutAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![TimeoutState {
+            phase: TPhase::Fresh,
+            sleep_expired: false,
+            inner_ready: false,
+            inner_live: true,
+            tie_broken_wrongly: false,
+            inner_leaked: false,
+            poll_count: 0,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if matches!(state.phase, TPhase::Fresh | TPhase::Polling) {
+            if !state.inner_ready {
+                actions.push(TimeoutAction::InnerReady);
+            }
+            if !state.sleep_expired {
+                actions.push(TimeoutAction::SleepExpire);
+            }
+            actions.push(TimeoutAction::Poll);
+        }
+    }
+
+    fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut s = last.clone();
+        match action {
+            TimeoutAction::InnerReady => {
+                if s.inner_ready || !matches!(s.phase, TPhase::Fresh | TPhase::Polling) {
+                    return None;
+                }
+                s.inner_ready = true;
+            }
+            TimeoutAction::SleepExpire => {
+                if s.sleep_expired || !matches!(s.phase, TPhase::Fresh | TPhase::Polling) {
+                    return None;
+                }
+                s.sleep_expired = true;
+            }
+            TimeoutAction::Poll => {
+                if !matches!(s.phase, TPhase::Fresh | TPhase::Polling) {
+                    return None;
+                }
+                s.poll_count += 1;
+                s.phase = TPhase::Polling;
+                let inner_wins = if self.inner_first {
+                    s.inner_ready
+                } else {
+                    // Sleep-first mutation: an expired sleep is consulted
+                    // before the inner future, so a simultaneously-ready
+                    // inner loses the tie.
+                    !s.sleep_expired && s.inner_ready
+                };
+                if inner_wins {
+                    s.phase = TPhase::DoneOk;
+                    s.inner_live = false;
+                } else if s.sleep_expired {
+                    if s.inner_ready && !self.inner_first {
+                        s.tie_broken_wrongly = true;
+                    }
+                    s.phase = TPhase::DoneTimeout;
+                    if s.inner_live && !self.timeout_cancels_inner {
+                        s.inner_leaked = true;
+                    }
+                    s.inner_live = !self.timeout_cancels_inner && s.inner_live;
+                }
+                // Both pending: stays Polling (phase already set above).
+            }
+        }
+        Some(s)
+    }
+
+    fn within_boundary(&self, state: &Self::State) -> bool {
+        state.poll_count <= 4
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            // T1: a simultaneously-ready inner never loses to an expired
+            // sleep under the designed poll order.
+            Property::<Self>::always("T1-inner-wins-tie", |_, s| !s.tie_broken_wrongly),
+            // T2: a timeout (DoneTimeout) never leaves the inner live
+            // unless the mutation forgets it; designed: inner released.
+            Property::<Self>::always("T2-timeout-releases-inner", |_, s| !s.inner_leaked),
+            // T3: terminal phases are absorbing observations: DoneOk never
+            // coexists with a live inner (completion released it).
+            Property::<Self>::always("T3-ok-releases-inner", |_, s| {
+                s.phase != TPhase::DoneOk || !s.inner_live
+            }),
+        ]
+    }
+}
+
+#[test]
+fn timeout_designed_protocol_inner_wins_and_cleans_up() {
+    let checker = DESIGNED_TIMEOUT.checker().spawn_bfs().join();
+    eprintln!(
+        "TimeoutModel designed: {} unique states, max depth {}",
+        checker.unique_state_count(),
+        checker.max_depth()
+    );
+    checker.assert_properties();
+}
+
+#[test]
+fn mutation_sleep_first_poll_is_caught_by_t1() {
+    let mutated = TimeoutModel {
+        inner_first: false,
+        ..DESIGNED_TIMEOUT
+    };
+    let checker = mutated.checker().spawn_bfs().join();
+    eprintln!(
+        "TimeoutModel inner_first=false: {} unique states",
+        checker.unique_state_count()
+    );
+    checker.assert_any_discovery("T1-inner-wins-tie");
+}
+
+#[test]
+fn mutation_forgotten_inner_on_timeout_is_caught_by_t2() {
+    let mutated = TimeoutModel {
+        timeout_cancels_inner: false,
+        ..DESIGNED_TIMEOUT
+    };
+    let checker = mutated.checker().spawn_bfs().join();
+    eprintln!(
+        "TimeoutModel timeout_cancels_inner=false: {} unique states",
+        checker.unique_state_count()
+    );
+    checker.assert_any_discovery("T2-timeout-releases-inner");
+}
