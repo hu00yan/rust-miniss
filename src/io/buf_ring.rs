@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use crate::io::MULTISHOT_BUF_GROUP;
 
 use io_uring::types::BufRingEntry;
-use io_uring::IoUring;
+use io_uring::{squeue, IoUring};
 
 // `MULTISHOT_BUF_GROUP` lives in `crate::io` so the net layer can name it on
 // every platform; a single group per backend is sufficient because each
@@ -92,7 +92,11 @@ impl BufRing {
     /// `count` must be a non-zero power of two (the tail slot is masked).
     /// Returns the ring with every buffer published and ready for kernel
     /// selection.
-    pub(crate) fn create(ring: &IoUring, count: u16, buf_size: usize) -> io::Result<Self> {
+    pub(crate) fn create<S: squeue::EntryMarker>(
+        ring: &IoUring<S>,
+        count: u16,
+        buf_size: usize,
+    ) -> io::Result<Self> {
         if count == 0 || !count.is_power_of_two() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

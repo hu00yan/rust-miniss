@@ -1076,6 +1076,16 @@ pub struct UringOptions {
     /// assuming equality. Struct-field only by design: no environment knob
     /// in this batch (see commit CQSIZE rationale).
     pub cq_entries: u32,
+    /// 128-byte SQEs (`IORING_SETUP_SQE128`). `false` (default) keeps the
+    /// standard 64-byte entry: exact current behavior, no flag written.
+    /// `true` builds the ring with `io_uring::squeue::Entry128` (the crate
+    /// derives the setup flag from the entry type), and every push converts
+    /// through `Entry128::from` — the extra 64 bytes stay zero-filled.
+    /// No current opcode needs the extra fields; this is opt-in geometry
+    /// for future commands and ring-size experiments. Kernel admission
+    /// measured on VM 7.2.12-orbstack (setup OK, flag retained, NOP
+    /// completes; composes with CQSIZE and SQPOLL).
+    pub sqe128: bool,
 }
 
 impl Default for UringOptions {
@@ -1091,6 +1101,7 @@ impl Default for UringOptions {
             fixed_buf_count: DEFAULT_FIXED_BUF_COUNT,
             fixed_buf_size: DEFAULT_FIXED_BUF_SIZE,
             cq_entries: 0,
+            sqe128: false,
         }
     }
 }
@@ -1142,6 +1153,16 @@ impl UringOptions {
                 }
             }
         }
+        if let Ok(raw) = std::env::var("MINISS_URING_SQE128") {
+            match raw.as_str() {
+                "1" | "on" => options.sqe128 = true,
+                "0" | "off" | "" => {}
+                other => panic!(
+                    "invalid MINISS_URING_SQE128={other}: expected 1|on or 0|off; \
+                     refusing to start with an unreadable io_uring geometry knob"
+                ),
+            }
+        }
         options
     }
 }
@@ -1178,6 +1199,121 @@ impl FeatureRequest {
     }
 }
 
+/// The ring in one of its two entry geometries. The `io-uring` crate
+/// derives `IORING_SETUP_SQE128` from the entry type parameter
+/// (`S::BUILD_FLAGS`), so the standard/wide choice is a *type-level*
+/// fork that must be fixed at construction — there is no runtime flag
+/// to flip. This enum is the single dispatch point: every submitter,
+/// completion, params, and push call in the backend goes through it.
+/// Shard-local and immutable in variant after construction (the variant
+/// tag never changes; only the ring internals mutate, on the owner
+/// thread). Planned concept (owner-approved opt-in geometry), registered
+/// per AGENTS.md MUST NOT #10.
+enum RingHandle {
+    Std(IoUring<io_uring::squeue::Entry>),
+    Wide(IoUring<io_uring::squeue::Entry128>),
+}
+
+impl RingHandle {
+    fn submitter(&self) -> io_uring::Submitter<'_> {
+        match self {
+            RingHandle::Std(ring) => ring.submitter(),
+            RingHandle::Wide(ring) => ring.submitter(),
+        }
+    }
+
+    fn params(&self) -> &io_uring::Parameters {
+        match self {
+            RingHandle::Std(ring) => ring.params(),
+            RingHandle::Wide(ring) => ring.params(),
+        }
+    }
+
+    fn is_wide(&self) -> bool {
+        matches!(self, RingHandle::Wide(_))
+    }
+
+    /// Push one built SQE. The wide form converts through
+    /// `Entry128::from` (extra 64 bytes zero-filled); the standard form
+    /// pushes unchanged.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as `io_uring::squeue::SubmissionQueue::push`: the
+    /// entry's pointee buffers must stay valid for the operation's
+    /// lifetime. The ring must be borrowed exclusively (owner thread).
+    unsafe fn push_entry(
+        &mut self,
+        entry: &io_uring::squeue::Entry,
+    ) -> Result<(), io_uring::squeue::PushError> {
+        match self {
+            RingHandle::Std(ring) => unsafe { ring.submission().push(entry) },
+            RingHandle::Wide(ring) => {
+                let wide = io_uring::squeue::Entry128::from(entry.clone());
+                unsafe { ring.submission().push(&wide) }
+            }
+        }
+    }
+
+    fn sync_submission(&mut self) {
+        match self {
+            RingHandle::Std(ring) => ring.submission().sync(),
+            RingHandle::Wide(ring) => ring.submission().sync(),
+        }
+    }
+
+    fn submit(&self) -> io::Result<usize> {
+        match self {
+            RingHandle::Std(ring) => ring.submit(),
+            RingHandle::Wide(ring) => ring.submit(),
+        }
+    }
+
+    fn completion_len(&mut self) -> usize {
+        match self {
+            RingHandle::Std(ring) => ring.completion().len(),
+            RingHandle::Wide(ring) => ring.completion().len(),
+        }
+    }
+
+    /// Sync the CQ and return an iterator over the ready CQEs. The CQE
+    /// type is identical for both geometries (`C = cqueue::Entry`), so the
+    /// drain loops keep their exact original break/continue semantics;
+    /// only the queue construction dispatches here. One boxed iterator
+    /// per drain turn.
+    fn completion_synced(&mut self) -> Box<dyn Iterator<Item = cqueue::Entry> + '_> {
+        match self {
+            RingHandle::Std(ring) => {
+                let mut cq = ring.completion();
+                cq.sync();
+                Box::new(cq)
+            }
+            RingHandle::Wide(ring) => {
+                let mut cq = ring.completion();
+                cq.sync();
+                Box::new(cq)
+            }
+        }
+    }
+
+    /// Register the provided buffer ring on whichever geometry this
+    /// backend uses; registration is fd-level and identical for both.
+    fn create_buf_ring(&self, count: u16, buf_size: usize) -> io::Result<BufRing> {
+        match self {
+            RingHandle::Std(ring) => BufRing::create(ring, count, buf_size),
+            RingHandle::Wide(ring) => BufRing::create(ring, count, buf_size),
+        }
+    }
+
+    fn as_raw_fd(&self) -> RawFd {
+        use std::os::unix::io::AsRawFd;
+        match self {
+            RingHandle::Std(ring) => ring.as_raw_fd(),
+            RingHandle::Wide(ring) => ring.as_raw_fd(),
+        }
+    }
+}
+
 /// A `io-uring` based `IoProvider`.
 /// Thread-local to ensure single-threaded access.
 pub struct UringBackend {
@@ -1200,7 +1336,7 @@ pub struct UringBackend {
     /// True only when an option requested it AND a buffer ring registered
     /// AND the kernel release supports `IORING_RECV_MULTISHOT`.
     multishot_recv_enabled: bool,
-    ring: UnsafeCell<IoUring>,
+    ring: UnsafeCell<RingHandle>,
     pending_ops: UnsafeCell<Slab<PendingOp>>,
     /// Descriptor lease kept alive from acceptance through terminal CQE.
     descriptor_leases: UnsafeCell<Vec<Option<DescriptorLease>>>,
@@ -1294,6 +1430,14 @@ impl UringBackend {
     /// (`sq_entries`, `cq_entries`, `features`, ...): the ground truth for
     /// any size request, since the kernel rounds CQSIZE requests and the
     /// crate's stored params are the kernel-filled values.
+    /// Whether this backend was built with 128-byte SQEs
+    /// (`IORING_SETUP_SQE128`, `UringOptions::sqe128`). The variant tag is
+    /// fixed at construction; readback is owner-thread, lock-free.
+    pub fn sqe128_enabled(&self) -> bool {
+        // SAFETY: owner-thread only; same borrow contract as `ring_params`.
+        unsafe { (*self.ring.get()).is_wide() }
+    }
+
     pub fn ring_params(&self) -> &io_uring::Parameters {
         // SAFETY: owner-thread only; the ring is immutable after
         // construction apart from the submitter/completions internals,
@@ -1425,7 +1569,7 @@ impl UringBackend {
     /// full). Returns `None` to fall back to the normal fd path.
     fn acquire_fixed_file(
         &self,
-        ring: &IoUring,
+        ring: &RingHandle,
         lease: &DescriptorLease,
     ) -> Option<FixedFileHandle> {
         let fd = lease.as_raw_fd();
@@ -1489,7 +1633,7 @@ impl UringBackend {
     /// A registration that still has in-flight references is left alone: a
     /// live slot may never be re-pointed, and closing a descriptor with I/O in
     /// flight is a caller error that the normal close still completes.
-    fn forget_fixed_file(&self, ring: &IoUring, fd: RawFd) {
+    fn forget_fixed_file(&self, ring: &RingHandle, fd: RawFd) {
         // SAFETY: the fixed-file table is shard-local; owner thread.
         let Some(table) = (unsafe { &mut *self.fixed_files.get() }).as_mut() else {
             return;
@@ -1979,7 +2123,7 @@ impl UringBackend {
                 // is owned by this thread.
                 let ring = unsafe { &mut *self.ring.get() };
                 // SAFETY: entry lives until push copies it into the SQ.
-                if unsafe { ring.submission().push(&entry) }.is_err() {
+                if unsafe { ring.push_entry(&entry) }.is_err() {
                     // SQ full: the half-built descriptor must not leak.
                     // SAFETY: new_fd is owned by this slot alone.
                     unsafe { libc::close(new_fd) };
@@ -2030,7 +2174,7 @@ impl UringBackend {
                 // SAFETY: owner thread; ring owned by this thread.
                 let ring = unsafe { &mut *self.ring.get() };
                 // SAFETY: entry lives until push copies it.
-                if unsafe { ring.submission().push(&entry) }.is_err() {
+                if unsafe { ring.push_entry(&entry) }.is_err() {
                     // SAFETY: only this slot owns fd.
                     unsafe { libc::close(fd) };
                     let (_pending, discarded) = finish_terminal!();
@@ -2232,50 +2376,103 @@ impl UringBackend {
 
         // The resolver owns every combination rule (CONSTRAINT_TABLE in
         // src/io/uring_features.rs), so this builder only applies the
-        // resolved flags.
-        let mut builder = IoUring::builder();
-        if resolved.single_issuer {
-            builder.setup_single_issuer();
-        }
-        if resolved.coop_taskrun {
-            builder.setup_coop_taskrun();
-        }
-        if resolved.defer_taskrun {
-            builder.setup_defer_taskrun();
-        }
-        if options.cq_entries != 0 {
-            builder.setup_cqsize(options.cq_entries);
-        }
-        let (ring, sqpoll_enabled) = if resolved.sqpoll {
-            // SQPOLL is explicit-on only (auto resolves off): setup failures
-            // propagate instead of degrading to a plain ring.
-            (builder.setup_sqpoll(1000).build(entries)?, true)
-        } else {
-            match builder.build(entries) {
-                Ok(ring) => (ring, false),
-                // Auto fallback ladder (the COOP_TASKRUN default-on
-                // precedent): retry a plain builder only when the taskrun
-                // flags came from `auto`. An explicit request never degrades
-                // silently.
-                Err(error)
-                    if resolved.coop_taskrun && request.coop_taskrun == FeatureKnob::Auto =>
-                {
-                    tracing::warn!(
-                        "io_uring COOP_TASKRUN unavailable (auto), using plain ring: {error}"
-                    );
-                    // The retry rebuilds a fresh builder without the resolved
-                    // flags; it must still carry an explicit CQSIZE request
-                    // verbatim, or an out-of-range size would silently
-                    // degrade to a default-sized ring (measured: cq=4<sq=8
-                    // EINVAL on the first build must stay loud after retry).
-                    let mut plain = IoUring::builder();
-                    if options.cq_entries != 0 {
-                        plain.setup_cqsize(options.cq_entries);
-                    }
-                    (plain.build(entries)?, false)
-                }
-                Err(error) => return Err(error),
+        // resolved flags. `sqe128` selects the entry type: the crate
+        // derives `IORING_SETUP_SQE128` from `S::BUILD_FLAGS` at
+        // `IoUring::<Entry128>::builder()`, so the wide form needs its own
+        // builder type — both arms below apply the identical flag set.
+        let (ring, sqpoll_enabled) = if options.sqe128 {
+            let mut builder = IoUring::<io_uring::squeue::Entry128>::builder();
+            if resolved.single_issuer {
+                builder.setup_single_issuer();
             }
+            if resolved.coop_taskrun {
+                builder.setup_coop_taskrun();
+            }
+            if resolved.defer_taskrun {
+                builder.setup_defer_taskrun();
+            }
+            if options.cq_entries != 0 {
+                builder.setup_cqsize(options.cq_entries);
+            }
+            let built = if resolved.sqpoll {
+                // SQPOLL is explicit-on only (auto resolves off): setup
+                // failures propagate instead of degrading to a plain ring.
+                builder
+                    .setup_sqpoll(1000)
+                    .build(entries)
+                    .map(|ring| (RingHandle::Wide(ring), true))
+            } else {
+                match builder.build(entries) {
+                    Ok(ring) => Ok((RingHandle::Wide(ring), false)),
+                    Err(error)
+                        if resolved.coop_taskrun && request.coop_taskrun == FeatureKnob::Auto =>
+                    {
+                        tracing::warn!(
+                            "io_uring COOP_TASKRUN unavailable (auto), using plain ring: {error}"
+                        );
+                        // The retry rebuilds the wide builder without the
+                        // resolved flags; SQE128 is type-derived and cannot
+                        // be dropped by a fresh builder, but an explicit
+                        // CQSIZE request must still ride verbatim (58b0607
+                        // lesson: cq=4<sq=8 EINVAL must stay loud).
+                        let mut plain = IoUring::<io_uring::squeue::Entry128>::builder();
+                        if options.cq_entries != 0 {
+                            plain.setup_cqsize(options.cq_entries);
+                        }
+                        plain
+                            .build(entries)
+                            .map(|ring| (RingHandle::Wide(ring), false))
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            built?
+        } else {
+            let mut builder = IoUring::builder();
+            if resolved.single_issuer {
+                builder.setup_single_issuer();
+            }
+            if resolved.coop_taskrun {
+                builder.setup_coop_taskrun();
+            }
+            if resolved.defer_taskrun {
+                builder.setup_defer_taskrun();
+            }
+            if options.cq_entries != 0 {
+                builder.setup_cqsize(options.cq_entries);
+            }
+            let (ring, sqpoll_enabled) = if resolved.sqpoll {
+                // SQPOLL is explicit-on only (auto resolves off): setup failures
+                // propagate instead of degrading to a plain ring.
+                (builder.setup_sqpoll(1000).build(entries)?, true)
+            } else {
+                match builder.build(entries) {
+                    Ok(ring) => (ring, false),
+                    // Auto fallback ladder (the COOP_TASKRUN default-on
+                    // precedent): retry a plain builder only when the taskrun
+                    // flags came from `auto`. An explicit request never degrades
+                    // silently.
+                    Err(error)
+                        if resolved.coop_taskrun && request.coop_taskrun == FeatureKnob::Auto =>
+                    {
+                        tracing::warn!(
+                            "io_uring COOP_TASKRUN unavailable (auto), using plain ring: {error}"
+                        );
+                        // The retry rebuilds a fresh builder without the resolved
+                        // flags; it must still carry an explicit CQSIZE request
+                        // verbatim, or an out-of-range size would silently
+                        // degrade to a default-sized ring (measured: cq=4<sq=8
+                        // EINVAL on the first build must stay loud after retry).
+                        let mut plain = IoUring::builder();
+                        if options.cq_entries != 0 {
+                            plain.setup_cqsize(options.cq_entries);
+                        }
+                        (plain.build(entries)?, false)
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            (RingHandle::Std(ring), sqpoll_enabled)
         };
         let ring_entries = entries as usize;
         let mut probe = io_uring::Probe::new();
@@ -2296,7 +2493,7 @@ impl UringBackend {
         // (including the multishot pair promotion); an explicit `on` never
         // degrades. Registration failure is the kernel-version probe.
         let buf_ring = if resolved.buf_ring {
-            match BufRing::create(&ring, options.buf_ring_count, options.buf_ring_size) {
+            match ring.create_buf_ring(options.buf_ring_count, options.buf_ring_size) {
                 Ok(buf_ring) => Some(buf_ring),
                 Err(error) => {
                     if request.multishot_recv == FeatureKnob::On {
@@ -2493,7 +2690,7 @@ impl UringBackend {
         // the only code path mutating the ring.
         let ring = unsafe { &mut *self.ring.get() };
         if self.sqpoll_enabled {
-            ring.submission().sync();
+            ring.sync_submission();
             self.pending_sqes.set(0);
             return Ok(());
         }
@@ -2638,8 +2835,7 @@ impl UringBackend {
         // SAFETY: this method is itself restricted to the owning shard turn.
         let io_state = unsafe { crate::cpu::current_io_state_unchecked() };
 
-        let mut cq = ring.completion();
-        cq.sync();
+        let cq = ring.completion_synced();
 
         let mut processed = 0usize;
         let mut saw_wakeup_poll_completion = false;
@@ -4036,11 +4232,11 @@ impl UringBackend {
         // NO proactive flush here — batch submission happens in flush() at event loop boundary.
         // SAFETY: `entry` lives until push copies it into the submission queue;
         // the ring is owned by this thread.
-        if unsafe { ring.submission().push(&entry) }.is_err() {
+        if unsafe { ring.push_entry(&entry) }.is_err() {
             // SQ full: flush_all submits everything pending, freeing SQ slots.
             self.flush_logged();
             // SAFETY: Same as above; retry after flushing free SQ slots.
-            if unsafe { ring.submission().push(&entry) }.is_err() {
+            if unsafe { ring.push_entry(&entry) }.is_err() {
                 // Still full after flush — ring is too small, drop the op.
                 if pending_ops.try_remove(idx).is_some() {
                     self.ledger.op_released();
@@ -5035,10 +5231,10 @@ impl IoProvider for UringBackend {
             .user_data(INTERNAL_CANCEL_USER_DATA);
         // SAFETY: pushes the one cancel SQE into the ring borrowed above; `entry`
         // holds no pointers and is copied into the queue before it drops.
-        if unsafe { ring.submission().push(&entry) }.is_err() {
+        if unsafe { ring.push_entry(&entry) }.is_err() {
             self.flush_logged();
             // SAFETY: retry of the same self-contained SQE after flushing the queue.
-            if unsafe { ring.submission().push(&entry) }.is_err() {
+            if unsafe { ring.push_entry(&entry) }.is_err() {
                 return false;
             }
         }
@@ -5125,7 +5321,7 @@ impl IoProvider for UringBackend {
 
         // Check if completions are already available.
         // No need to wait if results are ready.
-        let ready = ring.completion().len();
+        let ready = ring.completion_len();
         if ready != 0 {
             self.assert_ledger_balanced("io_uring park entry (completions ready)");
             return ready;
@@ -5148,7 +5344,7 @@ impl IoProvider for UringBackend {
                 tracing::error!("io_uring park submit failed: {error}");
             }
         }
-        let ready = ring.completion().len();
+        let ready = ring.completion_len();
         self.assert_ledger_balanced("io_uring park tail");
         ready
     }
@@ -5182,8 +5378,7 @@ impl IoProvider for UringBackend {
         // the same slot/waker path as kernel CQEs.
         completions.append(completed_ops);
 
-        let mut cq = ring.completion();
-        cq.sync();
+        let cq = ring.completion_synced();
 
         let mut processed = 0usize;
         for cqe in cq {
@@ -5655,6 +5850,61 @@ mod tests {
     }
 
     #[test]
+    fn sqe128_ring_reports_wide_geometry_and_serves_operations() {
+        // SQE128 leg: the crate derives IORING_SETUP_SQE128 from the entry
+        // type (S::BUILD_FLAGS), so the wide ring must report the opt-in,
+        // the default must stay standard, and operations must complete on
+        // the wide ring — a stride mismatch would corrupt the second SQE.
+        // Kernel admission measured on VM 7.2.12-orbstack (C probe: setup
+        // OK, flag 0x400 retained, NOP completes, composes with CQSIZE).
+        let default = UringBackend::new_with_options(8, UringOptions::default())
+            .expect("default backend must be available");
+        assert!(
+            !default.sqe128_enabled(),
+            "default backend must keep 64-byte SQEs"
+        );
+
+        let wide = UringBackend::new_with_options(
+            8,
+            UringOptions {
+                sqe128: true,
+                ..UringOptions::default()
+            },
+        )
+        .expect("sqe128 backend must be available");
+        assert!(wide.sqe128_enabled(), "opt-in must build the wide ring");
+        assert_eq!(wide.ring_params().sq_entries(), 8);
+
+        // Two queued Nops: completion of both proves the wide stride is
+        // honoured by the kernel ring (a 64B assumption would desync).
+        wide.submit(Op::Nop).expect("first nop admission");
+        wide.submit(Op::Nop).expect("second nop admission");
+        wide.flush_logged();
+        for _ in 0..16 {
+            let _ = wide.park(Duration::from_millis(20));
+            let _ = wide.drain_completions();
+            if wide.pending_operation_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(wide.pending_operation_count(), 0, "wide Nops leaked");
+        assert_eq!(wide.pending_submission_count(), 0);
+
+        // Wide + CQSIZE compose (58b0607 request rides the wide builder).
+        let sized = UringBackend::new_with_options(
+            8,
+            UringOptions {
+                sqe128: true,
+                cq_entries: 100,
+                ..UringOptions::default()
+            },
+        )
+        .expect("sqe128+cqsize backend must be available");
+        assert!(sized.sqe128_enabled());
+        assert_eq!(sized.ring_params().cq_entries(), 128);
+    }
+
+    #[test]
     fn explicit_defer_request_resolves_through_the_constraint_table() {
         // Programmatic path (no env reads): DEFER=on promotes SINGLE_ISSUER
         // and drops the auto COOP default; on a kernel predating DEFER (6.1)
@@ -5700,10 +5950,9 @@ mod tests {
         let token = backend.submit(Op::Nop).expect("nop admission");
         assert_eq!(backend.pending_submission_count(), 1);
 
-        use std::os::fd::AsRawFd;
         // SAFETY: this test borrows the initialized ring storage while the
         // backend is exclusively owned and alive for the whole injection.
-        let ring_fd = unsafe { (&*backend.ring.get()).as_raw_fd() };
+        let ring_fd = unsafe { (*backend.ring.get()).as_raw_fd() };
         // Keep a duplicate file description so the owner can restore the
         // ring after injecting EBADF and prove that the queued SQE is retryable.
         // SAFETY: ring_fd is owned by this backend and remains valid here.
