@@ -1232,6 +1232,19 @@ pub enum Op {
         len: u32,
         flags: u32,
     },
+    /// `tee(2)`: like `Splice` but without consuming `fd_in` and
+    /// without offsets (both ends are pipes). Same dual-lease shape:
+    /// primary lease covers `fd_in`, backend holds the dup'ed second
+    /// lease for `fd_out` until the terminal CQE.
+    /// Architecture audit: shard-local pending op plus two leases;
+    /// no shared state, locks, atomics, runtime creation, blocking
+    /// calls on the shard thread, or cross-core traffic.
+    Tee {
+        fd_in: i32,
+        fd_out: i32,
+        len: u32,
+        flags: u32,
+    },
     Close {
         fd: i32,
     },
@@ -1476,6 +1489,10 @@ pub enum CompletionKind {
     },
     /// Terminal result of [`Op::Splice`]: bytes transferred.
     Splice {
+        bytes_transferred: usize,
+    },
+    /// `tee(2)` terminal: bytes copied (source NOT consumed).
+    Tee {
         bytes_transferred: usize,
     },
     Close,

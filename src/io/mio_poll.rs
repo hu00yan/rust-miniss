@@ -334,6 +334,32 @@ fn ftruncate_file(fd: RawFd, len: u64) -> io::Result<CompletionKind> {
 /// caller's leases cloned into the job (the primary slot lease and
 /// the second, backend-acquired lease), so neither number can be
 /// recycled mid-flight.
+/// `tee(2)` on Linux; every other platform reports `Unsupported`.
+/// Runs on the file thread pool; both ends are pipe ends held by
+/// leases cloned into the job (primary + backend-acquired second).
+fn tee_pipes(fd_in: RawFd, fd_out: RawFd, len: u32, flags: u32) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: both fds are held by leases cloned into this job.
+        let rc = unsafe { libc::tee(fd_in, fd_out, len as libc::size_t, flags as libc::c_uint) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(CompletionKind::Tee {
+                bytes_transferred: rc as usize,
+            })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd_in, fd_out, len, flags);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "tee requires Linux",
+        ))
+    }
+}
+
 fn splice_files(
     fd_in: RawFd,
     off_in: i64,
@@ -1226,7 +1252,7 @@ impl IoProvider for MioBackend {
         // the primary slot install above is rolled back through the same
         // recycle path so the ledger stays balanced.
         let mut extra_lease_pre: Option<crate::io::DescriptorLease> = None;
-        if let Op::Splice { fd_out, .. } = &op {
+        if let Op::Splice { fd_out, .. } | Op::Tee { fd_out, .. } = &op {
             match crate::io::DescriptorLease::acquire(*fd_out) {
                 Ok(extra) => {
                     extra_lease_pre = Some(extra);
@@ -1562,6 +1588,48 @@ impl IoProvider for MioBackend {
                         let result = fallocate_file(fd_copy, offset_copy, len_copy, mode_copy)
                             .map_err(IoError::Io);
                         drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::Tee {
+                    fd_in: _,
+                    fd_out: _,
+                    len,
+                    flags,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted tee retains its primary descriptor lease")
+                        .lease();
+                    let worker_lease_out = extra_descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted tee retains its second descriptor lease")
+                        .lease();
+                    let fd_in_copy = worker_lease.as_raw_fd();
+                    let fd_out_copy = worker_lease_out.as_raw_fd();
+                    let (len_copy, flags_copy) = (*len, *flags);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = tee_pipes(fd_in_copy, fd_out_copy, len_copy, flags_copy)
+                            .map_err(IoError::Io);
+                        drop(worker_lease);
+                        drop(worker_lease_out);
                         let _ = completed_tx.send((io_token_copy, result));
                         let _ = waker.wake();
                         #[cfg(test)]
@@ -3174,7 +3242,7 @@ impl AsRawFd for Op {
             Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => fd,
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
-            Op::Splice { fd_in, .. } => fd_in,
+            Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => fd_in,
             Op::Nop
             | Op::Madvise { .. }
             | Op::UnlinkAt { .. }

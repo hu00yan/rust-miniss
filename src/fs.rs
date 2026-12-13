@@ -903,6 +903,34 @@ impl AsyncFile {
         })
         .await
     }
+    /// Copy up to `len` bytes from this pipe end to `target` without
+    /// consuming this end (`tee(2)`); returns the byte count copied.
+    ///
+    /// Semantics mapping:
+    ///
+    /// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | `tee(2)` copies pipe bytes, source remains readable | `tee_to` submits one `Op::Tee`; both ends lease-pinned for the whole flight (primary + backend-dup'ed second) | never blocks the shard thread; short counts surface unchanged | `test_async_file_tee_to_copies_without_consuming` |
+    ///
+    /// Both ends must be pipes; other pairings surface the kernel's
+    /// `EINVAL` (measured on this VM kernel).
+    ///
+    /// Architecture audit: same dual-lease shape as `splice_to`; no
+    /// shared state, locks, atomics, runtime creation, blocking calls
+    /// on the shard thread, or cross-core traffic.
+    pub async fn tee_to(&self, target: &AsyncFile, len: u32, flags: u32) -> io::Result<usize> {
+        let op = Op::Tee {
+            fd_in: self.descriptor.as_raw_fd(),
+            fd_out: target.descriptor.as_raw_fd(),
+            len,
+            flags,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::Tee { bytes_transferred } => Some(bytes_transferred),
+            _ => None,
+        })
+        .await
+    }
 }
 
 impl AsRawFd for AsyncFile {

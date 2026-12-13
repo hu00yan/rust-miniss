@@ -1256,3 +1256,77 @@ fn test_async_file_splice_to_copies_range() {
         }
     });
 }
+
+#[test]
+fn test_async_file_tee_to_copies_without_consuming() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::FromRawFd;
+            let mut p = [0i32; 2];
+            let mut q = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+            assert_eq!(unsafe { libc::pipe(q.as_mut_ptr()) }, 0);
+            assert_eq!(
+                unsafe {
+                    libc::write(
+                        p[1],
+                        b"0123456789abcdef".as_ptr() as *const libc::c_void,
+                        16,
+                    )
+                },
+                16
+            );
+            let src =
+                rust_miniss::fs::AsyncFile::from_std(unsafe { std::fs::File::from_raw_fd(p[0]) })
+                    .expect("pipe read end wraps");
+            let sink =
+                rust_miniss::fs::AsyncFile::from_std(unsafe { std::fs::File::from_raw_fd(q[1]) })
+                    .expect("pipe write end wraps");
+            // tee copies the first 8 bytes to the sink pipe WITHOUT
+            // consuming the source (measured VM probe: file->pipe tee is
+            // EINVAL; pipe->pipe tee returns 8 and leaves the source).
+            let n = src.tee_to(&sink, 8, 0).await.expect("tee_to must complete");
+            assert_eq!(n, 8, "tee transfers the full range");
+            drop(sink);
+            let mut buf = [0u8; 8];
+            let mut filled = 0;
+            while filled < 8 {
+                let got = unsafe {
+                    libc::read(
+                        q[0],
+                        buf[filled..].as_mut_ptr() as *mut libc::c_void,
+                        8 - filled,
+                    )
+                };
+                assert!(got > 0, "sink pipe must deliver teed bytes");
+                filled += got as usize;
+            }
+            unsafe { libc::close(q[0]) };
+            assert_eq!(&buf, b"01234567");
+            // Source still holds the bytes (tee does not consume).
+            let mut buf2 = [0u8; 8];
+            let reread = unsafe { libc::read(p[0], buf2.as_mut_ptr() as *mut libc::c_void, 8) };
+            assert_eq!(
+                reread,
+                8,
+                "source re-read errno={}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(&buf2, b"01234567");
+            drop(src);
+            unsafe { libc::close(p[0]) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>(
+                f: &'a rust_miniss::fs::AsyncFile,
+                t: &'a rust_miniss::fs::AsyncFile,
+            ) -> impl std::future::Future<Output = std::io::Result<usize>> + 'a {
+                f.tee_to(t, 0, 0)
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

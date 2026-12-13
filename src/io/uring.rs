@@ -269,6 +269,8 @@ enum PendingOp {
     /// storage (no buffers); the second lease lives in
     /// `extra_descriptor_leases` under the same slab index.
     Splice,
+    /// Dual-descriptor tee in flight; same lease shape as `Splice`.
+    Tee,
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1136,7 +1138,7 @@ impl UringBackend {
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
             | Op::SocketBindListener { .. } => None,
-            Op::Splice { fd_in, .. } => Some(*fd_in),
+            Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => Some(*fd_in),
         }
     }
 
@@ -2796,9 +2798,13 @@ impl UringBackend {
         // slab insert installs it into the extra table (ledger-counted
         // exactly at install).
         let mut extra_lease_pre: Option<crate::io::DescriptorLease> = None;
-        if let Op::Splice { fd_out, .. } = &op {
+        let extra_fd_src: Option<i32> = match &op {
+            Op::Splice { fd_out, .. } | Op::Tee { fd_out, .. } => Some(*fd_out),
+            _ => None,
+        };
+        if let Some(fd_out) = extra_fd_src {
             extra_lease_pre =
-                Some(crate::io::DescriptorLease::acquire(*fd_out).map_err(IoError::Io)?);
+                Some(crate::io::DescriptorLease::acquire(fd_out).map_err(IoError::Io)?);
         }
         // Build the SQE entry and PendingOp WITHOUT user_data — we set it after
         // inserting into the slab to get the index.
@@ -3351,6 +3357,31 @@ impl UringBackend {
                         .build(),
                     };
                     (entry, PendingOp::Splice)
+                }
+                Op::Tee {
+                    fd_in,
+                    fd_out,
+                    len,
+                    flags,
+                } => {
+                    let extra_raw = extra_lease_pre
+                        .as_ref()
+                        .expect("tee extra lease acquired before match")
+                        .as_raw_fd();
+                    let _ = fd_out;
+                    let entry = match target(fd_in) {
+                        FileTarget::Normal(raw) => {
+                            opcode::Tee::new(types::Fd(raw), types::Fd(extra_raw), len)
+                                .flags(flags)
+                                .build()
+                        }
+                        FileTarget::Fixed { index, .. } => {
+                            opcode::Tee::new(types::Fixed(index), types::Fd(extra_raw), len)
+                                .flags(flags)
+                                .build()
+                        }
+                    };
+                    (entry, PendingOp::Tee)
                 }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
@@ -3999,6 +4030,15 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 Ok(CompletionKind::Splice {
+                    bytes_transferred: result as usize,
+                })
+            }
+        }
+        PendingOp::Tee => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::Tee {
                     bytes_transferred: result as usize,
                 })
             }
