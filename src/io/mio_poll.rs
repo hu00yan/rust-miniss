@@ -561,6 +561,51 @@ fn futex_bridge(
     }
 }
 
+/// Vectored futex wait bridge: transcodes to the libc
+/// `futex_waitv` array and issues `SYS_futex_waitv` (no timeout).
+fn futex_waitv_bridge(entries: &[(usize, u64, u32)]) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        let waiters: Vec<libc::futex_waitv> = entries
+            .iter()
+            .map(|&(addr, val, flags)| {
+                // `__reserved` is a Padding newtype in libc; zeroed
+                // init covers it without naming the wrapper.
+                let mut w: libc::futex_waitv = unsafe { std::mem::zeroed() };
+                w.uaddr = addr as u64;
+                w.val = val;
+                w.flags = flags;
+                w
+            })
+            .collect();
+        // SAFETY: `waiters` outlives the syscall; each `uaddr` is
+        // caller-owned shared memory per the public contract.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_futex_waitv,
+                waiters.as_ptr(),
+                waiters.len() as libc::c_uint,
+                0,
+                std::ptr::null_mut::<libc::timespec>(),
+                0,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(CompletionKind::FutexWaitV { index: rc as usize })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = entries;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "futex_waitv requires Linux",
+        ))
+    }
+}
+
 fn madvise_range(addr: usize, len: usize, advice: i32) -> io::Result<CompletionKind> {
     #[cfg(target_os = "linux")]
     {
@@ -1300,6 +1345,7 @@ impl IoProvider for MioBackend {
                 | Op::SocketBindListener { .. }
                 | Op::FutexWait { .. }
                 | Op::FutexWake { .. }
+                | Op::FutexWaitV { .. }
         ) {
             None
         } else {
@@ -2051,6 +2097,33 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::FutexWaitV { entries } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let owned: Vec<(usize, u64, u32)> = entries
+                        .iter()
+                        .map(|e| (e.addr, e.val, e.futex_flags))
+                        .collect();
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = futex_waitv_bridge(&owned).map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Madvise { addr, len, advice } => {
                     let completed_tx = self.completed_tx.clone();
                     let thread_pool = self.thread_pool.clone();
@@ -2480,7 +2553,8 @@ impl IoProvider for MioBackend {
             | Op::OpenAt { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
-            | Op::FutexWake { .. } => None,
+            | Op::FutexWake { .. }
+            | Op::FutexWaitV { .. } => None,
             other => Some(other.as_raw_fd()),
         });
         // SAFETY: read-only borrow of the shard-local lease table for this slot.
@@ -2682,7 +2756,8 @@ impl IoProvider for MioBackend {
                     | Op::OpenAt { .. }
                     | Op::SocketBindListener { .. }
                     | Op::FutexWait { .. }
-                    | Op::FutexWake { .. } => None,
+                    | Op::FutexWake { .. }
+                    | Op::FutexWaitV { .. } => None,
                     other => Some(leased_fd.unwrap_or_else(|| other.as_raw_fd())),
                 };
                 if let Some(raw_fd) = op_fd {
@@ -3457,7 +3532,8 @@ impl AsRawFd for Op {
             | Op::OpenAt { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
-            | Op::FutexWake { .. } => {
+            | Op::FutexWake { .. }
+            | Op::FutexWaitV { .. } => {
                 panic!("no file descriptor")
             }
         }

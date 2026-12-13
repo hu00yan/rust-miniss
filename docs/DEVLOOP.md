@@ -266,3 +266,6 @@ WAITID's `id` field is the pidfd number, not a fixed-file slot: naming the lease
 ## 2026-12-13 (FUTEX batch, measured)
 
 A U32 futex rejects a 64-bit bitset mask with EINVAL (io_uring) while the same wait via the epoll v1 bridge returns EAGAIN on value mismatch — pin therefore asserts error, not kind. Bare-builder probe on the VM measured res=0 with mask `0xffff_ffff`, ruling out SQE shape and ring flags (single-issuer/coop/defer all pass). Helper-thread wake in the pin must not capture the raw pointer (`Send` bound) — re-derive the address from the `&'static` cell instead.
+## 2026-12-13 (FUTEX_WAITV batch, measured)
+
+libc's `futex_waitv.__reserved` is a `Padding<u32>` newtype (VM-only compile catch); zeroed init + field assignment avoids naming the wrapper, same for the earlier `siginfo_t` accessors. A pending-op storage field that is only kernel-read trips `deny(warnings)` dead-code — bind it in the decode arm. Inserting a new type before `pub enum Op` must not split the enum's doc/derive block (the anchor match hit it once).

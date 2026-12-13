@@ -1441,3 +1441,56 @@ fn test_async_file_futex_wait_wake_roundtrip() {
         }
     });
 }
+
+#[test]
+fn test_async_file_futex_waitv_reports_woken_index() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static VA: AtomicU32 = AtomicU32::new(0);
+            static VB: AtomicU32 = AtomicU32::new(0);
+            let flags = rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE;
+            let entries = [
+                rust_miniss::fs::FutexWaitVEntry {
+                    addr: &raw const VA as *const u32,
+                    val: 0,
+                    futex_flags: flags,
+                },
+                rust_miniss::fs::FutexWaitVEntry {
+                    addr: &raw const VB as *const u32,
+                    val: 0,
+                    futex_flags: flags,
+                },
+            ];
+            let waiting = rust_miniss::fs::futex_waitv(&entries);
+            let helper = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                VB.store(1, Ordering::SeqCst);
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_futex,
+                        &raw const VB as *mut u32,
+                        libc::FUTEX_WAKE_BITSET | libc::FUTEX_PRIVATE_FLAG,
+                        1,
+                        std::ptr::null_mut::<libc::timespec>(),
+                        std::ptr::null_mut::<u32>(),
+                        libc::FUTEX_BITSET_MATCH_ANY,
+                    )
+                }
+            });
+            let index = waiting.await.expect("futex_waitv must complete");
+            let _ = helper.join();
+            assert_eq!(index, 1, "second futex entry must be the woken one");
+            assert_eq!(VA.load(Ordering::SeqCst), 0);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<usize>> + 'a {
+                rust_miniss::fs::futex_waitv(&[])
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

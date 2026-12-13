@@ -1000,6 +1000,15 @@ impl IoProvider for NoopIoProvider {
     }
 }
 
+/// One `futex_waitv` arm: a futex word address, the expected value,
+/// and futex2 flags. Backend-neutral (both backends transcode it).
+#[derive(Debug, Clone, Copy)]
+pub struct FutexWaitVEntry {
+    pub addr: usize,
+    pub val: u64,
+    pub futex_flags: u32,
+}
+
 /// Represents a specific I/O operation to be performed.
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -1278,6 +1287,14 @@ pub enum Op {
         mask: u64,
         futex_flags: u32,
     },
+    /// `IORING_OP_FUTEX_WAITV`: wait on several futex words at once;
+    /// the terminal CQE result is the index of the woken entry. The
+    /// entries are copied into backend-owned storage at submit (the
+    /// caller's slice is not retained): the pending op owns the array
+    /// the kernel reads. Same audit shape as `FutexWait`.
+    FutexWaitV {
+        entries: Vec<FutexWaitVEntry>,
+    },
     Close {
         fd: i32,
     },
@@ -1538,6 +1555,10 @@ pub enum CompletionKind {
     },
     /// Futex wait released (woken, or value changed under us).
     FutexWait,
+    /// Vectored futex wait terminal: index of the woken entry.
+    FutexWaitV {
+        index: usize,
+    },
     /// Futex wake terminal: number of waiters woken.
     FutexWake {
         woken: usize,

@@ -278,6 +278,12 @@ enum PendingOp {
     },
     FutexWait,
     FutexWake,
+    /// Vectored futex wait in flight; owns the transcoded waitv array
+    /// the kernel reads (boxed before SQE construction so the pointer
+    /// stays valid across slab moves).
+    FutexWaitV {
+        storage: Box<[types::FutexWaitV]>,
+    },
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1146,7 +1152,8 @@ impl UringBackend {
             | Op::OpenAt { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
-            | Op::FutexWake { .. } => None,
+            | Op::FutexWake { .. }
+            | Op::FutexWaitV { .. } => None,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => Some(*fd_in),
             Op::WaitId { fd, .. } => Some(*fd),
         }
@@ -3433,6 +3440,20 @@ impl UringBackend {
                         opcode::FutexWake::new(addr as *const u32, val, mask, futex_flags).build();
                     (entry, PendingOp::FutexWake)
                 }
+                Op::FutexWaitV { entries } => {
+                    let storage: Box<[types::FutexWaitV]> = entries
+                        .iter()
+                        .map(|e| {
+                            types::FutexWaitV::new()
+                                .uaddr(e.addr as u64)
+                                .val(e.val)
+                                .flags(e.futex_flags)
+                        })
+                        .collect();
+                    let entry =
+                        opcode::FutexWaitV::new(storage.as_ptr(), storage.len() as u32).build();
+                    (entry, PendingOp::FutexWaitV { storage })
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -4090,6 +4111,17 @@ unsafe fn reconstruct_completion(
             } else {
                 Ok(CompletionKind::Tee {
                     bytes_transferred: result as usize,
+                })
+            }
+        }
+        PendingOp::FutexWaitV { storage } => {
+            // The array only lives to be read by the kernel.
+            let _ = &storage;
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::FutexWaitV {
+                    index: result as usize,
                 })
             }
         }

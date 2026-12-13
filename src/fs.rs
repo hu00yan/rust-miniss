@@ -426,6 +426,56 @@ pub async fn futex_wake(
     }
 }
 
+/// One `futex_waitv` arm: a futex word address, the expected value,
+/// and futex2 flags (`FUTEX_SIZE_*`/`FUTEX_PRIVATE`).
+#[derive(Debug, Clone, Copy)]
+pub struct FutexWaitVEntry {
+    pub addr: *const u32,
+    pub val: u32,
+    pub futex_flags: u32,
+}
+
+/// Wait on several futex words at once; returns the index of the
+/// woken entry (`IORING_OP_FUTEX_WAITV`).
+///
+/// # Safety contract
+/// Each `addr` must point at shared memory that stays valid and
+/// unmoved until the completion returns, 4-byte aligned for the U32
+/// form. Entries are copied into backend-owned storage at submit;
+/// the caller's slice need not outlive the call, but the pointed-to
+/// words must.
+///
+/// Semantics mapping:
+///
+/// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+/// |---|---|---|---|
+/// | `futex_waitv` blocks until one entry's value changes or a wake arrives | `futex_waitv` submits one `Op::FutexWaitV` with backend-owned transcoded entries; the shard thread never blocks | the wait completes as a normal completion carrying the woken index | `test_async_file_futex_waitv_reports_woken_index` |
+///
+/// Architecture audit: one fd-less op on the existing shard backend;
+/// no shared state, locks, atomics, runtime creation, blocking calls
+/// on the shard thread, or cross-core traffic added.
+pub async fn futex_waitv(entries: &[FutexWaitVEntry]) -> io::Result<usize> {
+    let op = Op::FutexWaitV {
+        entries: entries
+            .iter()
+            .map(|e| crate::io::FutexWaitVEntry {
+                addr: e.addr as usize,
+                val: e.val as u64,
+                futex_flags: e.futex_flags,
+            })
+            .collect(),
+    };
+    let token = with_io_state(|state| state.io_backend.submit(op));
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    match completion {
+        CompletionKind::FutexWaitV { index } => Ok(index),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected completion kind",
+        )),
+    }
+}
+
 pub async fn advise_memory(addr: usize, len: usize, advice: i32) -> io::Result<()> {
     let op = Op::Madvise { addr, len, advice };
     let token = with_io_state(|state| state.io_backend.submit(op));
