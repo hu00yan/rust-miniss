@@ -145,6 +145,15 @@ pub const OPEN_MODE_DEFAULT: u32 = 0o666;
 /// Convert a path to the owned NUL-terminated bytes every backend
 /// carries. Interior NULs are rejected at the API boundary with
 /// `InvalidInput` before anything is submitted.
+fn name_cstring(name: &str) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "xattr name contains interior NUL",
+        )
+    })
+}
+
 fn path_cstring(path: &Path) -> io::Result<std::ffi::CString> {
     let bytes = path.as_os_str().as_encoded_bytes();
     std::ffi::CString::new(bytes)
@@ -1020,6 +1029,84 @@ impl AsyncFile {
     ///
     /// Architecture audit: same shard-local pending-op/lease shape as
     /// `set_len`; no new channels, locks, or cross-core traffic.
+    /// Asynchronous `fsetxattr(2)`: set the extended attribute `name`
+    /// to `value` on this file. `flags` is a raw xattr flag word
+    /// (`XATTR_CREATE`/`XATTR_REPLACE`); 0 is the common case.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `fsetxattr` stores the value before returning | `Ok(())` only after the terminal completion; name/value copies ride the pending op | io_uring: one `IORING_OP_FSETXATTR` through the ring; mio/epoll: one `fsetxattr` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_xattr_roundtrip` |
+    ///
+    /// Architecture audit: shard-local pending op plus descriptor lease
+    /// only; no shared state, locks, atomics, runtime creation, blocking
+    /// calls on the shard thread, or cross-core traffic.
+    pub async fn set_xattr(&self, name: &str, value: &[u8], flags: i32) -> io::Result<()> {
+        let op = Op::SetXattr {
+            fd: self.descriptor.as_raw_fd(),
+            name: name_cstring(name)?,
+            value: value.to_vec(),
+            flags,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::SetXattr => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Asynchronous `fgetxattr(2)`: read the extended attribute `name`.
+    /// `buf_len == 0` is the size probe — the returned vector's length
+    /// is the required size with no bytes copied (the same shape the
+    /// kernel uses). An absent name surfaces `NotFound` (ENODATA).
+    /// A value longer than `buf_len` truncates per syscall semantics
+    /// (`ERANGE` surfaces as the kernel reports it).
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `fgetxattr` copies the value into the caller's buffer before returning | `Ok(Vec<u8>)` carrying the copied-out value only after the terminal completion; `buf_len == 0` returns a zero-filled vector of the required length | io_uring: one `IORING_OP_FGETXATTR` with a backend-owned buffer; mio/epoll: one `fgetxattr` on the file thread pool; macOS: `ErrorKind::Unsupported` | `test_async_file_xattr_roundtrip` |
+    ///
+    /// Architecture audit: same shard-local pending-op/lease shape as
+    /// `set_xattr`; the result buffer is backend-owned until terminal.
+    pub async fn get_xattr(&self, name: &str, buf_len: usize) -> io::Result<Vec<u8>> {
+        let op = Op::GetXattr {
+            fd: self.descriptor.as_raw_fd(),
+            name: name_cstring(name)?,
+            buf_len,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::GetXattr { value } => Some(value),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Asynchronous `fremovexattr(2)`: delete the extended attribute
+    /// `name`. An absent name surfaces `NotFound` (ENODATA).
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `fremovexattr` deletes the attribute before returning | `Ok(())` only after the terminal completion. io_uring has no removexattr opcode on this kernel generation, so the ring backend refuses at submit with `Unsupported` rather than faking the removal; the epoll backend performs the real removal | never blocks the shard thread | `test_async_file_xattr_roundtrip` |
+    ///
+    /// Architecture audit: same shard-local pending-op/lease shape as
+    /// `set_xattr`.
+    pub async fn remove_xattr(&self, name: &str) -> io::Result<()> {
+        let op = Op::RemoveXattr {
+            fd: self.descriptor.as_raw_fd(),
+            name: name_cstring(name)?,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::RemoveXattr => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
     pub async fn advise(&self, offset: u64, len: u64, advice: i32) -> io::Result<()> {
         let op = Op::Fadvise {
             fd: self.descriptor.as_raw_fd(),

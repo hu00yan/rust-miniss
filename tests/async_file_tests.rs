@@ -1494,3 +1494,72 @@ fn test_async_file_futex_waitv_reports_woken_index() {
         }
     });
 }
+
+#[test]
+fn test_async_file_xattr_roundtrip() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = std::env::temp_dir().join("miniss_xattr_probe_dir");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let path = dir.join("probe.bin");
+            let file = AsyncFile::open_at(
+                &path,
+                rust_miniss::fs::OPEN_READ_WRITE | rust_miniss::fs::OPEN_CREATE,
+            )
+            .await
+            .expect("create probe file");
+            file.set_xattr("user.test.key", b"hello", 0)
+                .await
+                .expect("setxattr must succeed");
+            let got = file
+                .get_xattr("user.test.key", 64)
+                .await
+                .expect("getxattr must succeed");
+            assert_eq!(got, b"hello", "xattr value round-trips");
+            let sized = file
+                .get_xattr("user.test.key", 0)
+                .await
+                .expect("size probe must succeed");
+            assert_eq!(sized.len(), 5, "zero-length probe reports value size");
+            let missing = file.get_xattr("user.test.absent", 64).await;
+            assert_eq!(
+                missing.unwrap_err().raw_os_error(),
+                Some(libc::ENODATA),
+                "absent xattr must surface ENODATA unchanged"
+            );
+            // io_uring has no removexattr opcode on this kernel
+            // generation: the ring backend refuses at submit. The
+            // epoll backend performs the real removal.
+            let removed = file.remove_xattr("user.test.key").await;
+            if std::env::var("MINISS_IO_BACKEND").as_deref() == Ok("epoll") {
+                removed.expect("removexattr must succeed on epoll backend");
+                let after = file.get_xattr("user.test.key", 64).await;
+                assert!(after.is_err(), "removed xattr must not read back");
+            } else {
+                assert_eq!(
+                    removed.unwrap_err().kind(),
+                    std::io::ErrorKind::Unsupported,
+                    "io_uring removexattr refusal must surface Unsupported"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<()>> + 'a {
+                async {
+                    let file = AsyncFile::open_at(
+                        std::path::Path::new("/nonexistent"),
+                        rust_miniss::fs::OPEN_READ_WRITE,
+                    )
+                    .await?;
+                    file.set_xattr("user.test.key", b"v", 0).await
+                }
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

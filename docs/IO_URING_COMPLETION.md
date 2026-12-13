@@ -57,6 +57,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_WAITID` | `fs::wait_pidfd(pidfd, options)` returning owned `WaitIdInfo{signo, code, status, pid}` (pidfd wrapped as `AsyncFile`). | io_uring `IORING_OP_WAITID` with backend-owned boxed `siginfo_t` in the pending op; SQE `id` names the lease dup'ed pidfd number (never a fixed-file index — WAITID's id is not a file slot). epoll thread pool `waitid(P_PIDFD,...)`; macOS `Unsupported`. Pin first polls the pidfd readable because `AsyncFile::from_std` sets `O_NONBLOCK`, which `waitid` honours with `EAGAIN` before the child exits. | `test_async_file_wait_pidfd_reports_exit_status` |
 | `IORING_OP_FUTEX_WAIT` / `IORING_OP_FUTEX_WAKE` | `fs::futex_wait(addr, val, mask, futex_flags)` / `fs::futex_wake(...) -> io::Result<usize>` (caller-owned shared word, no fd, no lease; futex2 flags `FUTEX_SIZE_*`/`FUTEX_PRIVATE` exported). | io_uring futex2 ops (fd-less; `sqe.fd` carries futex_flags, mask in `addr3`). epoll bridges to v1 `FUTEX_WAIT_BITSET`/`WAKE_BITSET` on the thread pool (U32 only; other sizes `Unsupported`). Value mismatch errors immediately on both legs (epoll `EAGAIN`; io_uring precheck `EINVAL` — pin asserts error, not kind). | `test_async_file_futex_wait_wake_roundtrip` |
 | `IORING_OP_FUTEX_WAITV` | `fs::futex_waitv(&[FutexWaitVEntry]) -> io::Result<usize>` (caller-owned shared words; entries copied into backend-owned storage at submit). | io_uring vectored op with a boxed pending-op array named by the SQE `addr`; epoll transcodes to `libc::futex_waitv` and issues `SYS_futex_waitv` on the thread pool (no timeout operand). | `test_async_file_futex_waitv_reports_woken_index` |
+| `IORING_OP_FSETXATTR` / `IORING_OP_FGETXATTR` | `AsyncFile::set_xattr(name, value, flags)` / `get_xattr(name, buf_len) -> Vec<u8>` / `remove_xattr(name)` (fd rides the primary lease; `buf_len == 0` is the size probe returning a required-length vector). | io_uring fd-form ops with backend-owned name/value copies in the pending op (Get buffer boxed before SQE construction). No removexattr opcode exists on this kernel generation, so the ring backend refuses `RemoveXattr` at submit with `Unsupported`; epoll performs `fremovexattr` on the thread pool. macOS `Unsupported` for all three. | `test_async_file_xattr_roundtrip` |
 
 `SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
 
@@ -90,7 +91,7 @@ flaky timing symptom.
   rides leases), `FILES_UPDATE` (fixed-file install is already dynamic),
   `FIXED_FD_INSTALL`, `PROVIDE_BUFFERS`/`REMOVE_BUFFERS` (legacy ring
   spelling; superseded by the buf-ring registration path),
-  `FSETXATTR`/`SETXATTR`/`FGETXATTR`/`GETXATTR`, `URING_CMD` (device
+  `URING_CMD` (device
   commands; needs a real device to be meaningful).
 - **P2 network perf:** `SENDMSG_ZC`, `READ_MULTISHOT` standalone opcode —
   functional on loopback, but the wins are offload-shaped; see below.

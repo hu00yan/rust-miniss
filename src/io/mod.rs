@@ -1295,6 +1295,32 @@ pub enum Op {
     FutexWaitV {
         entries: Vec<FutexWaitVEntry>,
     },
+    /// `fsetxattr(fd, name, value, flags)`: the name and value bytes
+    /// are backend-owned copies for the flight (the SQE names them);
+    /// `fd` rides the primary lease. Architecture audit: shard-local
+    /// pending op + descriptor lease only; no shared state, locks,
+    /// atomics, runtime creation, blocking calls on the shard thread,
+    /// or cross-core traffic.
+    SetXattr {
+        fd: i32,
+        name: std::ffi::CString,
+        value: Vec<u8>,
+        flags: i32,
+    },
+    /// `fgetxattr(fd, name, buf, buf_len)`: kernel fills a
+    /// backend-owned buffer of `buf_len` bytes; terminal carries the
+    /// copied-out value (shorter than the buffer when the value fits,
+    /// the required size when `buf_len == 0`).
+    GetXattr {
+        fd: i32,
+        name: std::ffi::CString,
+        buf_len: usize,
+    },
+    /// `fremovexattr(fd, name)`.
+    RemoveXattr {
+        fd: i32,
+        name: std::ffi::CString,
+    },
     Close {
         fd: i32,
     },
@@ -1555,6 +1581,11 @@ pub enum CompletionKind {
     },
     /// Futex wait released (woken, or value changed under us).
     FutexWait,
+    SetXattr,
+    GetXattr {
+        value: Vec<u8>,
+    },
+    RemoveXattr,
     /// Vectored futex wait terminal: index of the woken entry.
     FutexWaitV {
         index: usize,

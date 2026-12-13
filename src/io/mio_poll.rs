@@ -301,6 +301,108 @@ fn statx_file(fd: RawFd, mask: u32) -> io::Result<CompletionKind> {
     ))
 }
 
+/// `fsetxattr(2)` on Linux; every other platform reports
+/// `Unsupported`. Runs on the file thread pool like `ftruncate_file`.
+fn set_xattr_file(
+    fd: RawFd,
+    name: &std::ffi::CString,
+    value: &[u8],
+    flags: i32,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fd` is held by the caller's descriptor lease for the
+        // duration of this call; `name`/`value` outlive the call.
+        let rc = unsafe {
+            libc::fsetxattr(
+                fd,
+                name.as_ptr(),
+                value.as_ptr() as *const libc::c_void,
+                value.len(),
+                flags,
+            )
+        };
+        if rc == 0 {
+            Ok(CompletionKind::SetXattr)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, name, value, flags);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "setxattr requires Linux",
+        ))
+    }
+}
+
+/// `fgetxattr(2)` on Linux; every other platform reports
+/// `Unsupported`. A zero-length buffer is the size probe: the kernel
+/// reports the required size without writing.
+fn get_xattr_file(
+    fd: RawFd,
+    name: &std::ffi::CString,
+    buf_len: usize,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = vec![0u8; buf_len];
+        // The size probe must pass NULL (a dangling empty-Vec pointer
+        // is not NULL and the kernel treats it as a real buffer).
+        let value_ptr = if buf_len == 0 {
+            std::ptr::null_mut::<libc::c_void>()
+        } else {
+            buf.as_mut_ptr() as *mut libc::c_void
+        };
+        // SAFETY: `fd` is held by the caller's descriptor lease; the
+        // buffer is backend-owned with capacity `buf_len`.
+        let rc = unsafe { libc::fgetxattr(fd, name.as_ptr(), value_ptr, buf.len()) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // A zero-length probe reports the required size in `rc`
+            // without writing; resize (not truncate) so the returned
+            // length is the required size on that path too.
+            buf.resize(rc as usize, 0);
+            Ok(CompletionKind::GetXattr { value: buf })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, name, buf_len);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "getxattr requires Linux",
+        ))
+    }
+}
+
+/// `fremovexattr(2)` on Linux; every other platform reports
+/// `Unsupported`.
+fn remove_xattr_file(fd: RawFd, name: &std::ffi::CString) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fd` is held by the caller's descriptor lease for the
+        // duration of this call; `name` outlives the call.
+        let rc = unsafe { libc::fremovexattr(fd, name.as_ptr()) };
+        if rc == 0 {
+            Ok(CompletionKind::RemoveXattr)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, name);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "removexattr requires Linux",
+        ))
+    }
+}
+
 /// `ftruncate(2)` on Linux; every other platform reports `Unsupported`.
 /// Runs on the file thread pool like `fallocate_file`.
 fn ftruncate_file(fd: RawFd, len: u64) -> io::Result<CompletionKind> {
@@ -1968,6 +2070,103 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::SetXattr {
+                    name, value, flags, ..
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted setxattr retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let name_copy = name.clone();
+                    let value_copy = value.clone();
+                    let flags_copy = *flags;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = set_xattr_file(fd_copy, &name_copy, &value_copy, flags_copy)
+                            .map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::GetXattr { name, buf_len, .. } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted getxattr retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let name_copy = name.clone();
+                    let buf_len_copy = *buf_len;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            get_xattr_file(fd_copy, &name_copy, buf_len_copy).map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::RemoveXattr { name, .. } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted removexattr retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let name_copy = name.clone();
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = remove_xattr_file(fd_copy, &name_copy).map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Ftruncate { len, .. } => {
                     let completed_tx = self.completed_tx.clone();
                     let thread_pool = self.thread_pool.clone();
@@ -3522,6 +3721,7 @@ impl AsRawFd for Op {
             Op::RecvMultishot { fd, .. } => fd,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => fd_in,
             Op::WaitId { fd, .. } => fd,
+            Op::SetXattr { fd, .. } | Op::GetXattr { fd, .. } | Op::RemoveXattr { fd, .. } => fd,
             Op::Nop
             | Op::Madvise { .. }
             | Op::UnlinkAt { .. }

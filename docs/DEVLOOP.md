@@ -269,3 +269,6 @@ A U32 futex rejects a 64-bit bitset mask with EINVAL (io_uring) while the same w
 ## 2026-12-13 (FUTEX_WAITV batch, measured)
 
 libc's `futex_waitv.__reserved` is a `Padding<u32>` newtype (VM-only compile catch); zeroed init + field assignment avoids naming the wrapper, same for the earlier `siginfo_t` accessors. A pending-op storage field that is only kernel-read trips `deny(warnings)` dead-code — bind it in the decode arm. Inserting a new type before `pub enum Op` must not split the enum's doc/derive block (the anchor match hit it once).
+## 2026-12-13 (xattr batch, measured)
+
+Three VM-only catches: pending-op fields that only the kernel reads trip `deny(warnings)` dead-code (bind-and-touch in the decode arm, same fix as WAITV storage); `Vec::truncate` cannot grow, so a size probe needs `resize`; ENODATA(61) maps to `ErrorKind::Uncategorized`, so pins must assert `raw_os_error`, not kind. C probes confirmed tmpfs user-xattr support and that NULL or dangling probe pointers both return the required size (the epoll leg's 0 was the truncate bug, not the pointer).

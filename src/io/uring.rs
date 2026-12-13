@@ -201,6 +201,17 @@ enum PendingOp {
     Statx {
         buf: Box<libc::statx>,
     },
+    /// `fsetxattr` in flight; owns name+value copies the SQE names.
+    SetXattr {
+        name: std::ffi::CString,
+        value: Vec<u8>,
+    },
+    /// `fgetxattr` in flight; owns the name copy and the kernel-filled
+    /// value buffer (boxed before SQE construction, like `Statx`).
+    GetXattr {
+        name: std::ffi::CString,
+        buf: Box<[u8]>,
+    },
     Close,
     ReadFile {
         buf: Buffer,
@@ -1126,6 +1137,9 @@ impl UringBackend {
             | Op::SyncFileRange { fd, .. }
             | Op::Statx { fd, .. }
             | Op::Ftruncate { fd, .. }
+            | Op::SetXattr { fd, .. }
+            | Op::GetXattr { fd, .. }
+            | Op::RemoveXattr { fd, .. }
             | Op::Fadvise { fd, .. }
             | Op::Close { fd }
             | Op::ReadFile { fd, .. }
@@ -2942,6 +2956,64 @@ impl UringBackend {
                     let entry = target(fd).statx(&mut *buf, mask);
                     (entry, PendingOp::Statx { buf })
                 }
+                Op::SetXattr {
+                    fd,
+                    name,
+                    value,
+                    flags,
+                } => {
+                    // Name/value heap buffers keep their addresses across
+                    // the move into PendingOp (CString/Vec storage is
+                    // heap-owned), so the SQE pointers stay valid.
+                    let entry = match target(fd) {
+                        FileTarget::Normal(raw) => opcode::FSetXattr::new(
+                            types::Fd(raw),
+                            name.as_ptr(),
+                            value.as_ptr() as *const libc::c_void,
+                            value.len() as u32,
+                        )
+                        .flags(flags)
+                        .build(),
+                        FileTarget::Fixed { index, .. } => opcode::FSetXattr::new(
+                            types::Fixed(index),
+                            name.as_ptr(),
+                            value.as_ptr() as *const libc::c_void,
+                            value.len() as u32,
+                        )
+                        .flags(flags)
+                        .build(),
+                    };
+                    (entry, PendingOp::SetXattr { name, value })
+                }
+                Op::GetXattr { fd, name, buf_len } => {
+                    let buf: Box<[u8]> = vec![0u8; buf_len].into_boxed_slice();
+                    let entry = match target(fd) {
+                        FileTarget::Normal(raw) => opcode::FGetXattr::new(
+                            types::Fd(raw),
+                            name.as_ptr(),
+                            buf.as_ptr() as *mut libc::c_void,
+                            buf.len() as u32,
+                        )
+                        .build(),
+                        FileTarget::Fixed { index, .. } => opcode::FGetXattr::new(
+                            types::Fixed(index),
+                            name.as_ptr(),
+                            buf.as_ptr() as *mut libc::c_void,
+                            buf.len() as u32,
+                        )
+                        .build(),
+                    };
+                    (entry, PendingOp::GetXattr { name, buf })
+                }
+                Op::RemoveXattr { .. } => {
+                    // io_uring has no removexattr opcode on this kernel;
+                    // refuse at submit rather than fake the removal.
+                    self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
+                    return Err(IoError::Io(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "removexattr not supported by io_uring backend",
+                    )));
+                }
                 Op::Ftruncate { fd, len } => {
                     let entry = target(fd).ftruncate(len);
                     (entry, PendingOp::Ftruncate)
@@ -3802,6 +3874,36 @@ unsafe fn reconstruct_completion(
                     (raw.stx_ctime.tv_sec, raw.stx_ctime.tv_nsec),
                     (raw.stx_btime.tv_sec, raw.stx_btime.tv_nsec),
                 )))
+            }
+        }
+        PendingOp::SetXattr { name, value } => {
+            // Name/value only live to be read by the kernel.
+            let _ = (&name, &value);
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::SetXattr)
+            }
+        }
+        PendingOp::GetXattr { name, buf } => {
+            let _ = &name;
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                // `buf_len == 0` is the size probe: the kernel writes
+                // nothing and reports the required size as the result.
+                // Mirror the epoll bridge: a probe returns a vector of
+                // the required length (zero-filled), never a short read.
+                let need = result as usize;
+                if need <= buf.len() {
+                    Ok(CompletionKind::GetXattr {
+                        value: buf[..need].to_vec(),
+                    })
+                } else {
+                    let mut value = buf.to_vec();
+                    value.resize(need, 0);
+                    Ok(CompletionKind::GetXattr { value })
+                }
             }
         }
         PendingOp::Ftruncate => {
