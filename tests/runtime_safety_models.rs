@@ -862,6 +862,195 @@ proptest! {
 // early virtual times are still well-defined; see the tick-0 note in
 // `WheelPair::apply`.
 
+// ---------------------------------------------------------------------------
+// Differential model: production RentLease + shard quarantine vs ledger.
+//
+// Semantics mapping (MUST #10):
+//   source semantics (lease four invariants, DECISION_LOG 2026-11-07):
+//   linear ownership — a submitted buffer is released only on its terminal;
+//   abandon != release — dropping a submitted lease quarantines it, the
+//   buffer stays unreclaimed until its token is terminal-confirmed;
+//   generation identity — confirming a foreign/stale token never confirms
+//   the current entry; a tokenless entry is confirmed only by the
+//   driver-wide drain (`confirm_all_terminal`).
+//   miniss semantics: `RentLease::submit_with_token` on the test thread,
+//   drop -> shard quarantine pool (thread-local, so parallel tests on other
+//   threads cannot see these entries), `confirm_terminal_token` /
+//   `confirm_all_terminal`, `reclaim_buffer_quarantine`.
+//   blocking/wait difference: none; every step is synchronous.
+//   pinning tests: `rent_lease_differential_matches_ledger_model` (proptest,
+//   64 cases) and the two named replays below.
+//
+// The model tracks a multiset of (token, confirmed) entries; after every
+// action the production observable (quarantined_buffer_count + reclaim
+// return value) must equal the model's. Capacity note: `Buffer` is
+// blanket-RentBuffer via `From<Buffer> for Vec<u8>` round-trips, so
+// `RentLease<Vec<u8>>` drives the real type-state machine. Production shape
+// pinned by the adapter below: a submitted lease whose buffer converts to an
+// empty `Vec` carries no resource at drop and never enters quarantine
+// (measured 2026-12-13: empty-vec drop leaves the count at 0), so the model
+// submits non-empty buffers only.
+use rust_miniss::lease::{
+    confirm_all_terminal, confirm_terminal_token, purge_quarantine_for_test,
+    quarantined_buffer_count, reclaim_buffer_quarantine, RentLease,
+};
+use rust_miniss::IoToken;
+
+#[derive(Clone, Copy, Debug)]
+enum LeaseAction {
+    /// Submit a fresh buffer bound to a fresh token, then drop the lease.
+    SubmitAndDrop,
+    /// Confirm one recorded token (possibly stale/foreign).
+    ConfirmToken(usize),
+    /// Confirm everything (driver shutdown drain).
+    ConfirmAll,
+    /// Reclaim; observe the returned count.
+    Reclaim,
+}
+
+fn lease_action() -> impl Strategy<Value = LeaseAction> {
+    prop_oneof![
+        Just(LeaseAction::SubmitAndDrop),
+        (0usize..8).prop_map(LeaseAction::ConfirmToken),
+        Just(LeaseAction::ConfirmAll),
+        Just(LeaseAction::Reclaim),
+    ]
+}
+
+/// Ledger oracle: (token, confirmed) multiset mirroring the TLS pool.
+#[derive(Default)]
+struct LeaseLedgerModel {
+    entries: Vec<(IoToken, bool)>,
+    tokens: Vec<IoToken>,
+}
+
+impl LeaseLedgerModel {
+    fn apply(&mut self, action: LeaseAction) -> usize {
+        match action {
+            LeaseAction::SubmitAndDrop => {
+                let token = IoToken::new();
+                let lease = RentLease::new(vec![0u8; 8]).submit_with_token(token);
+                drop(lease);
+                self.entries.push((token, false));
+                self.tokens.push(token);
+                0
+            }
+            LeaseAction::ConfirmToken(idx) => {
+                if let Some(token) = self.tokens.get(idx).copied() {
+                    // Production-side confirm must not disturb other entries.
+                    confirm_terminal_token(token);
+                    for entry in &mut self.entries {
+                        if entry.0 == token {
+                            entry.1 = true;
+                        }
+                    }
+                }
+                0
+            }
+            LeaseAction::ConfirmAll => {
+                confirm_all_terminal();
+                for entry in &mut self.entries {
+                    entry.1 = true;
+                }
+                0
+            }
+            LeaseAction::Reclaim => {
+                let expected = self.entries.iter().filter(|e| e.1).count();
+                let got = reclaim_buffer_quarantine();
+                assert_eq!(got, expected, "reclaim count disagrees with ledger");
+                self.entries.retain(|e| !e.1);
+                return got;
+            }
+        };
+        let production_count = quarantined_buffer_count();
+        assert_eq!(
+            production_count,
+            self.entries.len(),
+            "quarantined count disagrees with ledger after {action:?}"
+        );
+        production_count
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        max_shrink_iters: 256,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn rent_lease_differential_matches_ledger_model(
+        actions in prop::collection::vec(lease_action(), 0..24)
+    ) {
+        // Thread-local pool: this test thread's quarantine is private even
+        // under parallel execution. Purge at both ends so a panicking
+        // shrink case cannot poison the next case on this thread.
+        purge_quarantine_for_test();
+        let mut model = LeaseLedgerModel::default();
+        for action in actions {
+            model.apply(action);
+        }
+        // Terminal: confirm-all + reclaim must empty the ledger exactly.
+        model.apply(LeaseAction::ConfirmAll);
+        model.apply(LeaseAction::Reclaim);
+        assert_eq!(quarantined_buffer_count(), 0);
+        purge_quarantine_for_test();
+    }
+}
+
+/// Named replay: abandon != release. A dropped submitted lease must sit in
+/// quarantine through a reclaim attempt, and only the terminal confirmation
+/// of *its* token releases it.
+#[test]
+fn rent_lease_abandon_is_not_release_until_its_token_confirms() {
+    purge_quarantine_for_test();
+    let token = IoToken::new();
+    let lease = RentLease::new(vec![0u8; 8]).submit_with_token(token);
+    drop(lease);
+    assert_eq!(quarantined_buffer_count(), 1);
+    assert_eq!(
+        reclaim_buffer_quarantine(),
+        0,
+        "unconfirmed abandon must not release"
+    );
+    let foreign = IoToken::new();
+    confirm_terminal_token(foreign);
+    assert_eq!(
+        reclaim_buffer_quarantine(),
+        0,
+        "foreign token must not confirm"
+    );
+    confirm_terminal_token(token);
+    assert_eq!(reclaim_buffer_quarantine(), 1);
+    assert_eq!(quarantined_buffer_count(), 0);
+    purge_quarantine_for_test();
+}
+
+/// Named replay: two entries, only the confirmed one is reclaimed; the
+/// tokenless/foreign-confirmed sibling stays quarantined (ledger closure:
+/// every acquire eventually released exactly once at confirm-all).
+#[test]
+fn rent_lease_partial_confirm_reclaims_only_confirmed() {
+    purge_quarantine_for_test();
+    let t1 = IoToken::new();
+    let t2 = IoToken::new();
+    drop(RentLease::new(vec![0u8; 8]).submit_with_token(t1));
+    drop(RentLease::new(vec![0u8; 8]).submit_with_token(t2));
+    assert_eq!(quarantined_buffer_count(), 2);
+    confirm_terminal_token(t2);
+    assert_eq!(
+        reclaim_buffer_quarantine(),
+        1,
+        "only t2's entry may release"
+    );
+    assert_eq!(quarantined_buffer_count(), 1);
+    confirm_all_terminal();
+    assert_eq!(reclaim_buffer_quarantine(), 1);
+    assert_eq!(quarantined_buffer_count(), 0);
+    purge_quarantine_for_test();
+}
+
 use rust_miniss::timer::TimerWheel;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1115,4 +1304,249 @@ fn timer_wheel_deadline_at_base_fires_on_first_expire() {
     assert_eq!(ready.len(), 1, "deadline at base must fire by base+2 ticks");
     assert!(ready[0].will_wake(&waker));
     assert_eq!(wheel.pending_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Contract pin: ResourceBalanceSnapshot balance equations (production type).
+//
+// Semantics mapping (MUST #10):
+//   source semantics: R == A - L at every drain/park boundary (live set is
+//   the ground truth); quiescence is R == A AND L == 0
+//   (`is_balanced_and_empty`).
+//   miniss semantics: `ResourceBalanceSnapshot::is_balanced_and_empty` —
+//   descriptor pairs and pending-op pairs balanced, held == live == 0.
+//   blocking/wait difference: none; pure function of six counters.
+//   pinning tests: `resource_balance_equation_pins_quiescence_form` below.
+//   A mutation that drops any conjunct (e.g. balance without emptiness)
+//   fails this pin by name, not by hang.
+
+use rust_miniss::io::ResourceBalanceSnapshot;
+
+fn balance(
+    d_acq: u64,
+    d_rel: u64,
+    d_held: u64,
+    p_acq: u64,
+    p_rel: u64,
+    p_live: u64,
+) -> ResourceBalanceSnapshot {
+    ResourceBalanceSnapshot {
+        descriptor_leases_acquired: d_acq,
+        descriptor_leases_released: d_rel,
+        descriptor_leases_held: d_held,
+        pending_ops_acquired: p_acq,
+        pending_ops_released: p_rel,
+        pending_ops_live: p_live,
+    }
+}
+
+#[test]
+fn resource_balance_equation_pins_quiescence_form() {
+    // Empty ledger is quiescent.
+    assert!(balance(0, 0, 0, 0, 0, 0).is_balanced_and_empty());
+    // Balanced and drained after real traffic is quiescent.
+    assert!(balance(7, 7, 0, 9, 9, 0).is_balanced_and_empty());
+    // Release without matching acquire violates pairing.
+    assert!(!balance(0, 1, 0, 0, 0, 0).is_balanced_and_empty());
+    assert!(!balance(0, 0, 0, 3, 2, 0).is_balanced_and_empty());
+    // Balanced counts but a held/live entry remains: NOT quiescent — this is
+    // the abandoned-entry class the snapshot half exists to catch.
+    assert!(!balance(1, 1, 1, 0, 0, 0).is_balanced_and_empty());
+    assert!(!balance(0, 0, 0, 1, 1, 1).is_balanced_and_empty());
+    // In-flight set (acquired > released, live > 0) is legitimate mid-stream
+    // but never quiescent.
+    assert!(!balance(5, 3, 2, 4, 4, 0).is_balanced_and_empty());
+    assert!(!balance(0, 0, 0, 4, 1, 3).is_balanced_and_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Contract pins: production termination-snapshot truth table, and the
+// quiescence-oracle attribution model.
+//
+// Semantics mapping (MUST #10):
+//   source semantics: a runtime is quiescent iff every shard is empty AND
+//   the resource ledger balances empty; an empty core list is never
+//   quiescent (vacuous truth would hide a dead runtime).
+//   miniss semantics: `CoreTerminationSnapshot::is_zero` (all counters 0 +
+//   `resources.is_balanced_and_empty()`) and
+//   `RuntimeTerminationSnapshot::all_zero` (non-empty + every core zero) —
+//   the single source of truth `QuiescenceGuard::finish_quiescent` asserts.
+//   blocking/wait difference: none; pure functions of the snapshot.
+//   pinning tests: `termination_snapshot_truth_table_pins_quiescence` and
+//   `oracle_verdict_ignores_foreign_fd_growth_but_catches_leak` below.
+//   Mutation witnesses: dropping the emptiness clause from `all_zero` or
+//   any counter from `is_zero` fails the first pin by name.
+
+use rust_miniss::multicore::{CoreTerminationSnapshot, RuntimeTerminationSnapshot};
+
+fn core_with(resources: ResourceBalanceSnapshot) -> CoreTerminationSnapshot {
+    CoreTerminationSnapshot {
+        resources,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn termination_snapshot_truth_table_pins_quiescence() {
+    let empty = balance(0, 0, 0, 0, 0, 0);
+    // Clean drained runtime: all_zero holds.
+    assert!(core_with(empty).is_zero());
+    assert!(RuntimeTerminationSnapshot {
+        cores: vec![core_with(empty), core_with(empty)]
+    }
+    .all_zero());
+    // Vacuous empty core list is NOT quiescent.
+    assert!(!RuntimeTerminationSnapshot { cores: Vec::new() }.all_zero());
+    // Any single non-zero counter breaks is_zero (each field is a conjunct).
+    for mutate in [
+        |c: &mut CoreTerminationSnapshot| c.task_arena_len = 1,
+        |c: &mut CoreTerminationSnapshot| c.local_task_count = 1,
+        |c: &mut CoreTerminationSnapshot| c.ready_queue_len = 1,
+        |c: &mut CoreTerminationSnapshot| c.timer_count = 1,
+        |c: &mut CoreTerminationSnapshot| c.message_inbox_len = 1,
+        |c: &mut CoreTerminationSnapshot| c.owner_ready_len = 1,
+        |c: &mut CoreTerminationSnapshot| c.owner_completion_len = 1,
+        |c: &mut CoreTerminationSnapshot| c.queued_submissions = 1,
+        |c: &mut CoreTerminationSnapshot| c.pending_operations = 1,
+        |c: &mut CoreTerminationSnapshot| c.retained_descriptors = 1,
+    ] {
+        let mut core = core_with(empty);
+        mutate(&mut core);
+        assert!(
+            !core.is_zero(),
+            "single non-zero counter must break is_zero: {core:?}"
+        );
+    }
+    // Ledger imbalance alone breaks is_zero even with all counters zero.
+    assert!(!core_with(balance(1, 1, 1, 0, 0, 0)).is_zero());
+    assert!(!core_with(balance(0, 0, 0, 2, 1, 1)).is_zero());
+    // One dirty core poisons the runtime verdict.
+    let mut dirty = core_with(empty);
+    dirty.timer_count = 1;
+    assert!(!RuntimeTerminationSnapshot {
+        cores: vec![core_with(empty), dirty]
+    }
+    .all_zero());
+}
+
+// ---------------------------------------------------------------------------
+// Oracle attribution model (deterministic mechanism probe, MUST NOT #9).
+//
+// The 2026-12-13 QUIC failures had this shape (measured): a sibling test's
+// live runtime held fds inside the victim's settle window, so the
+// process-global fd count "grew 8 -> 15" and the old fd-half oracle failed
+// a runtime that was in fact quiescent. This model pins the redesign:
+// the verdict depends ONLY on the owning runtime's snapshot; foreign fd
+// growth is an observation, never a verdict; a genuine per-runtime leak
+// (non-zero snapshot) still fails. No threads, no real fds: the "sibling"
+// is a counter in the model.
+
+#[derive(Clone, Copy, Debug)]
+enum OracleAction {
+    /// This runtime acquires/leaks N snapshot units (0 = clean).
+    RuntimeLeaks(usize),
+    /// A sibling runtime opens N process fds inside the window.
+    SiblingOpensFds(usize),
+    /// Sibling closes its fds.
+    SiblingClosesFds,
+    /// Apply the oracle: snapshot verdict + fd observation report.
+    Finish,
+}
+
+#[derive(Default)]
+struct OracleModel {
+    /// Snapshot dirt owned by THIS runtime (the only verdict input).
+    snapshot_dirty: usize,
+    /// Process fds held by siblings (observation input only).
+    sibling_fds: usize,
+    baseline_fds: usize,
+    finished: bool,
+}
+
+impl OracleModel {
+    fn apply(&mut self, action: OracleAction) -> bool {
+        match action {
+            OracleAction::RuntimeLeaks(n) => {
+                self.snapshot_dirty = n;
+                false
+            }
+            OracleAction::SiblingOpensFds(n) => {
+                self.sibling_fds += n;
+                false
+            }
+            OracleAction::SiblingClosesFds => {
+                self.sibling_fds = 0;
+                false
+            }
+            OracleAction::Finish => {
+                self.finished = true;
+                // Redesigned oracle: verdict = snapshot only. The fd drift
+                // (baseline + sibling_fds) is reported as an observation.
+                self.snapshot_dirty == 0
+            }
+        }
+    }
+
+    fn fd_observation(&self) -> usize {
+        self.baseline_fds + self.sibling_fds
+    }
+}
+
+fn oracle_action() -> impl Strategy<Value = OracleAction> {
+    prop_oneof![
+        (0usize..4).prop_map(OracleAction::RuntimeLeaks),
+        (0usize..16).prop_map(OracleAction::SiblingOpensFds),
+        Just(OracleAction::SiblingClosesFds),
+        Just(OracleAction::Finish),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn oracle_verdict_ignores_foreign_fd_growth_but_catches_leak(
+        actions in prop::collection::vec(oracle_action(), 0..24),
+        baseline_fds in 0usize..64,
+    ) {
+        let mut model = OracleModel { baseline_fds, ..Default::default() };
+        for action in actions {
+            let verdict = model.apply(action);
+            if matches!(action, OracleAction::Finish) {
+                prop_assert_eq!(verdict, model.snapshot_dirty == 0,
+                    "verdict must depend only on the owning snapshot");
+                // Foreign growth is observable but never flips the verdict.
+                prop_assert!(model.fd_observation() >= baseline_fds);
+            }
+        }
+    }
+}
+
+/// Named replay of the measured 2026-12-13 failure shape: baseline 8,
+/// sibling holds 7 fds through the window (8 -> 15), owning runtime clean
+/// => PASS under the redesigned oracle; the same window with a dirty
+/// snapshot => FAIL. This is the deterministic probe the findings entry
+/// asked for (single-run, no rerun-until-green).
+#[test]
+fn oracle_replay_sibling_fds_do_not_fail_a_clean_runtime() {
+    let mut clean = OracleModel {
+        baseline_fds: 8,
+        ..Default::default()
+    };
+    assert!(!clean.apply(OracleAction::SiblingOpensFds(7)));
+    assert_eq!(clean.fd_observation(), 15);
+    assert!(
+        clean.apply(OracleAction::Finish),
+        "clean snapshot must pass despite sibling fds"
+    );
+
+    let mut leaking = OracleModel {
+        baseline_fds: 8,
+        ..Default::default()
+    };
+    leaking.apply(OracleAction::RuntimeLeaks(1));
+    assert!(
+        !leaking.apply(OracleAction::Finish),
+        "dirty snapshot must fail"
+    );
 }

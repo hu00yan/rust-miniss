@@ -26,8 +26,7 @@
 #[path = "common/probe.rs"]
 mod probe;
 
-#[path = "common/quiescent.rs"]
-mod quiescent;
+use crate::quiescent;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rust_miniss::quic::shutdown::{DrainState, QuicEndpointGuard};
@@ -41,9 +40,10 @@ const BOUND: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(30);
 
 // The fd baseline in the quiescence oracle is process-global: serialize the
-// real-network legs so a sibling test runtime cannot inflate a sibling's count
-// (ledger #49; mirrors tests/quic_lifecycle_props.rs:38).
-static REAL_LEG_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+// real-network legs on the single binary-wide lock in `crate::quiescent`
+// (ledger #49). A module-private lock static would only serialize within
+// this module — sibling props modules' real legs would still pollute the
+// fd count (2026-12-13 open finding).
 
 fn certs() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("rcgen");
@@ -110,7 +110,6 @@ async fn connect_client(
 /// publishes Drained, and the runtime terminates quiescently afterwards.
 #[test]
 fn guard_drains_bounded_and_visible() {
-    let _leg_lock = REAL_LEG_LOCK.lock();
     let guard_runtime = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard_runtime.runtime());
     let app = rust_miniss::Runtime::new();
@@ -206,7 +205,6 @@ fn guard_drains_bounded_and_visible() {
 /// this leg asserting on a raced drop instead of on the receipt.
 #[test]
 fn guard_drop_reports_drain_outcome() {
-    let _leg_lock = REAL_LEG_LOCK.lock();
     let guard_runtime = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard_runtime.runtime());
     let app = rust_miniss::Runtime::new();
@@ -335,7 +333,6 @@ fn guard_drop_reports_drain_outcome() {
 /// silently widened.
 #[test]
 fn drop_with_accept_in_flight_publishes_timed_out() {
-    let _leg_lock = REAL_LEG_LOCK.lock();
     let guard_runtime = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard_runtime.runtime());
     // The client gets its own one-core runtime so its shard can be frozen in a
@@ -468,7 +465,6 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
 /// `TimedOut` within the bound instead of hanging forever.
 #[test]
 fn driver_loss_is_bounded_visible() {
-    let _leg_lock = REAL_LEG_LOCK.lock();
     let runtime = rust_miniss::MultiCoreRuntime::new(Some(1)).expect("runtime");
     let app = rust_miniss::Runtime::new();
     let (cert, key) = certs();

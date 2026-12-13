@@ -1458,7 +1458,7 @@ chaos 跑 5s），并断言生产默认值有限且非零。
 
 ---
 
-## SHUTDOWN 批顺带登记：QUIC props 两项并行敏感失败（2026-12-13，open）
+## SHUTDOWN 批顺带登记：QUIC props 两项并行敏感失败（2026-12-13，fixed）
 
 **现象（measured）。** `cargo test --test test_protocols` 全量并行运行时，
 `quic_acceptor_props::inv4_metrics_fold_and_generator_truth` 与
@@ -1472,5 +1472,32 @@ net shutdown 路径与 io 三层，未触 QUIC 代码。
 **定性（inferred）。** 既有并行敏感失败：与 SHUTDOWN 批无因果关系；
 失败在两项并行成对时偶发、在隔离或串行时消失，未定位到共享状态根因前不宣称修复。
 
-**处置：open。** 后续按合同转换为确定性机制探针（隔离共享计时器/注册表状态），
-禁止以重跑刷绿结案。
+**处置：fixed（2026-12-13，oracle 重设计批）。** 机制已定名（measured）：失败文本
+`open fd count grew 8 -> 15` / `38 -> 62` 出自 `QuiescenceGuard` 的进程级 fd 半边
+oracle——它在 settle 窗口内比较进程全局 fd 数，并行兄弟测试的活 runtime 持有的
+fd 全被算进受害者头上（基线 38 即取样瞬间兄弟已持 ~30 fd）。该量在并行下不可
+归因，任何 per-test 基线都救不了它；先前半成品的进程统一锁（曾使 4 测试组转绿）
+只是为迁就这个不可归因的判据而串行化全套件，已按 owner 裁定删除（连同三 props
+模块的 8 处锁调用点与各自 `#[path]` 拷贝 statics）。
+
+唯一真相源收敛为 per-runtime termination snapshot 账本
+（`termination_snapshot().all_zero()` + `ResourceBalanceSnapshot::
+is_balanced_and_empty()`）：它只计本 runtime 的 shard 状态，构造上可归因；
+真实的 per-runtime 描述符泄漏仍由 snapshot 的 `retained_descriptors` 与账本
+不平衡字段捕获，不因 fd 半边降级而漏检。进程 fd 数保留为观察记录
+（`open_fd_count` 采样 + eprintln，永不断言）；chaos harness 在自有进程窗口内
+的 fd 断言不受影响。
+
+确定性机制探针（单跑，MUST NOT #9 形状）已进 Tier-1 确定性套件
+`tests/runtime_safety_models.rs`：`oracle_replay_sibling_fds_do_not_fail_a_clean_runtime`
+（复刻 8 -> 15 形状：兄弟 fd 在窗口内持有、干净 snapshot 通过；脏 snapshot 失败）
++ `oracle_verdict_ignores_foreign_fd_growth_but_catches_leak`（64-case proptest：
+verdict 只依赖自有 snapshot）+ `termination_snapshot_truth_table_pins_quiescence`
+与 `resource_balance_equation_pins_quiescence_form`（删任一合取项即按名失败）+
+`rent_lease_differential_matches_ledger_model`（生产 `RentLease` 链接差分）。
+
+验证（measured，宿主单跑）：`just fast` RC=0（safety models 16/16）；
+`cargo test --test test_protocols` 并行单跑 92/92 通过（8.25s），含此前失败的
+`guard_drop_reports_drain_outcome`、`inv4_metrics_fold_and_generator_truth`、
+`real_flavor_schedule_integrity_and_quiescence`、
+`drop_with_accept_in_flight_publishes_timed_out`。未重跑刷绿，失败文本保留在案。

@@ -29,8 +29,7 @@
 
 #[path = "common/quic_sim/mod.rs"]
 mod quic_sim;
-#[path = "common/quiescent.rs"]
-mod quiescent;
+use crate::quiescent;
 
 use proptest::prelude::*;
 use quic_sim::{SimFaultSchedule, SimNetwork};
@@ -40,11 +39,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::sync::Arc;
 use std::time::Duration;
 
-// The fd baseline in the quiescence oracle is process-global: serialize the
-// real-flavor legs so a sibling runtime cannot inflate a sibling's count
-// (the same test-serialisation helper pattern tests/metrics_aggregation.rs
-// uses — a parking_lot lock, not runtime state).
-static REAL_LEG_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+// The quiescence oracle is the owning runtime's termination snapshot only
+// (`crate::quiescent`); the process-global fd count was demoted to an
+// observation (2026-12-13 finding), so real legs need no serialization lock.
 
 // ─── Schedule generator (methodology §4.1) ─────────────────────────────
 
@@ -592,7 +589,6 @@ fn real_client_config(cert: &CertificateDer<'static>) -> quinn::ClientConfig {
 /// loopback. INV-3 is checked here; INV-1/INV-5/INV-6 by the quiescence
 /// guard and the bounded repeated shutdown at the end.
 fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
-    let _leg_lock = REAL_LEG_LOCK.lock();
     let guard = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard.runtime());
     let app = rust_miniss::Runtime::new();

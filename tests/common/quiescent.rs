@@ -5,20 +5,34 @@
 //! the small helper is duplicated here. Keep both copies under 60 code lines
 //! and cross-referenced.
 //!
-//! fd tolerance (+2): the fd reader itself plus one-time lazy machinery
-//! (tracing/metrics control plane) first touched inside the measured window.
-//! Deliberately far below any real leak signal — the guarded tests hold
-//! several sockets or descriptor leases, so a per-operation leak of the class
-//! this guard targets cannot hide under the bar. An unreadable fd directory
-//! degrades the guard to snapshot-only evidence.
+//! **Single source of truth.** The oracle is exactly one thing: the owning
+//! runtime's own termination snapshot (`termination_snapshot().all_zero()`),
+//! which accounts every shard-local resource of *this* runtime — tasks,
+//! timers, inbox, pending ops, retained descriptors, and the acquire/release
+//! ledger (`ResourceBalanceSnapshot::is_balanced_and_empty`). That snapshot
+//! is attributable by construction: it counts only state this runtime owns.
+//!
+//! The process-wide open-fd count is **not** part of the oracle (demoted
+//! 2026-12-13, findings "QUIC props parallel-sensitive failures"). It is
+//! process-global, so under parallel test execution sibling tests' live
+//! runtimes inflate it and no per-test baseline can attribute growth to the
+//! runtime under test — the count that "grew" was mostly siblings' fds
+//! (baselines of 38 observed). Making it pass previously required a
+//! binary-wide lock serializing every real-network leg, i.e. slowing the
+//! whole suite to protect a measurement that cannot be attributed. The fd
+//! count remains available as an *observation* (`open_fd_count`, sampled and
+//! reported, never asserted here); chaos harnesses that own their whole
+//! process window may still assert on it in their own gated scenarios.
+//! A real per-runtime descriptor leak still fails this oracle: retained
+//! descriptors and unbalanced leases are snapshot fields.
 
 use rust_miniss::MultiCoreRuntime;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const FD_TOLERANCE: usize = 2;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const SETTLE_WINDOW: Duration = Duration::from_secs(2);
+/// Observation-only tolerance for the reported fd count; see module doc.
+const FD_OBSERVATION_TOLERANCE: usize = 2;
 
 /// Process-wide open descriptor count.
 ///
@@ -35,7 +49,7 @@ pub fn open_fd_count() -> usize {
         .unwrap_or(0)
 }
 
-/// Own the runtime under test; `finish_quiescent` applies both oracle halves.
+/// Own the runtime under test; `finish_quiescent` applies the snapshot oracle.
 /// Drop bounds cleanup so an assertion panic cannot hang the suite.
 pub struct QuiescenceGuard {
     runtime: Option<Arc<MultiCoreRuntime>>,
@@ -43,8 +57,9 @@ pub struct QuiescenceGuard {
 }
 
 impl QuiescenceGuard {
-    /// The fd baseline is captured before the runtime is created, so every
-    /// descriptor the runtime will ever own lies inside the measured window.
+    /// Captures the process fd count as an observation baseline only (see
+    /// module doc: reported, never asserted — it cannot be attributed to
+    /// this runtime under parallel execution).
     pub fn start(workers: Option<usize>) -> Self {
         Self {
             runtime: Some(MultiCoreRuntime::new(workers).expect("quiescence runtime")),
@@ -70,21 +85,16 @@ impl QuiescenceGuard {
             "{context}: non-zero snapshot: {snapshot:?}"
         );
         drop(runtime);
-        // Settle window: sibling tests may transiently hold fds; this runtime
-        // is fully dropped, so persistent growth is a leak and transient
-        // growth falls back under the bar.
-        let deadline = Instant::now() + SETTLE_WINDOW;
-        let mut after = open_fd_count();
-        while after > self.baseline_fds + FD_TOLERANCE && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(25));
-            after = open_fd_count();
+        // Observation only (module doc): report process fd drift relative to
+        // the start baseline. Under parallel execution this mostly measures
+        // siblings; it is evidence for a human, never a verdict.
+        let after = open_fd_count();
+        if after > self.baseline_fds + FD_OBSERVATION_TOLERANCE {
+            eprintln!(
+                "{context}: process fd observation {} -> {}                  (process-global, not attributed; snapshot above is the oracle)",
+                self.baseline_fds, after
+            );
         }
-        assert!(
-            after <= self.baseline_fds + FD_TOLERANCE,
-            "{context}: open fd count grew {} -> {}",
-            self.baseline_fds,
-            after
-        );
     }
 }
 

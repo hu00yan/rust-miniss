@@ -9,8 +9,7 @@
 
 #[path = "common/quic_sim/mod.rs"]
 mod quic_sim;
-#[path = "common/quiescent.rs"]
-mod quiescent;
+use crate::quiescent;
 
 use quic_sim::{SimFaultSchedule, SimNetwork};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -26,16 +25,16 @@ const KEEP_ALIVE: Duration = Duration::from_millis(400);
 const REAP_IDLE: Duration = Duration::from_millis(1200);
 const SCENARIO_BOUND: Duration = Duration::from_secs(60);
 
-// The fd baseline in the quiescence oracle is process-global: serialize the
-// real-network legs so a sibling test runtime cannot inflate a sibling's count
-// (ledger #49; mirrors tests/quic_lifecycle_props.rs:38).
-static REAL_LEG_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+// The quiescence oracle is the owning runtime's termination snapshot only
+// (`crate::quiescent`); the process-global fd count was demoted to an
+// observation (2026-12-13 finding), so real legs need no serialization lock.
 
 struct PublishMinGuard;
 
 fn set_publish_min_ms(ms: &str) -> PublishMinGuard {
-    // SAFETY: tests serialize on REAL_LEG_LOCK; set_var is safe here
-    // because no other thread reads this variable concurrently.
+    // SAFETY: `metrics_publish_min_interval` is read once at runtime startup;
+    // this test sets the variable before creating its runtime and no other
+    // test in this binary reads it (checked by grep, 2026-12-13).
     unsafe {
         std::env::set_var("MINISS_METRICS_PUBLISH_MIN_MS", ms);
     }
@@ -44,7 +43,7 @@ fn set_publish_min_ms(ms: &str) -> PublishMinGuard {
 
 impl Drop for PublishMinGuard {
     fn drop(&mut self) {
-        // SAFETY: serialized under REAL_LEG_LOCK.
+        // SAFETY: see `set_publish_min_ms` — this binary's only env writer.
         unsafe {
             std::env::remove_var("MINISS_METRICS_PUBLISH_MIN_MS");
         }
@@ -515,7 +514,6 @@ fn inv2_idle_timeout_reclaims_slot_sim() {
 /// adapter, with the quiescence oracle on top.
 #[test]
 fn inv2_cap_enforced_and_accounted_real() {
-    let _leg_lock = REAL_LEG_LOCK.lock();
     let guard = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard.runtime());
     let app = rust_miniss::Runtime::new();
@@ -647,7 +645,6 @@ fn inv2_cap_enforced_and_accounted_real() {
 /// connection driver of that endpoint to one shard.
 #[test]
 fn inv4_metrics_fold_and_generator_truth() {
-    let _leg_lock = REAL_LEG_LOCK.lock();
     let _publish_guard = set_publish_min_ms("0");
     let guard = quiescent::QuiescenceGuard::start(Some(2));
     let runtime = Arc::clone(guard.runtime());
@@ -987,7 +984,6 @@ fn inv7_profile_bounds_sim() {
 /// kernel reports doubled SO_SNDBUF values, macOS the requested ones).
 #[test]
 fn socket_buffers_are_configurable() {
-    let _leg_lock = REAL_LEG_LOCK.lock();
     use rust_miniss::quic::profile::QuicSocketBuffers;
     use std::os::fd::AsRawFd;
 
