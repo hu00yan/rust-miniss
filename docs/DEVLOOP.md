@@ -306,3 +306,43 @@ model with no caller (see the `DECISION_LOG` EPOLL_CTL row).
 (`Op::SendZc` probe-gated; `Op::RecvMultishot` flag-on-RECV with the
 provided-buffer ring) — the backlog bullets were stale and are
 corrected. No new code this batch.
+
+## 2026-12-13 (formal models batch + VM bench baseline, measured)
+
+Formalization landed in two test-only batches (Tier discipline kept):
+
+- **Tier-1 deterministic simulation** (`tests/runtime_safety_models.rs`,
+  commit 48697d2): production `TimerWheel` vs a virtual-time oracle over
+  100ms-tick midpoints. Observables pinned: fired-waker event counts
+  (marks are reusable identities — multiset, not set), cancel results,
+  `pending_count`. Internal tick/slot/round layout deliberately
+  unpinned. Named replays: stale-generation cancel never kills the
+  replacement (1-slot wheel), tick-0 deadline. Mutation proof:
+  ceil→floor in `instant_to_tick_ceil` turned the wheel tests red
+  (exit 101); revert restored green. Three model bugs (anchor ordering,
+  eligible-tick offset, mark-reuse counting) were found by single-run
+  probes and fixed in the model — the wheel was never wrong.
+- **Tier-3 exhaustive model** (`tests/stateright_models.rs`, commit
+  9b02d1f): `Timeout<F>` poll precedence over all environment outcomes.
+  Designed: inner-first poll (tie → completion, matching `src/timer/
+  timeout.rs` and tokio), timeout drops the inner. Mutations caught by
+  name: sleep-first → `T1-inner-wins-tie`; forgotten inner →
+  `T2-timeout-releases-inner`. Full target 11/11.
+
+Performance (VM same-host, instrument honesty):
+
+- Baseline generated IN the VM at 9b02d1f (`bench_http.sh`, 1 core,
+  32 conn, 5s, unbound affinity): **306,980 req/s**, p50 75µs,
+  p99 204µs, 0 socket/http errors (measured).
+- Immediate same-commit rerun: **262,105 req/s**, p50 83µs,
+  **p99 16.0ms** — `compare_http_baseline.pl` verdict `passed:false`
+  (throughput ratio 0.854, p99 ratio 78.4×) (measured).
+- Disposition per contract: NO rerun-until-green. The two runs bracket
+  VM jitter; p99 in this environment is not a stable regression signal
+  at the ±10% gate threshold (consistent with the ±40%-class instrument
+  note). The verdict chain itself works mechanically (it caught and
+  reported the drift with exit 1). What this does NOT establish: any
+  cross-runtime or cross-host performance claim. Same-host metal A/B
+  remains the only path to a ±5% claim.
+- No bench servers left running (verified `pgrep http_echo` clean);
+  `.scratch/` artifacts are gitignored task-owned temp output.
