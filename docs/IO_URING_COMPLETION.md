@@ -51,6 +51,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_SYMLINKAT` | `fs::sym_link_at` (target bytes stored verbatim) | io_uring `IORING_OP_SYMLINKAT` (builder order is fd-first, unlike `symlinkat(2)`); epoll thread pool `symlinkat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at` |
 | `IORING_OP_OPENAT` | `AsyncFile::open_at(path, flags)` with `OPEN_*` words; `O_NONBLOCK` force-added; create mode `OPEN_MODE_DEFAULT` (0o666, umask applies); new descriptor born in the completion and wrapped directly | io_uring `IORING_OP_OPENAT` (path owned by the slab pending op); epoll thread pool `openat(2)`; macOS `Unsupported` | `test_async_file_open_at_round_trips`, `test_async_file_open_at_matches_reference_model` |
 | `IORING_OP_SHUTDOWN` | `TcpStream::shutdown_read`/`shutdown_write`/`shutdown_both` (private `run_shutdown` + `Op::Shutdown{fd, how}`); `poll_close` parks on the same op instead of an inline `libc::shutdown`, falling back to inline only when submit is refused admission. No inherent `shutdown(how)` — it would shadow `AsyncWriteExt::shutdown`. | io_uring `IORING_OP_SHUTDOWN` (`how` in `sqe.len`, `Fd`/`Fixed` both constructible); epoll thread pool `shutdown(2)`; macOS via mio too (shutdown exists on all Unix) | `native_tcp_stream_shutdown_write_sends_eof_but_stays_readable`, `native_tcp_stream_shutdown_read_reports_eof`, `native_tcp_stream_shutdown_both_closes_both_directions` |
+| `IORING_OP_SOCKET` + `IORING_OP_BIND` + `IORING_OP_LISTEN` (staged) | `AsyncTcpListener::bind_async` / `bind_reuse_port_async` (one fd-less `Op::SocketBindListener`; descriptor born in the completion). `SOCK_NONBLOCK` forced at socket creation; sockopt configuration between the Socket and Bind stages mirrors `bind_tcp_listener` (same order, same buffer sizes). The three kernel stages share one slab slot: non-terminal CQEs push the next SQE under the same packed identity, the terminal CQE delivers exactly one completion; any mid-stage failure closes the half-built descriptor (no leak path). | io_uring three staged SQEs (`how`-style fields verified in io-uring 0.7.15: `Socket` takes domain/type/protocol with result = new fd; `Bind`/`Listen` are `UseFixed`); epoll thread pool `socket2` build mirroring `bind_tcp_listener`; macOS via mio too (socket/bind/listen are universal Unix) | `native_tcp_listener_bind_async_serves_echo` |
 
 `SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
 
@@ -73,8 +74,10 @@ flaky timing symptom.
 - **P1 path operations:** `OPENAT2` (needs a `libc::open_how` owner in
   `PendingOp` and a flags-plus-how API; `OPENAT` covers the common
   cases with flag words today).
-- **P2 syscalls:** `EPOLL_CTL`, `SPLICE`, `TEE`, `WAITID`, `FUTEX_WAIT/WAKE/WAITV`,
-  `SOCKET`, `BIND`, `LISTEN` (accept-listener construction is sync today).
+- **P2 syscalls:** `EPOLL_CTL`, `SPLICE`, `TEE`, `WAITID`, `FUTEX_WAIT/WAKE/WAITV`.
+  Listener construction: sync `bind`/`bind_reuse_port` remain; the async
+  form is `bind_async`/`bind_reuse_port_async` (staged `SOCKET`+`BIND`+
+  `LISTEN` above).
 - **P2 kernel timeouts:** `TIMEOUT`, `TIMEOUT_REMOVE`, `LINK_TIMEOUT` —
   evaluate against the timer wheel before adding; linked timeouts only
   earn their place if they retire scheduler work measurably.

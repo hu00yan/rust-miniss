@@ -142,6 +142,14 @@ fn write_sockaddr(addr: &std::net::SocketAddr, storage: &mut sockaddr_storage) -
 /// Not `Clone`: several variants hold raw pointers into sibling heap allocations
 /// (boxed `iovec` arrays, `msghdr`, `sockaddr_storage`). Cloning would duplicate
 /// those pointers without duplicating pointees and would be unsound.
+/// In-flight stage of a staged `PendingOp::SocketBindListener`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketBindStage {
+    Socket,
+    Bind,
+    Listen,
+}
+
 enum PendingOp {
     Read {
         op: Op,
@@ -239,6 +247,23 @@ enum PendingOp {
     #[allow(dead_code)]
     OpenAt {
         path: std::ffi::CString,
+    },
+    /// Staged listener construction (`Op::SocketBindListener`): the
+    /// slab slot survives all three kernel stages (Socket CQE -> Bind
+    /// CQE -> Listen CQE); `stage` names the SQE currently in flight.
+    /// The sockaddr storage rides the pending op so the `Bind` SQE's
+    /// pointer stays valid across the stage boundary. The new
+    /// descriptor number is held as a raw fd in the pending op until
+    /// the terminal CQE hands it to `CompletionKind::SocketBindListener`
+    /// (single owner moves there); on any failure the handler closes
+    /// it before delivering the error.
+    SocketBindListener {
+        stage: SocketBindStage,
+        storage: Box<libc::sockaddr_storage>,
+        addr_len: libc::socklen_t,
+        backlog: i32,
+        reuse_port: bool,
+        fd: i32,
     },
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
@@ -1100,7 +1125,8 @@ impl UringBackend {
             | Op::RenameAt { .. }
             | Op::LinkAt { .. }
             | Op::SymlinkAt { .. }
-            | Op::OpenAt { .. } => None,
+            | Op::OpenAt { .. }
+            | Op::SocketBindListener { .. } => None,
         }
     }
 
@@ -1554,6 +1580,255 @@ impl UringBackend {
     /// - If the transmission fails immediately or falls back to a single CQE (without MORE),
     ///   the first CQE is terminal.
     ///
+    /// Advance one stage of a staged `PendingOp::SocketBindListener`.
+    ///
+    /// Returns `Some(is_terminal)` if the slot holds that pending op,
+    /// `None` otherwise. Non-terminal CQEs push the next stage's SQE
+    /// onto the submission ring under the *same* packed slot identity
+    /// (the slab slot and its token survive all three stages); the
+    /// terminal CQE removes the slot and delivers exactly one
+    /// completion. On any failure after the Socket stage, the handler
+    /// closes the half-built descriptor before delivering the error
+    /// (no leak path). Sockopt configuration mirroring
+    /// `bind_tcp_listener` (`SO_REUSEADDR`, buffer sizes,
+    /// `SO_REUSEPORT` when requested) runs synchronously between the
+    /// Socket and Bind stages on this shard thread: these are
+    /// nonblocking metadata calls on a not-yet-bound descriptor, the
+    /// same posture as the synchronous fast path in `bind_tcp_listener`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must be the owning thread, `idx` must be a live slab slot
+    /// whose generation matches the CQE, and the CQE must not have been
+    /// consumed elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn handle_socket_bind_listener_cqe(
+        &self,
+        pending_ops: &mut Slab<PendingOp>,
+        slot_meta: &mut [SlotMeta],
+        idx: usize,
+        token: IoToken,
+        result: i32,
+        deliver: &mut dyn FnMut(IoToken, Result<CompletionKind, IoError>),
+    ) -> Option<bool> {
+        if !matches!(
+            pending_ops.get(idx),
+            Some(PendingOp::SocketBindListener { .. })
+        ) {
+            return None;
+        }
+        let (stage, fd) = match pending_ops.get(idx) {
+            Some(PendingOp::SocketBindListener { stage, fd, .. }) => (*stage, *fd),
+            _ => unreachable!(),
+        };
+
+        // Local teardown shared by every terminal arm: remove the slot,
+        // release the (empty) lease slot, clear the token identity.
+        macro_rules! finish_terminal {
+            () => {{
+                let pending = pending_ops.try_remove(idx);
+                self.ledger.op_released();
+                self.release_descriptor_lease(idx);
+                let discarded = slot_meta.get(idx).is_some_and(|m| m.discard_queued_results);
+                if let Some(meta) = slot_meta.get_mut(idx) {
+                    meta.token_id = 0;
+                    meta.discard_queued_results = false;
+                }
+                (pending, discarded)
+            }};
+        }
+
+        match stage {
+            SocketBindStage::Socket => {
+                if result < 0 {
+                    let (_pending, discarded) = finish_terminal!();
+                    if !discarded {
+                        deliver(
+                            token,
+                            Err(IoError::Io(io::Error::from_raw_os_error(-result))),
+                        );
+                    }
+                    return Some(true);
+                }
+                let new_fd = result;
+                // Sockopt configuration between stages (see doc above).
+                // SAFETY: new_fd is the brand-new nonblocking socket the
+                // kernel just returned; this shard thread owns it until
+                // the terminal CQE hands it to `OwnedFd`.
+                let reuse_port = match pending_ops.get(idx) {
+                    Some(PendingOp::SocketBindListener { reuse_port, .. }) => *reuse_port,
+                    _ => unreachable!(),
+                };
+                // SAFETY: new_fd is the brand-new nonblocking socket the
+                // kernel just returned; this shard thread owns it until
+                // the terminal CQE hands it to `OwnedFd`. The optval
+                // pointers name stack values that outlive each call.
+                unsafe {
+                    let reuse: libc::c_int = 1;
+                    libc::setsockopt(
+                        new_fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEADDR,
+                        &reuse as *const libc::c_int as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as u32,
+                    );
+                    if reuse_port {
+                        libc::setsockopt(
+                            new_fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_REUSEPORT,
+                            &reuse as *const libc::c_int as *const libc::c_void,
+                            std::mem::size_of::<libc::c_int>() as u32,
+                        );
+                    }
+                    let size: libc::c_int = (256 * 1024) as libc::c_int;
+                    libc::setsockopt(
+                        new_fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        &size as *const libc::c_int as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as u32,
+                    );
+                    libc::setsockopt(
+                        new_fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUF,
+                        &size as *const libc::c_int as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as u32,
+                    );
+                }
+                if let Some(PendingOp::SocketBindListener { fd: slot_fd, .. }) =
+                    pending_ops.get_mut(idx)
+                {
+                    *slot_fd = new_fd;
+                }
+                // Push the Bind SQE under the same packed identity.
+                let (storage_ptr, addr_len) = match pending_ops.get(idx) {
+                    Some(PendingOp::SocketBindListener {
+                        storage, addr_len, ..
+                    }) => (
+                        &**storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+                        *addr_len,
+                    ),
+                    _ => unreachable!(),
+                };
+                // SAFETY: the storage box rides the pending op and stays
+                // alive until the terminal CQE removes the slot; the
+                // submission queue copies the SQE by value at push.
+                let entry = opcode::Bind::new(types::Fd(new_fd), storage_ptr, addr_len).build();
+                let generation = slot_meta[idx].generation;
+                let entry = entry.user_data(Self::pack_slot(idx, generation));
+                // SAFETY: this drain runs on the owning shard; the ring
+                // is owned by this thread.
+                let ring = unsafe { &mut *self.ring.get() };
+                // SAFETY: entry lives until push copies it into the SQ.
+                if unsafe { ring.submission().push(&entry) }.is_err() {
+                    // SQ full: the half-built descriptor must not leak.
+                    // SAFETY: new_fd is owned by this slot alone.
+                    unsafe { libc::close(new_fd) };
+                    let (_pending, discarded) = finish_terminal!();
+                    if !discarded {
+                        deliver(
+                            token,
+                            Err(IoError::Io(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "io_uring submission queue is full",
+                            ))),
+                        );
+                    }
+                    return Some(true);
+                }
+                let pending_sqes = self.pending_sqes.get() + 1;
+                self.pending_sqes.set(pending_sqes);
+                if let Some(PendingOp::SocketBindListener { stage, .. }) = pending_ops.get_mut(idx)
+                {
+                    *stage = SocketBindStage::Bind;
+                }
+                if pending_sqes >= self.flush_high_watermark {
+                    self.flush_logged();
+                }
+                Some(false)
+            }
+            SocketBindStage::Bind => {
+                if result < 0 {
+                    let (_pending, discarded) = finish_terminal!();
+                    // Close the half-built descriptor (see doc above).
+                    // SAFETY: only this slot owns fd.
+                    unsafe { libc::close(fd) };
+                    if !discarded {
+                        deliver(
+                            token,
+                            Err(IoError::Io(io::Error::from_raw_os_error(-result))),
+                        );
+                    }
+                    return Some(true);
+                }
+                let backlog = match pending_ops.get(idx) {
+                    Some(PendingOp::SocketBindListener { backlog, .. }) => *backlog,
+                    _ => unreachable!(),
+                };
+                let entry = opcode::Listen::new(types::Fd(fd), backlog).build();
+                let generation = slot_meta[idx].generation;
+                let entry = entry.user_data(Self::pack_slot(idx, generation));
+                // SAFETY: owner thread; ring owned by this thread.
+                let ring = unsafe { &mut *self.ring.get() };
+                // SAFETY: entry lives until push copies it.
+                if unsafe { ring.submission().push(&entry) }.is_err() {
+                    // SAFETY: only this slot owns fd.
+                    unsafe { libc::close(fd) };
+                    let (_pending, discarded) = finish_terminal!();
+                    if !discarded {
+                        deliver(
+                            token,
+                            Err(IoError::Io(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "io_uring submission queue is full",
+                            ))),
+                        );
+                    }
+                    return Some(true);
+                }
+                let pending_sqes = self.pending_sqes.get() + 1;
+                self.pending_sqes.set(pending_sqes);
+                if let Some(PendingOp::SocketBindListener { stage, .. }) = pending_ops.get_mut(idx)
+                {
+                    *stage = SocketBindStage::Listen;
+                }
+                if pending_sqes >= self.flush_high_watermark {
+                    self.flush_logged();
+                }
+                Some(false)
+            }
+            SocketBindStage::Listen => {
+                let (pending, discarded) = finish_terminal!();
+                let _ = pending;
+                if result < 0 {
+                    // Close the would-be listener before delivering.
+                    // SAFETY: only this slot owns fd.
+                    unsafe { libc::close(fd) };
+                    if !discarded {
+                        deliver(
+                            token,
+                            Err(IoError::Io(io::Error::from_raw_os_error(-result))),
+                        );
+                    }
+                } else if !discarded {
+                    use std::os::fd::FromRawFd;
+                    // SAFETY: fd is the listener this slot built; the
+                    // single ownership moves into this OwnedFd.
+                    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+                    deliver(token, Ok(CompletionKind::SocketBindListener { fd: owned }));
+                } else {
+                    // Discarded (future abandoned): close so the
+                    // half-built listener does not leak.
+                    // SAFETY: only this slot owns fd.
+                    unsafe { libc::close(fd) };
+                }
+                Some(true)
+            }
+        }
+    }
+
     /// Returns `Some(is_terminal)` if the slot holds `PendingOp::SendZc`, or `None` if it is another operation.
     ///
     /// # Safety
@@ -2160,6 +2435,50 @@ impl UringBackend {
                     if is_terminal {
                         // If the operation was abandoned/cancelled while in-flight,
                         // consume the discarded marker and recycle the slot.
+                        // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                        unsafe {
+                            let _ = io_state.take_discarded(token);
+                        }
+                    }
+                    processed += 1;
+                    if processed >= self.drain_batch_size.min(batch_limit) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Staged listener construction: three kernel stages share
+            // one slab slot; the handler advances the stage machine or
+            // delivers the single terminal completion.
+            {
+                let mut deliver =
+                    |token: IoToken, completion_result: Result<CompletionKind, IoError>| {
+                        // SAFETY: caller runs on shard-owning thread with exclusive access to io_state.
+                        if let Some(task_id) = unsafe { io_state.take_pending_task(token) } {
+                            io_state.push_owner_completion(task_id, token, completion_result);
+                            let _ = io_state.take_waker(token);
+                        } else if let Some(waker) = unsafe {
+                            // SAFETY: caller runs on shard-owning thread with exclusive access to io_state.
+                            io_state.insert_completed_and_take_waker(token, completion_result)
+                        } {
+                            wakeups += 1;
+                            waker.wake();
+                        }
+                    };
+                // SAFETY: caller runs on the owning thread with a live slot whose generation was verified
+                // above and a CQE no other path consumed; `handle_socket_bind_listener_cqe` documents the rest.
+                if let Some(is_terminal) = unsafe {
+                    self.handle_socket_bind_listener_cqe(
+                        pending_ops,
+                        slot_meta,
+                        idx,
+                        token,
+                        result,
+                        &mut deliver,
+                    )
+                } {
+                    if is_terminal {
                         // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
                         unsafe {
                             let _ = io_state.take_discarded(token);
@@ -2920,6 +3239,40 @@ impl UringBackend {
                         .build();
                     (entry, PendingOp::OpenAt { path: owned })
                 }
+                Op::SocketBindListener {
+                    addr,
+                    backlog,
+                    reuse_port,
+                } => {
+                    // Stage 1 of 3: create the socket. The CQE result is
+                    // the new descriptor number; the later stages ride
+                    // this same slab slot (see
+                    // `handle_socket_bind_listener_cqe`). SOCK_NONBLOCK
+                    // is forced here because every socket this runtime
+                    // hands out is nonblocking.
+                    let domain = if addr.is_ipv4() {
+                        libc::AF_INET
+                    } else {
+                        libc::AF_INET6
+                    };
+                    let entry = opcode::Socket::new(
+                        domain,
+                        libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        libc::IPPROTO_TCP,
+                    )
+                    .build();
+                    (
+                        entry,
+                        PendingOp::SocketBindListener {
+                            stage: SocketBindStage::Socket,
+                            storage: Box::new(crate::net::socket_addr_to_storage(&addr)),
+                            addr_len: crate::net::socket_addr_len(&addr),
+                            backlog,
+                            reuse_port,
+                            fd: -1,
+                        },
+                    )
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -3546,6 +3899,39 @@ unsafe fn reconstruct_completion(
                 Ok(CompletionKind::Nop)
             }
         }
+        // SocketBindListener completions are normally consumed earlier
+        // in the drain loop by `handle_socket_bind_listener_cqe`
+        // (three-stage advance). This arm satisfies exhaustive pattern
+        // matching: if it is ever reached, the stage machine has
+        // already advanced past Socket (the raw fd rides the pending
+        // op), so a terminal-style answer is only coherent at the
+        // Listen stage; close the half-built descriptor on failure
+        // and hand it over on success.
+        PendingOp::SocketBindListener { stage, fd, .. } => {
+            if result < 0 {
+                if fd >= 0 {
+                    // SAFETY: only this pending op owns fd.
+                    unsafe { libc::close(fd) };
+                }
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else if stage == SocketBindStage::Listen {
+                use std::os::fd::{FromRawFd, OwnedFd};
+                // SAFETY: fd is the listener this slot built; single
+                // ownership moves into this OwnedFd.
+                Ok(CompletionKind::SocketBindListener {
+                    fd: unsafe { OwnedFd::from_raw_fd(fd) },
+                })
+            } else {
+                if fd >= 0 {
+                    // SAFETY: only this pending op owns fd.
+                    unsafe { libc::close(fd) };
+                }
+                Err(IoError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SocketBindListener reached decoder before Listen stage",
+                )))
+            }
+        }
     }
 }
 
@@ -4009,6 +4395,50 @@ impl IoProvider for UringBackend {
                         // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
                         crate::cpu::try_with_io_state(|io_state| unsafe {
                             let _ = io_state.take_discarded(token);
+                        });
+                    }
+                    processed += 1;
+                    if processed >= self.drain_batch_size {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Staged listener construction: three kernel stages share
+            // one slab slot; the handler advances the stage machine or
+            // delivers the single terminal completion.
+            {
+                let mut deliver =
+                    |token: IoToken, completion_result: Result<CompletionKind, IoError>| {
+                        completed_ops.push((token, completion_result));
+                        crate::cpu::try_with_io_state(|io_state| {
+                            // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                            unsafe {
+                                if let Some(waker) = io_state.take_waker(token) {
+                                    waker.wake();
+                                }
+                            }
+                        });
+                    };
+                // SAFETY: caller runs on the owning thread with a live slot whose generation was verified
+                // above and a CQE no other path consumed; `handle_socket_bind_listener_cqe` documents the rest.
+                if let Some(is_terminal) = unsafe {
+                    self.handle_socket_bind_listener_cqe(
+                        pending_ops,
+                        slot_meta,
+                        idx,
+                        token,
+                        result,
+                        &mut deliver,
+                    )
+                } {
+                    if is_terminal {
+                        crate::cpu::try_with_io_state(|io_state| {
+                            // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
+                            unsafe {
+                                let _ = io_state.take_discarded(token);
+                            }
                         });
                     }
                     processed += 1;

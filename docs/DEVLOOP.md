@@ -248,3 +248,8 @@ Async open reuses the owned-path shape; the completion carrying `OwnedFd` needs 
 ## 2026-12-13 (shutdown batch, measured)
 
 The uring submit match binds by value, so `target(*fd).shutdown(*how)` is `E0614`; the fix is `target(fd).shutdown(how)` (earlier batches wrote the same arm as a reference match). `SHUT_RD` is a platform split the host could mask: macOS discards buffered bytes on `shutdown(SHUT_RD)` while Linux keeps them readable until drained, so the portable pin asserts EOF-within-bound and gates the buffered assertion to Linux. QUIC parallel-run failures during this batch were isolated by baseline comparison plus serial/isolation runs and registered in `runtime-safety-findings.md` as a pre-existing parallel-sensitive finding rather than chased with reruns.
+
+
+## 2026-12-13 (socket/bind/listen batch, measured)
+
+The first multi-stage op in this codebase: three kernel stages on one slab slot. The drain intercept follows the `handle_send_zc_cqe` shape in both drain paths; non-terminal CQEs push the next SQE under the same packed identity and the terminal CQE delivers once. The VM caught the one arm the host cannot see: `decode_completion` also needs the variant (exhaustive match), even though the staged handler consumes every CQE first — the arm closes the half-built descriptor on failure so the unreachable path is still leak-free. Mio needed its usual four fd-less stations rechecked (submit lease gate, cancel op_fd, drain op_fd, `AsRawFd` panic arm); the drain station's list had only ever carried `Nop | Madvise`, so this batch extended it to the full fd-less family.

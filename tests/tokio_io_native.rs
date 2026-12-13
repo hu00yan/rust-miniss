@@ -503,3 +503,57 @@ fn native_spawn_local_rejects_a_non_worker_thread() {
     );
     runtime.shutdown().expect("shutdown");
 }
+
+#[test]
+fn native_tcp_listener_bind_async_serves_echo() {
+    let runtime = MultiCoreRuntime::new(Some(1)).expect("runtime");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = runtime.clone();
+    runtime
+        .start_on(0, move || async move {
+            // Async bind on the worker shard: socket+bind+listen as one
+            // backend op (Op::SocketBindListener), descriptor born in the
+            // completion and wrapped directly.
+            let mut listener = timer::timeout(BOUND, AsyncTcpListener::bind_async(loopback()))
+                .await
+                .expect("bind_async path must complete within the bound")
+                .expect("bind_async must succeed");
+            let addr = listener.local_addr().expect("listener local_addr");
+            let peer_handle = handle.clone();
+            peer_handle
+                .spawn_local(async move {
+                    // Give the kernel a moment is NOT used: connect's
+                    // completion is bounded by the same timer below.
+                    let mut peer = timer::timeout(BOUND, AsyncTcpStream::connect(addr))
+                        .await
+                        .expect("connect must complete within the bound")
+                        .expect("connect must succeed");
+                    peer.write_all(b"ping").await.expect("peer write");
+                    peer.flush().await.expect("peer flush");
+                    let mut buf = [0u8; 4];
+                    let n = timer::timeout(BOUND, peer.read(&mut buf))
+                        .await
+                        .expect("peer read must complete within the bound")
+                        .expect("peer read must succeed");
+                    assert_eq!(&buf[..n], b"ping", "echo must round-trip verbatim");
+                })
+                .expect("spawn_local peer must be admitted on the worker shard");
+            let (mut stream, _) = timer::timeout(BOUND, listener.accept())
+                .await
+                .expect("accept must complete within the bound")
+                .expect("accept must succeed");
+            let mut buf = [0u8; 4];
+            let n = timer::timeout(BOUND, stream.read(&mut buf))
+                .await
+                .expect("server read must complete within the bound")
+                .expect("server read must succeed");
+            assert_eq!(&buf[..n], b"ping");
+            stream.write_all(b"ping").await.expect("echo write");
+            stream.flush().await.expect("echo flush");
+            tx.send(()).expect("report echo completion");
+        })
+        .expect("start_on");
+    rx.recv_timeout(BOUND)
+        .expect("echo round-trip must complete within the bound");
+    runtime.shutdown().expect("shutdown");
+}

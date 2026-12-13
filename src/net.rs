@@ -54,6 +54,52 @@ impl AsyncTcpListener {
         })
     }
 
+    /// Asynchronously bind and listen: socket creation, `bind(2)` and
+    /// `listen(2)` run as one backend operation
+    /// (`Op::SocketBindListener`) on the calling shard instead of
+    /// blocking this thread. The descriptor is born inside the
+    /// completion value and wrapped directly (mirrors `AsyncFile::open_at`).
+    ///
+    /// Semantics mapping:
+    ///
+    /// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | `TcpListener::bind` (sync) | `bind_async` (async) | never blocks the shard thread; the whole construct is a completion | `native_tcp_listener_bind_async_serves_echo` |
+    ///
+    /// Architecture audit: one fd-less op on the existing shard backend;
+    /// sockopt configuration mirrors `bind_tcp_listener` (same order,
+    /// same buffer sizes, `SO_REUSEPORT` only when requested); no
+    /// shared state, locks, atomics, runtime creation, blocking calls
+    /// on the shard thread, or cross-core traffic.
+    pub async fn bind_async<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
+        Self::run_bind_async(addr.into(), false).await
+    }
+
+    /// Like [`Self::bind_async`] with `SO_REUSEPORT`, so one listener
+    /// can be created per worker core.
+    pub async fn bind_reuse_port_async<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
+        Self::run_bind_async(addr.into(), true).await
+    }
+
+    async fn run_bind_async(addr: SocketAddr, reuse_port: bool) -> io::Result<Self> {
+        let op = crate::io::Op::SocketBindListener {
+            addr,
+            backlog: crate::io::ACCEPT_BACKLOG_CAPACITY as i32,
+            reuse_port,
+        };
+        let token = with_io_state(|state| state.io_backend.submit(op));
+        match crate::io::future::IoFuture::new(token).await? {
+            crate::io::CompletionKind::SocketBindListener { fd } => Ok(Self {
+                descriptor: RegisteredDescriptor::from_owned(fd),
+                accept_token: None,
+            }),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unexpected completion for SocketBindListener: {other:?}"),
+            )),
+        }
+    }
+
     pub async fn accept(&mut self) -> io::Result<(AsyncTcpStream, Option<SocketAddr>)> {
         loop {
             if self.accept_token.is_none() {

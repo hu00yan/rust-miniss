@@ -539,6 +539,36 @@ fn symlink_at_paths(
 /// contains `O_NONBLOCK` (the `AsyncFile` invariant, forced by the
 /// public API). The returned `OwnedFd` is the single owner of the new
 /// descriptor — the caller wraps it immediately.
+/// Build a listening TCP socket end-to-end for `Op::SocketBindListener`
+/// on the epoll thread pool. Mirrors `bind_tcp_listener` in `src/net.rs`
+/// exactly (same sockopt order and buffer sizes); returns the owning
+/// descriptor, born inside the completion value like `OpenAt`.
+#[cfg(unix)]
+fn bind_tcp_listener_socket(
+    addr: std::net::SocketAddr,
+    backlog: i32,
+    reuse_port: bool,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    if reuse_port {
+        #[cfg(unix)]
+        socket.set_reuse_port(true)?;
+    }
+    socket.set_send_buffer_size(256 * 1024)?;
+    socket.set_recv_buffer_size(256 * 1024)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(backlog)?;
+    Ok(std::os::fd::OwnedFd::from(socket))
+}
+
 fn open_at_path(
     dirfd: i32,
     path: std::ffi::CString,
@@ -1065,6 +1095,7 @@ impl IoProvider for MioBackend {
                 | Op::LinkAt { .. }
                 | Op::SymlinkAt { .. }
                 | Op::OpenAt { .. }
+                | Op::SocketBindListener { .. }
         ) {
             None
         } else {
@@ -1795,6 +1826,38 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::SocketBindListener {
+                    addr,
+                    backlog,
+                    reuse_port,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let addr_copy = *addr;
+                    let (backlog_copy, reuse_port_copy) = (*backlog, *reuse_port);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            bind_tcp_listener_socket(addr_copy, backlog_copy, reuse_port_copy)
+                                .map(|fd| CompletionKind::SocketBindListener { fd })
+                                .map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Close { fd } => {
                     let result = {
                         // SAFETY: Close consumes the raw fd for this operation;
@@ -1976,7 +2039,15 @@ impl IoProvider for MioBackend {
             return false;
         };
         let op_fd = entry.as_ref().and_then(|(_, op)| match op {
-            Op::Nop | Op::Madvise { .. } => None,
+            Op::Nop
+            | Op::Madvise { .. }
+            | Op::UnlinkAt { .. }
+            | Op::MkdirAt { .. }
+            | Op::RenameAt { .. }
+            | Op::LinkAt { .. }
+            | Op::SymlinkAt { .. }
+            | Op::OpenAt { .. }
+            | Op::SocketBindListener { .. } => None,
             other => Some(other.as_raw_fd()),
         });
         // SAFETY: read-only borrow of the shard-local lease table for this slot.
@@ -2172,7 +2243,8 @@ impl IoProvider for MioBackend {
                     | Op::RenameAt { .. }
                     | Op::LinkAt { .. }
                     | Op::SymlinkAt { .. }
-                    | Op::OpenAt { .. } => None,
+                    | Op::OpenAt { .. }
+                    | Op::SocketBindListener { .. } => None,
                     other => Some(leased_fd.unwrap_or_else(|| other.as_raw_fd())),
                 };
                 if let Some(raw_fd) = op_fd {
@@ -2941,7 +3013,8 @@ impl AsRawFd for Op {
             | Op::RenameAt { .. }
             | Op::LinkAt { .. }
             | Op::SymlinkAt { .. }
-            | Op::OpenAt { .. } => {
+            | Op::OpenAt { .. }
+            | Op::SocketBindListener { .. } => {
                 panic!("no file descriptor")
             }
         }

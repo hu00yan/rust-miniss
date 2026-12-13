@@ -1189,6 +1189,24 @@ pub enum Op {
         flags: i32,
         mode: u32,
     },
+    /// Create a listening TCP socket end-to-end (socket+bind+listen) as
+    /// one backend operation: the descriptor is born inside the
+    /// completion (mirroring `OpenAt`) and is never registered with any
+    /// backend table. `backlog` is the listen queue depth (the
+    /// listener capacity constant at the public API); `reuse_port`
+    /// requests `SO_REUSEPORT` (one listener per shard). No lease: no
+    /// caller-owned descriptor exists yet.
+    /// Architecture audit: shard-local pending op plus one address;
+    /// sockopt configuration runs inside the backend's existing
+    /// thread-pool job (epoll) or not at all (io_uring `Bind`/`Listen`
+    /// SQEs carry no sockopts, so configuration is a backend-side
+    /// constant), no locks, no atomics, no runtime creation, no
+    /// blocking calls on the shard thread, no cross-core traffic.
+    SocketBindListener {
+        addr: std::net::SocketAddr,
+        backlog: i32,
+        reuse_port: bool,
+    },
     Close {
         fd: i32,
     },
@@ -1423,6 +1441,12 @@ pub enum CompletionKind {
     /// Terminal result of [`Op::OpenAt`]: the newly opened descriptor,
     /// owned by the completion until the caller wraps it.
     OpenAt {
+        fd: std::os::fd::OwnedFd,
+    },
+    /// Terminal result of [`Op::SocketBindListener`]: the newly created
+    /// listening descriptor, owned by the completion until the caller
+    /// wraps it (mirrors `OpenAt`).
+    SocketBindListener {
         fd: std::os::fd::OwnedFd,
     },
     Close,
