@@ -496,6 +496,71 @@ fn fadvise_file(fd: RawFd, offset: u64, len: u64, advice: i32) -> io::Result<Com
 /// Runs on the file thread pool like `fadvise_file`. Carries no fd and
 /// no lease: `addr`/`len` validity is the caller's proof for the whole
 /// await (see `fs::advise_memory`).
+/// Kernel `futex(2)` bridge for `Op::FutexWait`/`Op::FutexWake` on
+/// Linux. The public op speaks futex2 flags; the v1 syscall takes
+/// `WAIT_BITSET`/`WAKE_BITSET` with the bitset as the last argument.
+/// Only the U32 size form bridges (v1 has no U64/U16/U8 futexes);
+/// other sizes report `Unsupported` rather than waiting wrongly.
+fn futex_bridge(
+    addr: usize,
+    val: u64,
+    mask: u64,
+    futex_flags: u32,
+    wake: bool,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        const FUTEX2_SIZE_MASK: u32 = 0x03;
+        const FUTEX2_SIZE_U32: u32 = 0x02;
+        if futex_flags & FUTEX2_SIZE_MASK != FUTEX2_SIZE_U32 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "epoll futex bridge supports U32 futexes only",
+            ));
+        }
+        let is_private = futex_flags & (libc::FUTEX_PRIVATE_FLAG as u32) != 0;
+        let base: libc::c_int = if wake {
+            libc::FUTEX_WAKE_BITSET
+        } else {
+            libc::FUTEX_WAIT_BITSET
+        };
+        let op = base
+            | if is_private {
+                libc::FUTEX_PRIVATE_FLAG
+            } else {
+                0
+            };
+        // SAFETY: `addr` is caller-owned shared memory (the public
+        // `fs::futex_wait` contract); the bitset is a plain value.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                addr as *const u32,
+                op,
+                val as u32,
+                std::ptr::null_mut::<libc::timespec>(),
+                std::ptr::null_mut::<u32>(),
+                mask as u32,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else if wake {
+            Ok(CompletionKind::FutexWake { woken: rc as usize })
+        } else {
+            Ok(CompletionKind::FutexWait)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (addr, val, mask, futex_flags, wake);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "futex requires Linux",
+        ))
+    }
+}
+
 fn madvise_range(addr: usize, len: usize, advice: i32) -> io::Result<CompletionKind> {
     #[cfg(target_os = "linux")]
     {
@@ -1233,6 +1298,8 @@ impl IoProvider for MioBackend {
                 | Op::SymlinkAt { .. }
                 | Op::OpenAt { .. }
                 | Op::SocketBindListener { .. }
+                | Op::FutexWait { .. }
+                | Op::FutexWake { .. }
         ) {
             None
         } else {
@@ -1921,6 +1988,69 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::FutexWait {
+                    addr,
+                    val,
+                    mask,
+                    futex_flags,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let (addr_copy, val_copy, mask_copy, flags_copy) =
+                        (*addr, *val, *mask, *futex_flags);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            futex_bridge(addr_copy, val_copy, mask_copy, flags_copy, false)
+                                .map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::FutexWake {
+                    addr,
+                    val,
+                    mask,
+                    futex_flags,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let (addr_copy, val_copy, mask_copy, flags_copy) =
+                        (*addr, *val, *mask, *futex_flags);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = futex_bridge(addr_copy, val_copy, mask_copy, flags_copy, true)
+                            .map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Madvise { addr, len, advice } => {
                     let completed_tx = self.completed_tx.clone();
                     let thread_pool = self.thread_pool.clone();
@@ -2348,7 +2478,9 @@ impl IoProvider for MioBackend {
             | Op::LinkAt { .. }
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
-            | Op::SocketBindListener { .. } => None,
+            | Op::SocketBindListener { .. }
+            | Op::FutexWait { .. }
+            | Op::FutexWake { .. } => None,
             other => Some(other.as_raw_fd()),
         });
         // SAFETY: read-only borrow of the shard-local lease table for this slot.
@@ -2548,7 +2680,9 @@ impl IoProvider for MioBackend {
                     | Op::LinkAt { .. }
                     | Op::SymlinkAt { .. }
                     | Op::OpenAt { .. }
-                    | Op::SocketBindListener { .. } => None,
+                    | Op::SocketBindListener { .. }
+                    | Op::FutexWait { .. }
+                    | Op::FutexWake { .. } => None,
                     other => Some(leased_fd.unwrap_or_else(|| other.as_raw_fd())),
                 };
                 if let Some(raw_fd) = op_fd {
@@ -3321,7 +3455,9 @@ impl AsRawFd for Op {
             | Op::LinkAt { .. }
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
-            | Op::SocketBindListener { .. } => {
+            | Op::SocketBindListener { .. }
+            | Op::FutexWait { .. }
+            | Op::FutexWake { .. } => {
                 panic!("no file descriptor")
             }
         }

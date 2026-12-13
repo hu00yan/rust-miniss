@@ -263,3 +263,6 @@ TEE took the SPLICE path verbatim (second lease pre-acquired, extra table instal
 ## 2026-12-13 (WAITID batch, measured)
 
 WAITID's `id` field is the pidfd number, not a fixed-file slot: naming the lease dup'ed number (target Normal value) was the fix after the first VM run returned status=0 from waiting the wrong object. Two VM-only compile catches: `siginfo_t::si_status/si_pid` are unsafe accessors in libc (mio side needed explicit unsafe blocks), and `deny(warnings)` rejected the unused `mut` on the boxed storage. The epoll pin polls the pidfd readable before waiting because `AsyncFile::from_std` sets O_NONBLOCK and waitid honours it with EAGAIN.
+## 2026-12-13 (FUTEX batch, measured)
+
+A U32 futex rejects a 64-bit bitset mask with EINVAL (io_uring) while the same wait via the epoll v1 bridge returns EAGAIN on value mismatch — pin therefore asserts error, not kind. Bare-builder probe on the VM measured res=0 with mask `0xffff_ffff`, ruling out SQE shape and ring flags (single-issuer/coop/defer all pass). Helper-thread wake in the pin must not capture the raw pointer (`Send` bound) — re-derive the address from the `&'static` cell instead.

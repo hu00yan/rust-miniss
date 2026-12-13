@@ -1256,6 +1256,28 @@ pub enum Op {
         fd: i32,
         options: i32,
     },
+    /// `IORING_OP_FUTEX_WAIT` (futex2 form): wait while `*addr == val`
+    /// (mask-matched). No descriptor; the address is caller-owned
+    /// shared memory whose lifetime is the caller's proof obligation,
+    /// mirroring `Madvise`. Terminal `CompletionKind::FutexWait`.
+    /// Architecture audit: shard-local pending op; no shared state,
+    /// locks, atomics, runtime creation, blocking calls on the shard
+    /// thread, or cross-core traffic. Backend-internal.
+    FutexWait {
+        addr: usize,
+        val: u64,
+        mask: u64,
+        futex_flags: u32,
+    },
+    /// `IORING_OP_FUTEX_WAKE` (futex2 form): wake up to `val` waiters
+    /// whose bitset intersects `mask`. Terminal carries the woken
+    /// count. Same audit shape as `FutexWait`.
+    FutexWake {
+        addr: usize,
+        val: u64,
+        mask: u64,
+        futex_flags: u32,
+    },
     Close {
         fd: i32,
     },
@@ -1513,6 +1535,12 @@ pub enum CompletionKind {
         code: i32,
         status: i32,
         pid: i32,
+    },
+    /// Futex wait released (woken, or value changed under us).
+    FutexWait,
+    /// Futex wake terminal: number of waiters woken.
+    FutexWake {
+        woken: usize,
     },
     Close,
     ReadFile {

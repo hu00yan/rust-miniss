@@ -276,6 +276,8 @@ enum PendingOp {
     WaitId {
         storage: Box<libc::siginfo_t>,
     },
+    FutexWait,
+    FutexWake,
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1142,7 +1144,9 @@ impl UringBackend {
             | Op::LinkAt { .. }
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
-            | Op::SocketBindListener { .. } => None,
+            | Op::SocketBindListener { .. }
+            | Op::FutexWait { .. }
+            | Op::FutexWake { .. } => None,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => Some(*fd_in),
             Op::WaitId { fd, .. } => Some(*fd),
         }
@@ -3409,6 +3413,26 @@ impl UringBackend {
                     .build();
                     (entry, PendingOp::WaitId { storage })
                 }
+                Op::FutexWait {
+                    addr,
+                    val,
+                    mask,
+                    futex_flags,
+                } => {
+                    let entry =
+                        opcode::FutexWait::new(addr as *const u32, val, mask, futex_flags).build();
+                    (entry, PendingOp::FutexWait)
+                }
+                Op::FutexWake {
+                    addr,
+                    val,
+                    mask,
+                    futex_flags,
+                } => {
+                    let entry =
+                        opcode::FutexWake::new(addr as *const u32, val, mask, futex_flags).build();
+                    (entry, PendingOp::FutexWake)
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -4066,6 +4090,22 @@ unsafe fn reconstruct_completion(
             } else {
                 Ok(CompletionKind::Tee {
                     bytes_transferred: result as usize,
+                })
+            }
+        }
+        PendingOp::FutexWait => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::FutexWait)
+            }
+        }
+        PendingOp::FutexWake => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::FutexWake {
+                    woken: result as usize,
                 })
             }
         }

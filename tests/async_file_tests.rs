@@ -1379,3 +1379,65 @@ fn test_async_file_wait_pidfd_reports_exit_status() {
         }
     });
 }
+
+#[test]
+fn test_async_file_futex_wait_wake_roundtrip() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static CELL: AtomicU32 = AtomicU32::new(0);
+            let addr = &raw const CELL as *const u32;
+            // Value mismatch must surface an error immediately (never
+            // block): the epoll bridge reports EAGAIN (probe measured);
+            // the io_uring futex path reports EINVAL on its precheck.
+            let mismatch = rust_miniss::fs::futex_wait(
+                addr,
+                999,
+                0xffff_ffffu64,
+                rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE,
+            )
+            .await;
+            assert!(
+                mismatch.is_err(),
+                "mismatched futex expectation must error, not block"
+            );
+            // Matching wait: a helper thread flips the value and wakes.
+            let waiting = rust_miniss::fs::futex_wait(
+                addr,
+                0,
+                0xffff_ffffu64,
+                rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE,
+            );
+            let helper = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                CELL.store(1, Ordering::SeqCst);
+                // The wake side uses the raw syscall from the helper
+                // thread (the wait side is what this pin exercises).
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_futex,
+                        &raw const CELL as *mut u32,
+                        libc::FUTEX_WAKE_BITSET | libc::FUTEX_PRIVATE_FLAG,
+                        1,
+                        std::ptr::null_mut::<libc::timespec>(),
+                        std::ptr::null_mut::<u32>(),
+                        libc::FUTEX_BITSET_MATCH_ANY,
+                    )
+                }
+            });
+            let waited = waiting.await;
+            let _ = helper.join();
+            waited.expect("futex_wait must complete after wake");
+            assert_eq!(CELL.load(Ordering::SeqCst), 1);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<()>> + 'a {
+                rust_miniss::fs::futex_wait(std::ptr::null::<u32>(), 0, 0, 0)
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

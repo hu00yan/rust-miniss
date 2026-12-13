@@ -341,6 +341,91 @@ pub async fn wait_pidfd(pidfd: &AsyncFile, options: i32) -> io::Result<WaitIdInf
     }
 }
 
+/// futex2 size flag: 8-bit futex word.
+pub const FUTEX_SIZE_U8: u32 = 0x00;
+/// futex2 size flag: 16-bit futex word.
+pub const FUTEX_SIZE_U16: u32 = 0x01;
+/// futex2 size flag: 32-bit futex word (the only form the epoll
+/// backend bridges; io_uring accepts the others natively).
+pub const FUTEX_SIZE_U32: u32 = 0x02;
+/// futex2 size flag: 64-bit futex word.
+pub const FUTEX_SIZE_U64: u32 = 0x03;
+/// futex2 flag: private futex (within one process).
+pub const FUTEX_PRIVATE: u32 = 0x80;
+/// futex2 flag: realtime-clock absolute timeout (reserved; the
+/// current ops carry no timeout operand).
+pub const FUTEX_REALTIME: u32 = 0x04;
+
+/// Wait on the futex word at `addr` while it still equals `val`
+/// (futex2 form; `IORING_OP_FUTEX_WAIT`).
+///
+/// # Safety contract
+/// `addr` must point at shared memory that stays valid and unmoved
+/// until the completion returns, and must be 4-byte aligned for the
+/// U32 form. The memory is typically a futex word shared with other
+/// threads or processes; the caller's proof obligation matches the
+/// raw `futex2` syscall.
+///
+/// Semantics mapping:
+///
+/// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+/// |---|---|---|---|
+/// | `futex2(WAIT)` blocks the calling thread until woken or the value changes | `futex_wait` submits one `Op::FutexWait` with no descriptor and no lease; the shard thread never blocks | the wait completes as a normal completion; a value mismatch errors immediately (epoll bridge: `WouldBlock`; io_uring futex precheck: `InvalidInput`) | `test_async_file_futex_wait_wake_roundtrip` |
+///
+/// Architecture audit: one fd-less op on the existing shard backend;
+/// no shared state, locks, atomics, runtime creation, blocking calls
+/// on the shard thread, or cross-core traffic added.
+pub async fn futex_wait(addr: *const u32, val: u32, mask: u64, futex_flags: u32) -> io::Result<()> {
+    let op = Op::FutexWait {
+        addr: addr as usize,
+        val: val as u64,
+        mask,
+        futex_flags,
+    };
+    let token = with_io_state(|state| state.io_backend.submit(op));
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    match completion {
+        CompletionKind::FutexWait => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected completion kind",
+        )),
+    }
+}
+
+/// Wake up to `val` waiters on the futex word at `addr` whose bitset
+/// intersects `mask`; returns how many were woken.
+///
+/// Semantics mapping:
+///
+/// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+/// |---|---|---|---|
+/// | `futex2(WAKE)` returns the number of waiters woken | `futex_wake` submits one `Op::FutexWake` (no descriptor, no lease) and returns the woken count from the terminal completion | never blocks the shard thread | `test_async_file_futex_wait_wake_roundtrip` |
+///
+/// Architecture audit: same shape as [`futex_wait`].
+pub async fn futex_wake(
+    addr: *const u32,
+    val: u32,
+    mask: u64,
+    futex_flags: u32,
+) -> io::Result<usize> {
+    let op = Op::FutexWake {
+        addr: addr as usize,
+        val: val as u64,
+        mask,
+        futex_flags,
+    };
+    let token = with_io_state(|state| state.io_backend.submit(op));
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    match completion {
+        CompletionKind::FutexWake { woken } => Ok(woken),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected completion kind",
+        )),
+    }
+}
+
 pub async fn advise_memory(addr: usize, len: usize, advice: i32) -> io::Result<()> {
     let op = Op::Madvise { addr, len, advice };
     let token = with_io_state(|state| state.io_backend.submit(op));

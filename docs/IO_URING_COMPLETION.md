@@ -55,6 +55,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_SPLICE` | `AsyncFile::splice_to(off_in, target, off_out, len, flags)` with `i64` offsets (`-1` = stream position / NULL offset). Dual-lease: primary lease for `fd_in`; backend dup's `fd_out` into a parallel extra-lease table under the same slot, both released together at the terminal CQE (ledger-counted both ways). | io_uring `IORING_OP_SPLICE` (fd_in fixed-file aware; fd_out names the dup'ed descriptor as plain `Fd`); epoll thread pool `splice(2)`; macOS `Unsupported`. Pin targets file->pipe: this kernel rejects file->file splice `EINVAL` and pipe ends require the NULL-offset form (measured VM probe). | `test_async_file_splice_to_copies_range` |
 | `IORING_OP_TEE` | `AsyncFile::tee_to(target, len, flags)` — same dual-lease shape as SPLICE (primary for `fd_in`, backend-dup'ed second for `fd_out`), no offsets (both ends are pipes), source NOT consumed. | io_uring `IORING_OP_TEE` (fd_in fixed-file aware); epoll thread pool `tee(2)`; macOS `Unsupported`. Pin is pipe->pipe: VM probe measured file->pipe `tee` as `EINVAL`, pipe->pipe tee leaves the source readable. | `test_async_file_tee_to_copies_without_consuming` |
 | `IORING_OP_WAITID` | `fs::wait_pidfd(pidfd, options)` returning owned `WaitIdInfo{signo, code, status, pid}` (pidfd wrapped as `AsyncFile`). | io_uring `IORING_OP_WAITID` with backend-owned boxed `siginfo_t` in the pending op; SQE `id` names the lease dup'ed pidfd number (never a fixed-file index — WAITID's id is not a file slot). epoll thread pool `waitid(P_PIDFD,...)`; macOS `Unsupported`. Pin first polls the pidfd readable because `AsyncFile::from_std` sets `O_NONBLOCK`, which `waitid` honours with `EAGAIN` before the child exits. | `test_async_file_wait_pidfd_reports_exit_status` |
+| `IORING_OP_FUTEX_WAIT` / `IORING_OP_FUTEX_WAKE` | `fs::futex_wait(addr, val, mask, futex_flags)` / `fs::futex_wake(...) -> io::Result<usize>` (caller-owned shared word, no fd, no lease; futex2 flags `FUTEX_SIZE_*`/`FUTEX_PRIVATE` exported). | io_uring futex2 ops (fd-less; `sqe.fd` carries futex_flags, mask in `addr3`). epoll bridges to v1 `FUTEX_WAIT_BITSET`/`WAKE_BITSET` on the thread pool (U32 only; other sizes `Unsupported`). Value mismatch errors immediately on both legs (epoll `EAGAIN`; io_uring precheck `EINVAL` — pin asserts error, not kind). | `test_async_file_futex_wait_wake_roundtrip` |
 
 `SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
 
@@ -77,7 +78,7 @@ flaky timing symptom.
 - **P1 path operations:** `OPENAT2` (needs a `libc::open_how` owner in
   `PendingOp` and a flags-plus-how API; `OPENAT` covers the common
   cases with flag words today).
-- **P2 syscalls:** `EPOLL_CTL`, `FUTEX_WAIT/WAKE/WAITV`.
+- **P2 syscalls:** `EPOLL_CTL`, `FUTEX_WAITV`.
   Listener construction: sync `bind`/`bind_reuse_port` remain; the async
   form is `bind_async`/`bind_reuse_port_async` (staged `SOCKET`+`BIND`+
   `LISTEN` above).
