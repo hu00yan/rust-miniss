@@ -984,6 +984,39 @@ fn multicore_worker_cross_core_spawn_does_not_deadlock() {
 }
 
 #[test]
+fn accept_fin_closed_client_payload_is_still_delivered() {
+    use std::io::Write;
+    use std::net::SocketAddr;
+
+    // A client that sends a payload and then FIN-closes normally sits in
+    // TCP_CLOSE_WAIT on the server side with its buffered data still
+    // readable. The RST filter in `accept()` must not discard it.
+    static FIN_PAYLOAD: &[u8] = b"FINCLOSE";
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let mut listener =
+            rust_miniss::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .unwrap();
+        let server_addr = listener.local_addr().unwrap();
+
+        let spawn_result = std::thread::spawn(move || {
+            let mut client = std::net::TcpStream::connect(server_addr).expect("connect fin");
+            client.write_all(FIN_PAYLOAD).expect("client write");
+            drop(client);
+        });
+        spawn_result.join().expect("fin client thread");
+        std::thread::sleep(Duration::from_millis(50));
+
+        let (server_stream, _) = listener.accept().await.expect("accept fin-closed client");
+        let (n, buf) = server_stream
+            .read_rent(rust_miniss::Buffer::with_capacity(32))
+            .await
+            .expect("read fin payload");
+        assert_eq!(&buf[..n], FIN_PAYLOAD);
+    });
+}
+
+#[test]
 fn accept_transient_client_rst_does_not_break_listener() {
     use socket2::Socket;
     use std::io::Write;

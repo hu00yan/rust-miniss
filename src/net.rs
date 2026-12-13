@@ -112,16 +112,24 @@ impl AsyncTcpListener {
                     std::net::TcpListener::from_raw_fd(self.descriptor.as_raw_fd())
                 });
                 match borrowed.accept() {
-                    Ok((stream, addr)) => match AsyncTcpStream::new(stream) {
-                        Ok(async_stream) => return Ok((async_stream, Some(addr))),
-                        Err(err) if is_transient_stream_setup_error(&err) => {
+                    Ok((stream, addr)) => {
+                        if accepted_stream_was_aborted(&stream) {
                             tracing::trace!(
-                                "Discarding accepted stream failed during synchronous setup: {err}"
+                                "Discarding accepted stream the peer already reset before delivery"
                             );
                             continue;
                         }
-                        Err(err) => return Err(err),
-                    },
+                        match AsyncTcpStream::new(stream) {
+                            Ok(async_stream) => return Ok((async_stream, Some(addr))),
+                            Err(err) if is_transient_stream_setup_error(&err) => {
+                                tracing::trace!(
+                                "Discarding accepted stream failed during synchronous setup: {err}"
+                            );
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
                     Err(err) if is_wouldblock(&err) => {}
                     Err(err) if is_transient_accept_error(&err) => {
                         tracing::trace!("Discarding transient synchronous accept error: {err}");
@@ -177,6 +185,12 @@ impl AsyncTcpListener {
                     // `CompletionKind::Accept` owns the descriptor until this
                     // conversion; TcpStream takes ownership exactly once.
                     let stream = std::net::TcpStream::from(fd);
+                    if accepted_stream_was_aborted(&stream) {
+                        tracing::trace!(
+                            "Discarding accepted stream the peer already reset before delivery"
+                        );
+                        continue;
+                    }
                     let async_stream = if streams_nonblocking {
                         AsyncTcpStream::from_nonblocking(stream)
                     } else {
@@ -1986,6 +2000,38 @@ fn is_transient_accept_error(err: &io::Error) -> bool {
         err.raw_os_error(),
         Some(libc::ECONNABORTED) | Some(libc::ECONNRESET) | Some(libc::EINTR) | Some(libc::EPROTO)
     )
+}
+
+#[inline]
+fn accepted_stream_was_aborted(stream: &TcpStream) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `stream` owns a live socket fd; the 256-byte buffer holds
+        // `struct tcp_info` (176 bytes at the libc version in use) and the
+        // length word starts at its size.
+        let mut tcp_info = [0_u8; 256];
+        let mut tcp_info_len = tcp_info.len() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                tcp_info.as_mut_ptr().cast(),
+                &mut tcp_info_len,
+            )
+        };
+        // `tcpi_state` is the first byte of `struct tcp_info`. Only
+        // `TCP_CLOSE` (7, <linux/tcp.h>; libc does not export the TCP_*
+        // state constants) marks a connection the peer has already reset: a
+        // FIN-closed connection sits in `TCP_CLOSE_WAIT` with its buffered
+        // data still readable, and discarding it would lose that data.
+        rc == 0 && tcp_info_len >= 1 && tcp_info[0] == 7 /* TCP_CLOSE */
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        false
+    }
 }
 
 #[inline]

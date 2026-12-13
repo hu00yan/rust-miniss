@@ -1501,3 +1501,97 @@ verdict 只依赖自有 snapshot）+ `termination_snapshot_truth_table_pins_quie
 `guard_drop_reports_drain_outcome`、`inv4_metrics_fold_and_generator_truth`、
 `real_flavor_schedule_integrity_and_quiescence`、
 `drop_with_accept_in_flight_publishes_timed_out`。未重跑刷绿，失败文本保留在案。
+
+## RST accept 用例：内核交付已被 reset 的连接（2026-12-13，fixed）
+
+**失败文本**：`runtime_regressions::accept_transient_client_rst_does_not_break_listener`
+在 VM `just check` 中于 `tests/runtime_regressions.rs:1017` 失败：
+`read probe: Os { code: 104, kind: ConnectionReset }`。accept 本身成功，
+失败发生在对其后交付的 stream 执行 `read_rent` 时。
+
+**机制隔离（pure-std 探针，measured，VM 内核
+`7.2.12-orbstack-00394-gbecdd6130068`，完全不经本库）**：5 条
+SO_LINGER(0) abort 的连接全部被 Linux 内核当作成功连接交付给
+`accept()`，第 6 次交付才是真客户端；被交付的 RST socket 在 accept 时
+`SO_ERROR=104`、`TCP_INFO.tcpi_state=7`（TCP_CLOSE），真连接为
+`0` / `1`（ESTABLISHED）。即原测试注释假设的"Dawrin/Linux 把带 RST 的
+embryonic socket 放进 backlog 并由 accept 吸收"在 Linux 上不成立：
+RST 连接直接进入 accept 队列。睡眠 200ms 后再 accept 的形状复现相同
+结果，排除时序竞态——是内核交付语义，不是调度抖动。
+
+**处置**：`AsyncTcpListener::accept` 的两个交付点（同步 fast path 与
+异步 completion 路径）新增 `accepted_stream_was_aborted` 判别：
+Linux 下 `getsockopt(TCP_INFO)` 取 `tcpi_state`，仅 `TCP_CLOSE`（7）
+视为已被对端 reset 的死连接并丢弃重走循环（与既有
+`is_transient_accept_error`/`is_transient_stream_setup_error` 的吸收
+先例同形：trace 日志 + continue）。FIN 正常关闭的连接处于
+`TCP_CLOSE_WAIT`、缓冲数据仍可读，不在丢弃范围内。
+非 Linux 平台 `TCP_INFO` 不可用，谓词恒 false，行为不变。
+代价：每次成功 accept 多一次 getsockopt 系统调用（owner 线程本地，
+无共享状态/锁/atomics，架构审计见提交说明）。
+
+**探针与验证（measured，VM 双腿单跑，未重跑刷绿）**：
+`accept_transient_client_rst_does_not_break_listener` 与新增的守恒 pin
+`accept_fin_closed_client_payload_is_still_delivered`
+（FIN 关闭后负载仍须交付，钉住"只丢 TCP_CLOSE"决策）在 io_uring 与
+epoll 两后端均 1 passed。libc 未导出 `TCP_CLOSE` 常量，代码用具名
+字面量 7 并注释出处。
+
+## slot 残留：已回收身份的迟到 cancel 把死 token 重新 stamp 进 slot（2026-12-13，fixed）
+
+**失败文本**：VM 并行 `test_protocols` 中 3 例 tonic 在 worker 于
+`src/cpu.rs:666` 的 `recycle_unprepared_slot` panic（`left: 21474836481, right: 0`）
+后经 `tests/tonic_grpc_client.rs:148` 的 join 断言失败。同批 QUIC 一例
+（`left: Drained, right: TimedOut`）在 slot 修复后同跑转绿，因果为 inferred。
+
+**机制（探针 measured，宿主单跑复现逐位同值）**：迟到 cancel 作用于已消费并回收
+（代际账本归零）的 token 时走不到 stale 检查（只拦 `token_id != 0` 的 slot），
+末尾 `prepare_slot` 把死 token 重新 stamp 进 slot（`discarded=true`），该 idx 后来
+发给永不 prepare 的 parking poll，fused drain 回收时撞
+`recycle_unprepared_slot` 的 `token_id==0` debug_assert。
+
+**修复**：`IoProvider` 加 `is_live_iotoken`（默认恒 true，其余后端不变；io_uring/mio
+查各自 `io_slot_generations`，`gen==0` 判死）；`cancel_and_discard` 入口先验存活，
+死 token 直接 return 不碰 slot/backend。探针
+`cancelled_dead_token_does_not_restamp_released_slot` 入 `src/cpu.rs` tests 为永久 pin；
+守卫语义清单（live completed/terminal 立即回收、in-flight 标 discarded 待迟到 CQE、
+readiness 同步回收、重复 abandon 不双释）由 `cpu::` 全组 20 例保住。既有
+`abandoned_slot_discards_late_completion_even_when_cancel_request_is_rejected`
+改走 recording provider 种子：原手造 token 23 在真实后端账本中判死，守卫按设计收紧，
+非回归（mio 对 `Op::Nop` 返回 Unsupported，种子不能走真实 submit）。
+架构审计：只读代际表查询，无新共享状态/锁/atomic/runtime/阻塞/跨核流量。
+
+**验证（measured）**：宿主探针修复前 RC=101（`left: 21474836481`）→ 修复后绿；
+宿主 `cargo test --lib cpu::` 20/20、`just fast` RC=0；VM io_uring 腿
+（内核 `7.2.12-orbstack-00394-gbecdd6130068`）`cpu::` 20/20、tonic 子串组 27/27、
+`test_protocols` 全目标 91/92（仅剩下条线程数一例）。epoll 腿见 oracle 条目。
+
+## 线程数 oracle：进程全局量并行不可归因，降为观察（2026-12-13，fixed）
+
+**失败文本**：`grpc_engine_matrix::engine_serve_handle_unary_rpc_and_shutdown_with_timeout_drains`
+在 VM 并行全目标下断言 `left: 17, right: 25`、epoll 过滤组下 `left: 15, right: 41`
+（`thread count changed during server operation: per-future thread spawn? (finding S3)`）；
+全路径单跑绿。与后端无关、与并行度有关：数的是 `/proc/self/task` 进程全局量，
+并行兄弟的 runtime/tokio driver 全算进受害者头上。
+
+**定性**：与已处置的 fd oracle 同类（`e1eaae9` 先例）。`test-regular` 用
+`--test-threads=1` 时该断言可归因，正式 gate 不受影响；但默认并行形态下它必然误报，
+且无 per-runtime 线程计数真相源可替代（`CoreTerminationSnapshot` 无线程维度，
+`join()` 成功本身即每 worker 已退出的可归因判据）。
+
+**处置**：线程数降为观察（采样 + eprintln，永不断言）；finding S3 的问题由
+`shutdown_with_timeout` drained + listener 拒连 + `runtime.join()` 成功回答
+（fallback 线程若存在，会活过 join）。
+
+## quinn_and_h3_quinn_run_on_miniss 并行敏感（2026-12-13，open）
+
+**现象（measured）**：VM io_uring 全目标并行单跑（oracle 修复后）91/92，仅此一例失败；
+全路径单跑（0.13s）与 `quinn_h3::` 组内并行（5/5，6.04s）均绿。本轮 tail 截断未留其
+panic 文本，确切断言行待下次全目标复现时捕获。
+
+**定性（inferred）**：该例含 endpoint rebind/migration 竞态（注释自认服务端 accept
+可能在 rebind 后才 poll）与多处 1s `timeout`，并行负载下时序窗收紧，同 findings #39
+的负载敏感类。无证据指向 slot/oracle 本批改动（本批未触 QUIC 代码）。
+
+**处置**：open。按 MUST NOT #9 待独立隔离：下次复现捕获 panic 原文后写单跑探针；
+不抬 timeout、不重跑刷绿。此条不阻塞本批提交，`test-regular` 串行形态下该例无此问题。
