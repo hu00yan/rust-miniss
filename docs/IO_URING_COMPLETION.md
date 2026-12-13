@@ -84,7 +84,13 @@ flaky timing symptom.
 
 ## Missing, VM-testable — sequenced
 
-- **P2 syscalls:** `EPOLL_CTL`.
+- **P2 syscalls:** `EPOLL_CTL` (evaluated 2026-12-13: no public op — the
+  readiness promise it would expose already exists as `Op::PollAdd` +
+  `arm_readiness`/`ReadinessArm` on both backends; an epfd-owning public
+  surface would duplicate that contract and force an ownership model
+  (who holds the epoll fd, shard-affine registration, cross-shard CTL)
+  that no caller needs today. Revisit if a caller must target an epoll
+  instance it owns from outside the backend).
   Listener construction: sync `bind`/`bind_reuse_port` remain; the async
   form is `bind_async`/`bind_reuse_port_async` (staged `SOCKET`+`BIND`+
   `LISTEN` above).
@@ -110,8 +116,15 @@ flaky timing symptom.
   spelling; superseded by the buf-ring registration path),
   `URING_CMD` (device
   commands; needs a real device to be meaningful).
-- **P2 network perf:** `SENDMSG_ZC`, `READ_MULTISHOT` standalone opcode —
-  functional on loopback, but the wins are offload-shaped; see below.
+- **P2 network perf:** `SENDMSG_ZC` and `READ_MULTISHOT` are already
+  covered, not missing (audited 2026-12-13): `Op::SendZc` is plumbed
+  end-to-end (probe-gated 6.0+, `kernel_supports_send_zc`) and the
+  TCP write path already branches for large responses;
+  `READ_MULTISHOT` rides as the `IORING_RECV_MULTISHOT` flag on
+  `IORING_OP_RECV` (`Op::RecvMultishot` + provided-buffer ring).
+  What remains open is only performance promotion: the wins are
+  offload-shaped and stay design-only until same-host metal A/B
+  (see below).
 
 ## Deferred: needs NIC/driver support this machine cannot validate
 

@@ -295,3 +295,14 @@ plain 50ms `-ETIME` at t=53ms; multishot 30ms → 8 CQEs / 200ms;
 read+link-timeout first-wins both directions. Pin
 `test_async_file_kernel_timeout_fires_and_linked_read_cancels` green on
 both VM legs. Host `test_io` 86/86, `just fast` 0, architecture audit 0.
+
+## 2026-12-13 (EPOLL_CTL evaluation + coverage audit, measured)
+
+`EPOLL_CTL` evaluated and deliberately not added as a public op:
+`Op::PollAdd` + `arm_readiness` already provide the readiness promise
+on both backends; an epfd-owning surface would invent an ownership
+model with no caller (see the `DECISION_LOG` EPOLL_CTL row).
+`SENDMSG_ZC` / `READ_MULTISHOT` audited as already covered
+(`Op::SendZc` probe-gated; `Op::RecvMultishot` flag-on-RECV with the
+provided-buffer ring) — the backlog bullets were stale and are
+corrected. No new code this batch.
