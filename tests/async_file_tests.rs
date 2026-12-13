@@ -1615,3 +1615,58 @@ fn test_async_file_open_at2_resolve_guards() {
         }
     });
 }
+
+#[test]
+fn test_async_file_pipe_round_trip() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            let (reader, writer) = AsyncFile::pipe().await.expect("async pipe must succeed");
+            // Pipe ends carry no stream positioned write on `AsyncFile`;
+            // prove the pair connected by splicing a seeded file through
+            // it (file->pipe in, pipe->file out) and reading the landing
+            // file back with positioned reads.
+            let dir = std::env::temp_dir().join("miniss_pipe_probe_dir");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let src_path = dir.join("seed.bin");
+            std::fs::write(&src_path, b"pipe-data").expect("seed source");
+            let src = AsyncFile::open_at(&src_path, rust_miniss::fs::OPEN_READ_ONLY)
+                .await
+                .expect("open source");
+            let moved = src
+                .splice_to(0, &writer, -1, 9, rust_miniss::fs::SPLICE_F_MOVE)
+                .await
+                .expect("file->pipe splice through async pipe");
+            assert_eq!(moved, 9);
+            let sink_path = dir.join("sink.bin");
+            let sink = AsyncFile::open_at(
+                &sink_path,
+                rust_miniss::fs::OPEN_WRITE_ONLY | rust_miniss::fs::OPEN_CREATE,
+            )
+            .await
+            .expect("create sink");
+            let landed = reader
+                .splice_to(-1, &sink, 0, 9, rust_miniss::fs::SPLICE_F_MOVE)
+                .await
+                .expect("pipe->file splice through async pipe");
+            assert_eq!(landed, 9);
+            drop(sink);
+            assert_eq!(
+                std::fs::read(&sink_path).expect("read landing file back"),
+                b"pipe-data"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>(
+            ) -> impl std::future::Future<Output = std::io::Result<(AsyncFile, AsyncFile)>> + 'a
+            {
+                async { AsyncFile::pipe().await }
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

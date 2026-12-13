@@ -762,6 +762,48 @@ impl AsyncFile {
         Ok(Self::from_nonblocking(file))
     }
 
+    /// Asynchronous `pipe2(2)` (`IORING_OP_PIPE`): creates a connected
+    /// pipe pair in one backend operation and returns both ends as
+    /// `AsyncFile`s (read end first), each nonblocking from birth.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `pipe2` creates both ends before returning, or fails with the kernel error | `Ok((reader, writer))` only after the terminal completion; both descriptors are born inside the completion and wrapped immediately; `O_NONBLOCK|O_CLOEXEC` are forced on both ends (the `AsyncFile` invariant) | io_uring: one `IORING_OP_PIPE` through the ring (the two-fd array is owned by the pending op); mio/epoll: one `pipe2` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_pipe_round_trip` |
+    ///
+    /// Architecture audit: shard-local pending op plus one owned two-fd
+    /// array; no backend registry, shared state, locks, atomics, runtime
+    /// creation, blocking calls on the shard thread, or cross-core traffic.
+    pub async fn pipe() -> io::Result<(Self, Self)> {
+        let op = Op::Pipe {
+            flags: (libc::O_NONBLOCK | libc::O_CLOEXEC) as u32,
+        };
+        let token = with_io_state(|state| state.io_backend.submit(op));
+        let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+        let (read_fd, write_fd) = match completion {
+            CompletionKind::Pipe { read, write } => (read, write),
+            other => {
+                return Err(io::Error::other(format!(
+                    "pipe completed with a foreign completion kind: {other:?}"
+                )))
+            }
+        };
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        // SAFETY: each `fd` was just produced by the backend pipe;
+        // wrapping it as a `std::fs::File` transfers its single
+        // ownership to the `RegisteredDescriptor` below (same shape
+        // as `open_at`).
+        let read_file = unsafe { std::fs::File::from_raw_fd(read_fd.into_raw_fd()) };
+        Self::set_nonblocking(&read_file)?;
+        let write_file = unsafe { std::fs::File::from_raw_fd(write_fd.into_raw_fd()) };
+        Self::set_nonblocking(&write_file)?;
+        Ok((
+            Self::from_nonblocking(read_file),
+            Self::from_nonblocking(write_file),
+        ))
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = std::fs::File::open(path)?;
         Self::set_nonblocking(&file)?;

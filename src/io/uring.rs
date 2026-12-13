@@ -264,6 +264,11 @@ enum PendingOp {
         path: std::ffi::CString,
         how: Box<types::OpenHow>,
     },
+    /// `IORING_OP_PIPE` in flight; owns the two-fd array storage the
+    /// SQE names (boxed before SQE construction, like `Statx`).
+    Pipe {
+        fds: Box<[i32; 2]>,
+    },
     /// Staged listener construction (`Op::SocketBindListener`): the
     /// slab slot survives all three kernel stages (Socket CQE -> Bind
     /// CQE -> Listen CQE); `stage` names the SQE currently in flight.
@@ -1170,6 +1175,7 @@ impl UringBackend {
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
             | Op::OpenAt2 { .. }
+            | Op::Pipe { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
@@ -3398,6 +3404,13 @@ impl UringBackend {
                         },
                     )
                 }
+                Op::Pipe { flags } => {
+                    let fds: Box<[i32; 2]> = Box::new([-1, -1]);
+                    let entry = opcode::Pipe::new(fds.as_ptr() as *mut i32)
+                        .flags(flags)
+                        .build();
+                    (entry, PendingOp::Pipe { fds })
+                }
                 Op::SocketBindListener {
                     addr,
                     backlog,
@@ -4226,6 +4239,21 @@ unsafe fn reconstruct_completion(
                 use std::os::fd::{FromRawFd, OwnedFd};
                 Ok(CompletionKind::OpenAt2 {
                     fd: unsafe { OwnedFd::from_raw_fd(result) },
+                })
+            }
+        }
+        PendingOp::Pipe { fds } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                // SAFETY: `fds` storage lived in the pending op for the
+                // whole flight; on success the kernel wrote both ends
+                // there. Each `OwnedFd` below is the single owner of its
+                // end from here (the caller wraps them immediately).
+                use std::os::fd::{FromRawFd, OwnedFd};
+                Ok(CompletionKind::Pipe {
+                    read: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+                    write: unsafe { OwnedFd::from_raw_fd(fds[1]) },
                 })
             }
         }

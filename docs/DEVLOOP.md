@@ -275,3 +275,6 @@ Three VM-only catches: pending-op fields that only the kernel reads trip `deny(w
 ## 2026-12-13 (openat2 batch, measured)
 
 Wrong syscall number (436 vs the aarch64-correct 437) makes every openat2 call fail `EINVAL` — indistinguishable from a resolver rejection, so probe plain-open first before pinning guard semantics. `libc::open_how` is non-exhaustive: struct-literal init is `E0639`; zeroed-plus-field-assign is the transcode (same shape as the futex_waitv reserved padding).
+## 2026-12-13 (pipe batch, measured)
+
+`AsyncFile` is positioned-I/O only: `write_at` on a pipe end is `ESPIPE` on the epoll bridge (thread-pool `pwrite` honors the offset) while io_uring ignores it — a backend-divergent pin shape that only the VM epoll leg caught. The pipe pin therefore verifies connectivity by splicing through the pair (file->pipe, pipe->file) and reading the landing file with `std::fs::read`, never by positioned pipe I/O. Also: a write-only sink read back through the same handle is `EBADF` on both legs.

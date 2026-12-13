@@ -59,6 +59,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_FUTEX_WAITV` | `fs::futex_waitv(&[FutexWaitVEntry]) -> io::Result<usize>` (caller-owned shared words; entries copied into backend-owned storage at submit). | io_uring vectored op with a boxed pending-op array named by the SQE `addr`; epoll transcodes to `libc::futex_waitv` and issues `SYS_futex_waitv` on the thread pool (no timeout operand). | `test_async_file_futex_waitv_reports_woken_index` |
 | `IORING_OP_FSETXATTR` / `IORING_OP_FGETXATTR` | `AsyncFile::set_xattr(name, value, flags)` / `get_xattr(name, buf_len) -> Vec<u8>` / `remove_xattr(name)` (fd rides the primary lease; `buf_len == 0` is the size probe returning a required-length vector). | io_uring fd-form ops with backend-owned name/value copies in the pending op (Get buffer boxed before SQE construction). No removexattr opcode exists on this kernel generation, so the ring backend refuses `RemoveXattr` at submit with `Unsupported`; epoll performs `fremovexattr` on the thread pool. macOS `Unsupported` for all three. | `test_async_file_xattr_roundtrip` |
 | `IORING_OP_OPENAT2` | `AsyncFile::open_at2(path, OpenHow{flags, mode, resolve})` (public `RESOLVE_*` constants mirror the kernel bit names). | `OpenAt` twin with a backend-owned `how` copy in the pending op (boxed before the SQE on the ring; `libc::open_how` zeroed transcode on the epoll job). `O_NONBLOCK` force-added to `how.flags` like `open_at`. macOS `Unsupported`. | `test_async_file_open_at2_resolve_guards` |
+| `IORING_OP_PIPE` | `AsyncFile::pipe() -> (reader, writer)` (both ends nonblocking from birth). | `OpenAt` twin with a pending-op-owned two-fd array (boxed before the SQE on the ring; `pipe2` on the epoll thread-pool job). `O_NONBLOCK|O_CLOEXEC` forced. macOS `Unsupported`. | `test_async_file_pipe_round_trip` |
 
 `SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
 
@@ -85,8 +86,12 @@ flaky timing symptom.
 - **P2 kernel timeouts:** `TIMEOUT`, `TIMEOUT_REMOVE`, `LINK_TIMEOUT` —
   evaluate against the timer wheel before adding; linked timeouts only
   earn their place if they retire scheduler work measurably.
-- **P2 lifecycle/registration:** `POLL_REMOVE` (poll lifetime currently
-  rides leases), `FILES_UPDATE` (fixed-file install is already dynamic),
+- **P2 lifecycle/registration:** `POLL_REMOVE` (evaluated 2026-12-13: the unified `cancel(token)`
+  already retires PollAdd on both backends — mio deregisters
+  synchronously, io_uring via AsyncCancel with terminal reclaim — and
+  the packed user_data PollRemove needs is backend-internal; a public
+  op would duplicate the existing promise, so no new surface),
+  `FILES_UPDATE` (fixed-file install is already dynamic),
   `FIXED_FD_INSTALL`, `PROVIDE_BUFFERS`/`REMOVE_BUFFERS` (legacy ring
   spelling; superseded by the buf-ring registration path),
   `URING_CMD` (device

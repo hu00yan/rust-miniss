@@ -1219,6 +1219,16 @@ pub enum Op {
         path: std::ffi::CString,
         how: BackendOpenHow,
     },
+    /// `pipe2(2)` / `IORING_OP_PIPE`. Creates a connected pipe pair in
+    /// one backend operation; both descriptors are born inside the
+    /// completion (mirroring `OpenAt`). No lease: no caller-owned
+    /// descriptor exists yet.
+    /// Architecture audit: shard-local pending op plus one owned
+    /// two-fd array only; no shared state, locks, atomics, runtime
+    /// creation, blocking calls on the shard thread, or cross-core traffic.
+    Pipe {
+        flags: u32,
+    },
     /// Create a listening TCP socket end-to-end (socket+bind+listen) as
     /// one backend operation: the descriptor is born inside the
     /// completion (mirroring `OpenAt`) and is never registered with any
@@ -1581,6 +1591,12 @@ pub enum CompletionKind {
     /// Terminal result of [`Op::OpenAt2`]: the newly opened descriptor.
     OpenAt2 {
         fd: std::os::fd::OwnedFd,
+    },
+    /// Terminal result of [`Op::Pipe`]: `(read, write)` ends, each a
+    /// single-owned descriptor the caller wraps immediately.
+    Pipe {
+        read: std::os::fd::OwnedFd,
+        write: std::os::fd::OwnedFd,
     },
     /// Terminal result of [`Op::SocketBindListener`]: the newly created
     /// listening descriptor, owned by the completion until the caller

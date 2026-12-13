@@ -950,6 +950,35 @@ fn open_at2_path(
     }
 }
 
+fn pipe_pair(flags: u32) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is backend-owned storage living for this call;
+        // pipe2 fills both ends or fails without writing.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), flags as libc::c_int) };
+        if rc != 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: `fds` are the brand-new pipe ends just created;
+            // these `OwnedFd`s are their single owners from here.
+            Ok(CompletionKind::Pipe {
+                read: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+                write: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+            })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = flags;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pipe2 requires Linux",
+        ))
+    }
+}
+
 fn open_at_path(
     dirfd: i32,
     path: std::ffi::CString,
@@ -1490,6 +1519,7 @@ impl IoProvider for MioBackend {
                 | Op::SymlinkAt { .. }
                 | Op::OpenAt { .. }
                 | Op::OpenAt2 { .. }
+                | Op::Pipe { .. }
                 | Op::SocketBindListener { .. }
                 | Op::FutexWait { .. }
                 | Op::FutexWake { .. }
@@ -2598,6 +2628,30 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::Pipe { flags } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let flags_copy = *flags;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = pipe_pair(flags_copy).map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::SocketBindListener {
                     addr,
                     backlog,
@@ -2823,6 +2877,7 @@ impl IoProvider for MioBackend {
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
             | Op::OpenAt2 { .. }
+            | Op::Pipe { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
@@ -3027,6 +3082,7 @@ impl IoProvider for MioBackend {
                     | Op::SymlinkAt { .. }
                     | Op::OpenAt { .. }
                     | Op::OpenAt2 { .. }
+                    | Op::Pipe { .. }
                     | Op::SocketBindListener { .. }
                     | Op::FutexWait { .. }
                     | Op::FutexWake { .. }
@@ -3805,6 +3861,7 @@ impl AsRawFd for Op {
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
             | Op::OpenAt2 { .. }
+            | Op::Pipe { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
