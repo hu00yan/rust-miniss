@@ -3007,6 +3007,28 @@ impl IoProvider for MioBackend {
                         "Multishot receive/read requires the io_uring backend".into(),
                     ));
                 }
+                Op::FixedFdInstall { .. } => {
+                    // Ring-only registered-table op: this backend has no
+                    // fixed-file table to install from (a plain dup is the
+                    // documented substitute). Refuse token-less at submit.
+                    self.recycle_slot(
+                        slot,
+                        &mut SlotTables {
+                            pending_ops: &mut *pending_ops,
+                            descriptor_leases: &mut *descriptor_leases,
+                            extra_descriptor_leases: &mut *extra_descriptor_leases,
+                            descriptor_lease_tokens: &mut *descriptor_lease_tokens,
+                            udp_recv_buffers: &mut *udp_recv_buffers,
+                            mio_tokens: &mut *mio_tokens,
+                            active_mio_slots: &mut *active_mio_slots,
+                            free_slots: &mut *free_slots,
+                        },
+                    );
+                    self.recycle_io_slot(io_token);
+                    return Err(IoError::Other(
+                        "FixedFdInstall requires the io_uring backend".into(),
+                    ));
+                }
                 _ => {
                     registration_error = Some(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -4147,6 +4169,7 @@ impl AsRawFd for Op {
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
             Op::ReadMultishot { fd, .. } => fd,
+            Op::FixedFdInstall { fd, .. } => fd,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => fd_in,
             Op::WaitId { fd, .. } => fd,
             Op::SetXattr { fd, .. }

@@ -389,6 +389,9 @@ enum PendingOp {
     /// Long-lived multishot read arm (`Op::ReadMultishot`); same shared
     /// decoder and queue as `RecvMultishot`, distinct completion kind.
     ReadMultishot,
+    /// `IORING_OP_FIXED_FD_INSTALL` in flight; carries no kernel-visible
+    /// storage (the CQE result is the new fd number itself).
+    FixedFdInstall,
 }
 
 /// Registered fixed-buffer region a `READ_FIXED` filled, held until the
@@ -830,6 +833,25 @@ impl FileTarget {
         }
     }
 
+    /// Install this fixed-file slot as a fresh process fd
+    /// (`IORING_OP_FIXED_FD_INSTALL`). On the normal path there is no
+    /// slot, so callers refuse before reaching here; `Normal` maps to
+    /// the raw fd only to keep the `FileTarget` branching total.
+    #[inline]
+    fn fixed_fd_install(self, file_flags: u32) -> io_uring::squeue::Entry {
+        match self {
+            // No slot on this path; callers refuse before reaching here.
+            // `Fixed(0)` keeps the total-match shape without inventing an
+            // fd-as-slot reinterpretation.
+            FileTarget::Normal(_) => {
+                opcode::FixedFdInstall::new(types::Fixed(0), file_flags).build()
+            }
+            FileTarget::Fixed { index, .. } => {
+                opcode::FixedFdInstall::new(types::Fixed(index), file_flags).build()
+            }
+        }
+    }
+
     /// Read into a registered fixed buffer by index (`READ_FIXED`).
     #[inline]
     fn read_fixed(
@@ -966,6 +988,11 @@ fn kernel_supports_read_multishot() -> bool {
 /// Zero-copy msghdr send (`IORING_OP_SENDMSG_ZC`) landed in Linux 6.1.
 fn kernel_supports_send_msg_zc() -> bool {
     kernel_version_at_least(6, 1)
+}
+
+/// Fixed-fd install (`IORING_OP_FIXED_FD_INSTALL`) landed in Linux 6.8.
+fn kernel_supports_fixed_fd_install() -> bool {
+    kernel_version_at_least(6, 8)
 }
 
 /// Record a construction-time auto fallback: the feature resolved on as a
@@ -1207,6 +1234,7 @@ pub struct UringBackend {
     supports_send_zc: bool,
     supports_send_msg_zc: bool,
     supports_read_multishot: bool,
+    supports_fixed_fd_install: bool,
     /// High watermark for proactive submission. When pending SQEs reach this
     /// point, submit() flushes before the ring gets too full.
     flush_high_watermark: usize,
@@ -1284,7 +1312,8 @@ impl UringBackend {
             | Op::SendZc { fd, .. }
             | Op::SendMsgZc { fd, .. }
             | Op::RecvMultishot { fd, .. }
-            | Op::ReadMultishot { fd, .. } => Some(*fd),
+            | Op::ReadMultishot { fd, .. }
+            | Op::FixedFdInstall { fd, .. } => Some(*fd),
             Op::Nop
             | Op::Madvise { .. }
             | Op::SetXattrAt { .. }
@@ -2224,6 +2253,8 @@ impl UringBackend {
             probe.is_supported(opcode::SendMsgZc::CODE) && kernel_supports_send_msg_zc();
         let supports_read_multishot =
             probe.is_supported(opcode::ReadMulti::CODE) && kernel_supports_read_multishot();
+        let supports_fixed_fd_install =
+            probe.is_supported(opcode::FixedFdInstall::CODE) && kernel_supports_fixed_fd_install();
 
         // Provided buffer ring: a registration failure degrades with a
         // recorded resolution whenever the request was not explicit `on`
@@ -2403,6 +2434,7 @@ impl UringBackend {
             supports_send_zc,
             supports_send_msg_zc,
             supports_read_multishot,
+            supports_fixed_fd_install,
             flush_high_watermark,
             flush_batch_size,
             drain_batch_size,
@@ -3521,6 +3553,22 @@ impl UringBackend {
                     let entry = target(fd).read_multi(buf_group, 0, offset);
                     (entry, PendingOp::ReadMultishot)
                 }
+                Op::FixedFdInstall { fd, no_cloexec } => {
+                    // Slot-only opcode: insufficient kernel/feature state
+                    // refuses at submit (token-less), never queues a dying SQE.
+                    let supported = self.fixed_files_active() && self.supports_fixed_fd_install;
+                    let tgt = target(fd);
+                    if !supported || !matches!(tgt, FileTarget::Fixed { .. }) {
+                        self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
+                        return Err(IoError::Io(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "Op::FixedFdInstall requires the registered fixed-file table and Linux 6.8+ with IORING_OP_FIXED_FD_INSTALL support (submit via submit_with_descriptor)",
+                        )));
+                    }
+                    let file_flags = if no_cloexec { 1 } else { 0 };
+                    let entry = tgt.fixed_fd_install(file_flags);
+                    (entry, PendingOp::FixedFdInstall)
+                }
                 Op::PollAdd {
                     fd,
                     events,
@@ -4491,6 +4539,18 @@ unsafe fn reconstruct_completion(
             Err(IoError::Other(
                 "multishot read CQE reached the generic completion decoder".into(),
             ))
+        }
+        PendingOp::FixedFdInstall => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                // SAFETY: a successful install CQE transfers a fresh
+                // descriptor to this completion (measured VM probe:
+                // res is the new fd number, readable).
+                Ok(CompletionKind::FixedFdInstall {
+                    fd: unsafe { OwnedFd::from_raw_fd(result) },
+                })
+            }
         }
         PendingOp::Madvise => {
             if result < 0 {
@@ -7325,6 +7385,95 @@ mod fixed_resource_tests {
             Some(0),
             "the fixed-file reference is returned at terminal completion"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fixed_fd_install_delivers_a_readable_fresh_descriptor() {
+        // FIXED_FD_INSTALL twin of the fixed-file read: a persistent lease
+        // installs its slot on first sight; the install op then hands a
+        // fresh, readable fd back. Contract asserted behaviorally, not
+        // by SQE bytes: fresh fd != source fd, payload round-trips
+        // through the installed fd, and the no-cloexec flag lands.
+        let backend = UringBackend::new_with_options(
+            8,
+            UringOptions {
+                fixed_files: true,
+                ..UringOptions::default()
+            },
+        )
+        .expect("io_uring backend must be available");
+        assert!(backend.resolved_features().fixed_files);
+
+        if !kernel_supports_fixed_fd_install() || !backend.supports_fixed_fd_install {
+            // Below the 6.8 gate the op must refuse at submit, not hang.
+            let error = backend
+                .submit(Op::FixedFdInstall {
+                    fd: 0,
+                    no_cloexec: false,
+                })
+                .expect_err("install must refuse below kernel 6.8");
+            assert!(
+                matches!(&error, IoError::Io(e) if e.kind() == io::ErrorKind::Unsupported),
+                "gate refusal must be Unsupported, got: {error:?}"
+            );
+            return;
+        }
+
+        let path = temp_path("fixed-fd-install");
+        let payload = b"installed-fd-roundtrip-payload";
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("temp file");
+        file.write_all(payload).expect("seed file");
+        file.sync_all().expect("seed durability");
+
+        let lease = DescriptorLease::acquire(file.as_raw_fd()).expect("descriptor lease");
+        // Warm registration: the install op keys on the persistent lease's
+        // slot, installed on first sight inside the submit path.
+        let token = backend
+            .submit_with_descriptor(
+                Op::FixedFdInstall {
+                    fd: file.as_raw_fd(),
+                    no_cloexec: true,
+                },
+                lease,
+            )
+            .expect("install admission");
+        match complete_token(&backend, token).expect("install completion") {
+            CompletionKind::FixedFdInstall { fd } => {
+                assert_ne!(
+                    fd.as_raw_fd(),
+                    file.as_raw_fd(),
+                    "install must hand a fresh descriptor"
+                );
+                // no_cloexec: FD_CLOEXEC must be clear.
+                let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+                assert!(flags >= 0, "installed fd must be live");
+                assert_eq!(
+                    flags & libc::FD_CLOEXEC,
+                    0,
+                    "NO_CLOEXEC flag must clear FD_CLOEXEC"
+                );
+                // The installed fd names the same file: read the payload back.
+                let installed = std::fs::File::from(fd);
+                let mut got = vec![0u8; payload.len()];
+                use std::os::unix::fs::FileExt as _;
+                let n = installed
+                    .read_at(&mut got, 0)
+                    .expect("read through installed fd");
+                assert_eq!(n, payload.len());
+                assert_eq!(&got, payload, "installed fd must read the exact payload");
+            }
+            other => panic!("unexpected install completion: {other:?}"),
+        }
+        // Slot + lease accounting must be back to rest after terminal CQE.
+        assert_eq!(backend.pending_operation_count(), 0);
+        assert_eq!(backend.retained_descriptor_count(), 0);
         let _ = std::fs::remove_file(&path);
     }
 

@@ -1526,6 +1526,27 @@ pub enum Op {
         len: u32,
         offset: u64,
     },
+    /// Install one registered-file slot as a fresh process fd
+    /// (`IORING_OP_FIXED_FD_INSTALL`, Linux 6.8+).
+    ///
+    /// Ring-only half of the fixed-file pair: the slot named by `fd`
+    /// must already be registered (here: installed by the backend's
+    /// fixed-file table on first sight of a persistent lease), and the
+    /// completion owns the newly created descriptor, exactly like
+    /// `OpenAt`. `no_cloexec` writes `IORING_FIXED_FD_NO_CLOEXEC` into
+    /// `install_fd_flags`. Requires the fixed-file feature on and
+    /// kernel 6.8+; submits without support are refused at the
+    /// scheduler, never queued. The readiness backend refuses
+    /// explicitly (no registered-table notion); a plain `dup` is the
+    /// documented substitute there.
+    /// Architecture audit: shard-local pending op only; the new
+    /// descriptor is born inside the completion value. No shared state,
+    /// locks, atomics, runtime creation, blocking calls on the shard
+    /// thread, or cross-core traffic.
+    FixedFdInstall {
+        fd: i32,
+        no_cloexec: bool,
+    },
 }
 
 /// A unique identifier for a submitted I/O operation.
@@ -1788,6 +1809,11 @@ pub enum CompletionKind {
     ReadMultishot {
         buffer_id: u16,
         data: Buffer,
+    },
+    /// Freshly installed fd from `Op::FixedFdInstall`: single owner is
+    /// this completion, exactly like `Accept`.
+    FixedFdInstall {
+        fd: OwnedFd,
     },
 }
 
