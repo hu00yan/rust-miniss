@@ -1595,3 +1595,30 @@ panic 文本，确切断言行待下次全目标复现时捕获。
 
 **处置**：open。按 MUST NOT #9 待独立隔离：下次复现捕获 panic 原文后写单跑探针；
 不抬 timeout、不重跑刷绿。此条不阻塞本批提交，`test-regular` 串行形态下该例无此问题。
+
+## drop_with_accept_in_flight io_uring 腿发布 Drained（2026-12-13，open）
+
+**现象（measured）**：VM io_uring 腿（内核 `7.2.12-orbstack-00394-gbecdd6130068`）
+单跑 `quic_shutdown_props::drop_with_accept_in_flight_publishes_timed_out`
+失败，panic 原文：`assertion left == right failed: an accept in flight
+across the close must drain to TimedOut inside the bound, never to a
+silent Drained`（left=Drained，0.14s 内失败——状态读到时已是 Drained，
+非等满 bound）。同命令 epoll 腿绿（3.11s）。发布 `Drained` 的唯一出口是
+`wait_idle()` 在 bound 内完成（`src/quic/shutdown.rs` bounded_drain）。
+
+**探针改版（measured）**：冻结由墙钟 `busy_spin_poll(3s)` 改为事件释放
+`busy_spin_until_released`（`tests/common/probe.rs`），freeze admission
+挪到 tracked/engaged receipt 之后（否则 spin 抢占 shard 首轮、client
+首 flight 发不出——上一跑 panic 为 tracked receipt 的 TimeoutError）。
+epoll 腿改版后 5.08s/3.11s 两跑均绿且不再依赖 1s 时序余量；io_uring 腿
+改版后暴露：endpoint 在 bound 内即 idle。此前墙钟版在 io_uring 的绿依赖
+3s 冻结跨过 bound 恰好挡住 idle 时序（inferred），不是后端语义保证。
+
+**定性（inferred）**：待隔离。可能机制：io_uring 腿上未完成握手的
+connection 在 endpoint close 时被直接移除（不等 3×PTO），或 server driver
+在同 shard 的轮次使 wait_idle 更早完成。需单跑探针量化 close→idle 时长
+与 connection 状态后再定处置；不抬 bound、不重跑刷绿。
+
+**处置**：open。探针改版已提交（epoll 腿更确定；io_uring 腿失败文本
+保留在案）。`test-regular` 串行形态下该例在 io_uring 腿的历史结果见
+findings #66、S3 及本条。

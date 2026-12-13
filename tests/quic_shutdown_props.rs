@@ -315,10 +315,15 @@ fn guard_drop_reports_drain_outcome() {
 ///    calls `Incoming::accept()`, so the connection is tracked by the endpoint
 ///    (`recv_state.connections`) exactly like `QuicAcceptor`'s accept point,
 ///    and `Connecting` is never polled: the accept is in flight,
-/// 3. the client's shard is frozen with one `busy_spin_poll` turn
-///    (`tests/common/probe.rs`) right after its first flight, so its handshake
-///    can never finish — the in-flight accept stays in flight for the whole
-///    probe instead of for the ~3 s the load race produced,
+/// 3. the client's shard is frozen with one event-released spin turn
+///    (`tests/common/probe.rs::busy_spin_until_released`) right after its
+///    first flight, so its handshake can never finish — the in-flight
+///    accept stays in flight for the whole probe instead of for the
+///    ~3 s the load race produced. The freeze is released explicitly
+///    only after the outcome was observed (findings #66 follow-up: a
+///    wall-clock freeze left only a 1 s margin over the 2 s drain
+///    bound, which full-suite load ate — the frozen shard thawed
+///    before the bound expired and the endpoint idled into `Drained`),
 /// 4. the guard is dropped (endpoint closed) with that accept in flight.
 ///
 /// Pinned outcome: the drop path publishes the truthful terminal `TimedOut`
@@ -392,15 +397,20 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
         client.set_default_client_config(client_config(&cert));
         let connecting = client.connect(addr, "localhost").expect("connect");
 
-        // Freeze the client's shard after its first flight (the arrival
-        // receipt below proves the flight left) and before it can act on the
-        // server's response, so the server-side handshake can never finish.
+        // Freeze the client's shard after its first flight and before
+        // it can act on the server's response, so the server-side
+        // handshake can never finish. Event-released: the freeze is
+        // lifted only after the drain outcome was observed below, so
+        // load cannot thaw it early.
+        //
+        // The freeze task is admitted only *after* the tracked/engaged
+        // receipts below prove the first flight already reached the
+        // server. Admitting it earlier lets the spin win the shard's
+        // first turn and starve the client driver before its flight
+        // leaves — the flight then never arrives and the tracked
+        // receipt times out instead (measured on the io_uring leg).
         let (spin_entered_tx, spin_entered_rx) = std::sync::mpsc::sync_channel(1);
-        client_runtime
-            .start_on(0, move || {
-                probe::busy_spin_poll(Duration::from_secs(3), spin_entered_tx)
-            })
-            .expect("admit client freeze");
+        let freeze_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // Receipt: the arrival is tracked at the endpoint while the accept is
         // still unobserved by the application.
@@ -416,6 +426,12 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
             .await
             .expect("accept point engaged bounded")
             .expect("accept point engaged");
+        client_runtime
+            .start_on(0, {
+                let freeze_released = Arc::clone(&freeze_released);
+                move || probe::busy_spin_until_released(spin_entered_tx, freeze_released, BOUND)
+            })
+            .expect("admit client freeze");
         spin_entered_rx
             .recv_timeout(BOUND)
             .expect("client shard frozen");
@@ -439,10 +455,11 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
              bound, never to a silent Drained"
         );
 
-        // Release the accept only after the outcome was observed, then tear
-        // the probe down in order: client endpoint, accept point, then the
-        // frozen client shard.
+        // Release the accept and the client freeze only after the outcome
+        // was observed, then tear the probe down in order: client
+        // endpoint, accept point, then the frozen client shard.
         let _ = release_tx.send(());
+        freeze_released.store(true, std::sync::atomic::Ordering::Release);
         rust_miniss::timer::timeout(BOUND, done_rx)
             .await
             .expect("accept point released bounded")
