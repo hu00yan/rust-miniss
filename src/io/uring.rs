@@ -271,6 +271,11 @@ enum PendingOp {
     Splice,
     /// Dual-descriptor tee in flight; same lease shape as `Splice`.
     Tee,
+    /// `waitid(P_PIDFD)` in flight; `storage` is the kernel-filled
+    /// `siginfo_t` the terminal CQE copies fields out of.
+    WaitId {
+        storage: Box<libc::siginfo_t>,
+    },
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1139,6 +1144,7 @@ impl UringBackend {
             | Op::OpenAt { .. }
             | Op::SocketBindListener { .. } => None,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => Some(*fd_in),
+            Op::WaitId { fd, .. } => Some(*fd),
         }
     }
 
@@ -2779,6 +2785,7 @@ impl UringBackend {
         // per-slot lease table after the match.
         let leased_raw_fd: Option<RawFd> =
             descriptor_lease.as_ref().map(DescriptorLease::as_raw_fd);
+        let leased_raw_fd_copy = leased_raw_fd;
         let target = move |fd: RawFd| -> FileTarget {
             let raw = leased_raw_fd.unwrap_or(fd);
             match fixed_file {
@@ -3382,6 +3389,25 @@ impl UringBackend {
                         }
                     };
                     (entry, PendingOp::Tee)
+                }
+                Op::WaitId { fd, options } => {
+                    let storage = Box::new(unsafe { std::mem::zeroed::<libc::siginfo_t>() });
+                    // WAITID's `id` is the pidfd number itself, not a
+                    // fixed-file slot: name the lease's dup'ed number
+                    // (the `target` Normal value), never the caller's
+                    // original and never a fixed-table index.
+                    let id_raw = match target(fd) {
+                        FileTarget::Normal(raw) => raw,
+                        FileTarget::Fixed { .. } => leased_raw_fd_copy.unwrap_or(fd),
+                    };
+                    let entry = opcode::WaitId::new(
+                        libc::P_PIDFD as libc::idtype_t,
+                        id_raw as libc::id_t,
+                        options,
+                    )
+                    .infop(&*storage as *const libc::siginfo_t)
+                    .build();
+                    (entry, PendingOp::WaitId { storage })
                 }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
@@ -4040,6 +4066,18 @@ unsafe fn reconstruct_completion(
             } else {
                 Ok(CompletionKind::Tee {
                     bytes_transferred: result as usize,
+                })
+            }
+        }
+        PendingOp::WaitId { storage } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::WaitId {
+                    signo: storage.si_signo,
+                    code: storage.si_code,
+                    status: storage.si_status(),
+                    pid: storage.si_pid(),
                 })
             }
         }

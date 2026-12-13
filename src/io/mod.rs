@@ -1245,6 +1245,17 @@ pub enum Op {
         len: u32,
         flags: u32,
     },
+    /// `waitid(P_PIDFD, id, infop, options)`: `fd` is the pidfd; the
+    /// kernel writes a `siginfo_t` into backend-owned storage which
+    /// the terminal completion copies field-wise into
+    /// `CompletionKind::WaitId`. The pidfd rides the primary lease.
+    /// Architecture audit: shard-local pending op plus one lease;
+    /// no shared state, locks, atomics, runtime creation, blocking
+    /// calls on the shard thread, or cross-core traffic.
+    WaitId {
+        fd: i32,
+        options: i32,
+    },
     Close {
         fd: i32,
     },
@@ -1494,6 +1505,14 @@ pub enum CompletionKind {
     /// `tee(2)` terminal: bytes copied (source NOT consumed).
     Tee {
         bytes_transferred: usize,
+    },
+    /// `waitid` terminal: the four `siginfo_t` fields callers consume
+    /// (kernel-filled; copied out of backend storage before release).
+    WaitId {
+        signo: i32,
+        code: i32,
+        status: i32,
+        pid: i32,
     },
     Close,
     ReadFile {

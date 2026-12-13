@@ -289,6 +289,58 @@ pub async fn sym_link_at(target: &Path, linkpath: &Path) -> io::Result<()> {
     run_path_op(op, CompletionKind::SymlinkAt).await
 }
 
+/// The four `siginfo_t` fields a `waitid` caller consumes, copied
+/// out of backend-owned kernel storage at the terminal completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitIdInfo {
+    pub signo: i32,
+    pub code: i32,
+    pub status: i32,
+    pub pid: i32,
+}
+
+/// Wait for the process named by `pidfd` (`waitid(P_PIDFD, ...)`).
+///
+/// Semantics mapping:
+///
+/// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+/// |---|---|---|---|
+/// | `waitid(P_PIDFD, fd, infop, options)` blocks until a state change | `wait_pidfd` submits one `Op::WaitId`; the pidfd rides the primary lease and the kernel fills backend-owned `siginfo_t` storage | never blocks the shard thread; the wait completes as a normal completion | `test_async_file_wait_pidfd_reports_exit_status` |
+///
+/// Architecture audit: one leased op on the existing shard backend;
+/// the `siginfo_t` storage is a boxed pending-op field owned by the
+/// slab slot (no heap sharing, no cross-core traffic, no locks or
+/// atomics, no runtime creation).
+pub async fn wait_pidfd(pidfd: &AsyncFile, options: i32) -> io::Result<WaitIdInfo> {
+    let op = Op::WaitId {
+        fd: pidfd.descriptor.as_raw_fd(),
+        options,
+    };
+    let token = with_io_state(|state| {
+        state
+            .io_backend
+            .submit_with_descriptor(op, pidfd.descriptor.lease())
+    });
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    match completion {
+        CompletionKind::WaitId {
+            signo,
+            code,
+            status,
+            pid,
+        } => Ok(WaitIdInfo {
+            signo,
+            code,
+            status,
+            pid,
+        }),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected completion kind",
+        )),
+    }
+}
+
 pub async fn advise_memory(addr: usize, len: usize, advice: i32) -> io::Result<()> {
     let op = Op::Madvise { addr, len, advice };
     let token = with_io_state(|state| state.io_backend.submit(op));

@@ -1330,3 +1330,52 @@ fn test_async_file_tee_to_copies_without_consuming() {
         }
     });
 }
+
+#[test]
+fn test_async_file_wait_pidfd_reports_exit_status() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            // fork a child that exits 42 immediately; waitid(P_PIDFD)
+            // through the async op must report it (VM probe measured:
+            // pidfd_open + waitid(P_PIDFD, WEXITED) -> si_status=42).
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork must succeed");
+            if pid == 0 {
+                unsafe { libc::_exit(42) };
+            }
+            let pfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            assert!(pfd >= 0, "pidfd_open must succeed: {}", std::io::Error::last_os_error());
+            use std::os::unix::io::FromRawFd;
+            let pidfd_file = unsafe { std::fs::File::from_raw_fd(pfd as i32) };
+            let pidfd = rust_miniss::fs::AsyncFile::from_std(pidfd_file).expect("pidfd wraps");
+            // pidfd becomes readable once the child exits; wait for
+            // that first because AsyncFile::from_std marks the fd
+            // O_NONBLOCK and waitid honours it (EAGAIN otherwise).
+            let mut pfd_poll = libc::pollfd {
+                fd: pfd as i32,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let polled = unsafe { libc::poll(&mut pfd_poll, 1, 5000) };
+            assert!(polled > 0, "child must exit promptly");
+            let info = rust_miniss::fs::wait_pidfd(&pidfd, libc::WEXITED)
+                .await
+                .expect("wait_pidfd must complete");
+            assert_eq!(info.status, 42, "child exit status surfaces");
+            assert_eq!(info.pid, pid, "reported pid is the waited child");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>(
+                f: &'a rust_miniss::fs::AsyncFile,
+            ) -> impl std::future::Future<Output = std::io::Result<rust_miniss::fs::WaitIdInfo>>
+                + 'a
+            {
+                rust_miniss::fs::wait_pidfd(f, 0)
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

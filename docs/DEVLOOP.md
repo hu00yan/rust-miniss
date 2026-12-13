@@ -260,3 +260,6 @@ Host incremental `cargo check --lib` ~1.5s; VM io_uring leg compile+pin ~6s, epo
 ## 2026-12-13 (TEE batch, measured)
 
 TEE took the SPLICE path verbatim (second lease pre-acquired, extra table install, mio `tee_pipes` thread-pool job). Two VM-caught pin bugs, both in the test rather than the implementation: `File::from_raw_fd` needed the `FromRawFd` trait in scope on the Linux branch, and the source pipe's owning `AsyncFile` must not drop before the non-consumption re-read (the wrapper owns the raw number the pin then reads). Lesson: when a pin wraps a raw fd in an owning type, every later raw use must be ordered against that owner's drop.
+## 2026-12-13 (WAITID batch, measured)
+
+WAITID's `id` field is the pidfd number, not a fixed-file slot: naming the lease dup'ed number (target Normal value) was the fix after the first VM run returned status=0 from waiting the wrong object. Two VM-only compile catches: `siginfo_t::si_status/si_pid` are unsafe accessors in libc (mio side needed explicit unsafe blocks), and `deny(warnings)` rejected the unused `mut` on the boxed storage. The epoll pin polls the pidfd readable before waiting because `AsyncFile::from_std` sets O_NONBLOCK and waitid honours it with EAGAIN.

@@ -337,6 +337,45 @@ fn ftruncate_file(fd: RawFd, len: u64) -> io::Result<CompletionKind> {
 /// `tee(2)` on Linux; every other platform reports `Unsupported`.
 /// Runs on the file thread pool; both ends are pipe ends held by
 /// leases cloned into the job (primary + backend-acquired second).
+/// `waitid(P_PIDFD, ...)` on Linux; every other platform reports
+/// `Unsupported`. Runs on the file thread pool; the pidfd is held by
+/// the slot lease cloned into the job.
+fn wait_pidfd_file(fd: RawFd, options: i32) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fd` is held by the caller's lease cloned into this
+        // job; `info` is zeroed stack storage the kernel fills.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PIDFD as libc::idtype_t,
+                fd as libc::id_t,
+                &mut info,
+                options,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: `info` was kernel-filled by the successful waitid above.
+            Ok(CompletionKind::WaitId {
+                signo: info.si_signo,
+                code: info.si_code,
+                status: unsafe { info.si_status() },
+                pid: unsafe { info.si_pid() },
+            })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, options);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "waitid(P_PIDFD) requires Linux",
+        ))
+    }
+}
+
 fn tee_pipes(fd_in: RawFd, fd_out: RawFd, len: u32, flags: u32) -> io::Result<CompletionKind> {
     #[cfg(target_os = "linux")]
     {
@@ -1587,6 +1626,36 @@ impl IoProvider for MioBackend {
                         }
                         let result = fallocate_file(fd_copy, offset_copy, len_copy, mode_copy)
                             .map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::WaitId { fd: _, options } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted waitid retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let options_copy = *options;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = wait_pidfd_file(fd_copy, options_copy).map_err(IoError::Io);
                         drop(worker_lease);
                         let _ = completed_tx.send((io_token_copy, result));
                         let _ = waker.wake();
@@ -3243,6 +3312,7 @@ impl AsRawFd for Op {
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => fd_in,
+            Op::WaitId { fd, .. } => fd,
             Op::Nop
             | Op::Madvise { .. }
             | Op::UnlinkAt { .. }
