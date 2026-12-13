@@ -243,3 +243,8 @@ Two-path ops reuse the owned-path shape from the unlink/mkdir batch; the only ne
 ## 2026-12-13 (openat batch, measured)
 
 Async open reuses the owned-path shape; the completion carrying `OwnedFd` needs no backend registry (the descriptor is born in the completion value). Host/macOS toolchain (1.96) compiled `buf.as_slice()` where the VM does not (`str_as_str` unstable) — rewritten with `as_ref`; two mio/uring fd-less arms were missed by the earlier regex (their `=> None,` endings differ), caught by VM compile errors, not by host check (io_uring code is cfg'd out on macOS). VM rebuild 40.05s was a cold target dir; the pins themselves run in 0.01s.
+
+
+## 2026-12-13 (shutdown batch, measured)
+
+The uring submit match binds by value, so `target(*fd).shutdown(*how)` is `E0614`; the fix is `target(fd).shutdown(how)` (earlier batches wrote the same arm as a reference match). `SHUT_RD` is a platform split the host could mask: macOS discards buffered bytes on `shutdown(SHUT_RD)` while Linux keeps them readable until drained, so the portable pin asserts EOF-within-bound and gates the buffered assertion to Linux. QUIC parallel-run failures during this batch were isolated by baseline comparison plus serial/isolation runs and registered in `runtime-safety-findings.md` as a pre-existing parallel-sensitive finding rather than chased with reruns.

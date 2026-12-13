@@ -1451,3 +1451,22 @@ chaos 跑 5s），并断言生产默认值有限且非零。
 3. 容量上限仍然存在：本探针用 16 条，`ulimit -n` 为 1048575 的机器上攻击者可以
    开到 fd 上限；服务端没有 reserve，这一点仍应写进部署文档（截止时间把"无限期"
    变成"5s 窗口内"，不是把上限变成无限）。
+
+---
+
+## SHUTDOWN 批顺带登记：QUIC props 两项并行敏感失败（2026-12-13，open）
+
+**现象（measured）。** `cargo test --test test_protocols` 全量并行运行时，
+`quic_acceptor_props::inv4_metrics_fold_and_generator_truth` 与
+`quic_shutdown_props::guard_drop_reports_drain_outcome` 随机失败（两项不恒定同发，
+另两项 `drop_with_accept_in_flight_publishes_timed_out` /
+`real_flavor_schedule_integrity_and_quiescence` 在一次全量跑中也失败过）。
+单独运行、串行（`--test-threads=1`）运行、及两项成对并行连跑 5 次均通过。
+干净基线（stash 本批改动）曾出现 1/4 失败。本批改动只在
+net shutdown 路径与 io 三层，未触 QUIC 代码。
+
+**定性（inferred）。** 既有并行敏感失败：与 SHUTDOWN 批无因果关系；
+失败在两项并行成对时偶发、在隔离或串行时消失，未定位到共享状态根因前不宣称修复。
+
+**处置：open。** 后续按合同转换为确定性机制探针（隔离共享计时器/注册表状态），
+禁止以重跑刷绿结案。

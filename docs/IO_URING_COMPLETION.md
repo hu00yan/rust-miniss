@@ -50,6 +50,9 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_LINKAT` | `fs::hard_link_at` (flags 0, never `AT_SYMLINK_FOLLOW`) | io_uring `IORING_OP_LINKAT`; epoll thread pool `linkat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at`, `test_async_file_two_path_ops_match_name_model` |
 | `IORING_OP_SYMLINKAT` | `fs::sym_link_at` (target bytes stored verbatim) | io_uring `IORING_OP_SYMLINKAT` (builder order is fd-first, unlike `symlinkat(2)`); epoll thread pool `symlinkat(2)`; macOS `Unsupported` | `test_async_file_rename_link_symlink_at` |
 | `IORING_OP_OPENAT` | `AsyncFile::open_at(path, flags)` with `OPEN_*` words; `O_NONBLOCK` force-added; create mode `OPEN_MODE_DEFAULT` (0o666, umask applies); new descriptor born in the completion and wrapped directly | io_uring `IORING_OP_OPENAT` (path owned by the slab pending op); epoll thread pool `openat(2)`; macOS `Unsupported` | `test_async_file_open_at_round_trips`, `test_async_file_open_at_matches_reference_model` |
+| `IORING_OP_SHUTDOWN` | `TcpStream::shutdown_read`/`shutdown_write`/`shutdown_both` (private `run_shutdown` + `Op::Shutdown{fd, how}`); `poll_close` parks on the same op instead of an inline `libc::shutdown`, falling back to inline only when submit is refused admission. No inherent `shutdown(how)` — it would shadow `AsyncWriteExt::shutdown`. | io_uring `IORING_OP_SHUTDOWN` (`how` in `sqe.len`, `Fd`/`Fixed` both constructible); epoll thread pool `shutdown(2)`; macOS via mio too (shutdown exists on all Unix) | `native_tcp_stream_shutdown_write_sends_eof_but_stays_readable`, `native_tcp_stream_shutdown_read_reports_eof`, `native_tcp_stream_shutdown_both_closes_both_directions` |
+
+`SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
 
 Both are fd-based unit completions mirroring `Fsync` exactly:
 `Op`/`CompletionKind` (`src/io/mod.rs`), `PendingOp` + `FileTarget`
@@ -70,8 +73,7 @@ flaky timing symptom.
 - **P1 path operations:** `OPENAT2` (needs a `libc::open_how` owner in
   `PendingOp` and a flags-plus-how API; `OPENAT` covers the common
   cases with flag words today).
-- **P2 syscalls:** `EPOLL_CTL`, `SPLICE`, `TEE`, `SHUTDOWN` (likely folds
-  into existing socket close shapes), `WAITID`, `FUTEX_WAIT/WAKE/WAITV`,
+- **P2 syscalls:** `EPOLL_CTL`, `SPLICE`, `TEE`, `WAITID`, `FUTEX_WAIT/WAKE/WAITV`,
   `SOCKET`, `BIND`, `LISTEN` (accept-listener construction is sync today).
 - **P2 kernel timeouts:** `TIMEOUT`, `TIMEOUT_REMOVE`, `LINK_TIMEOUT` —
   evaluate against the timer wheel before adding; linked timeouts only

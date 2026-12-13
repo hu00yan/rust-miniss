@@ -49,7 +49,7 @@
 //! | `poll_write`: return the bytes written, `Ok(0)` is not EOF | delegates to `futures::io::AsyncWrite::poll_write` (borrowed write family) | same async wait; a partial write returns its count and the caller loops (`write_all`) | `native_tcp_stream_roundtrip_without_compat` |
 //! | `poll_write_vectored` + `is_write_vectored()` | real `writev`; this impl reports `true` (the same claim `HyperWrite` makes on the same code path) | none | `native_tcp_stream_reports_vectored_writes` |
 //! | `poll_flush` | delegates to `futures::io::AsyncWrite::poll_flush`; miniss has no user-space write buffer, so it completes immediately | never waits | `native_tcp_stream_roundtrip_without_compat` |
-//! | `poll_shutdown`: flush then close the write side | delegates to `poll_close` = `shutdown(fd, SHUT_WR)` — half-close, the socket stays readable | none | `native_tcp_stream_shutdown_sends_eof_to_the_peer` |
+//! | `poll_shutdown`: flush then close the write side | delegates to `poll_close`, which submits `Op::Shutdown{SHUT_WR}` and parks until the backend completion (inline `shutdown(2)` only on submit failure) — half-close, the socket stays readable | awaits the completion across re-polls | `native_tcp_stream_shutdown_sends_eof_to_the_peer`; the `shutdown_read`/`shutdown_write`/`shutdown_both` rows are pinned by `native_tcp_stream_shutdown_read_reports_eof`, `native_tcp_stream_shutdown_write_sends_eof_but_stays_readable`, `native_tcp_stream_shutdown_both_closes_both_directions` |
 //!
 //! Two global differences apply to every row above:
 //!
@@ -171,7 +171,7 @@ impl ::tokio::io::AsyncWrite for AsyncTcpStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // `poll_close` is `shutdown(fd, SHUT_WR)`: half-close, still readable.
+        // `poll_close` half-closes via `Op::Shutdown{SHUT_WR}`: the socket stays readable.
         futures::io::AsyncWrite::poll_close(self, cx)
     }
 }

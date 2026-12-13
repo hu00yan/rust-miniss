@@ -720,6 +720,61 @@ impl AsyncTcpStream {
         Ok(())
     }
 
+    /// Submits one `Op::Shutdown` for `how` (`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`)
+    /// and maps the terminal completion. Mirrors `AsyncFile::run`: the op is
+    /// leased against this stream's registered descriptor, so both backends
+    /// track it by lease instead of re-duplicating the fd.
+    ///
+    /// # Semantics mapping
+    ///
+    /// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | `shutdown(fd, SHUT_RD)` | `shutdown_read` | awaits the backend completion; no owner-thread syscall | `native_tcp_stream_shutdown_read_reports_eof` |
+    /// | `shutdown(fd, SHUT_WR)` | `shutdown_write`; also `futures::io::AsyncWrite::poll_close` / `HyperWrite::poll_shutdown` | same await; `poll_close` parks on re-poll instead (see `BorrowedWrite::poll_shutdown`) | `native_tcp_stream_shutdown_write_sends_eof_but_stays_readable`, `native_tcp_stream_shutdown_sends_eof_to_the_peer` |
+    /// | `shutdown(fd, SHUT_RDWR)` | `shutdown_both` | awaits the backend completion | `native_tcp_stream_shutdown_both_closes_both_directions` |
+    /// | `shutdown(fd, how)` on a non-socket | `ENOTSOCK` surfaces to the caller as the completion error | none | inherited from the backend completion path (no net-layer pin) |
+    ///
+    /// There is deliberately no inherent `shutdown(how)`: it would shadow
+    /// `AsyncWriteExt::shutdown(&mut self)` (the tokio/futures close-write
+    /// verb), which is pinned by `native_tcp_stream_shutdown_sends_eof_to_the_peer`
+    /// and stays reserved for the trait family.
+    ///
+    /// Architecture audit: one leased op on the existing shard backend — no
+    /// shared state, locks, atomics, runtime creation, blocking calls on the
+    /// owner thread, or cross-core traffic.
+    async fn run_shutdown(&self, how: i32) -> io::Result<()> {
+        let op = crate::io::Op::Shutdown {
+            fd: self.as_raw_fd(),
+            how,
+        };
+        let descriptor = self.descriptor_lease();
+        let token = with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
+        match crate::io::future::IoFuture::new(token).await? {
+            crate::io::CompletionKind::Shutdown => Ok(()),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unexpected completion for shutdown: {other:?}"),
+            )),
+        }
+    }
+
+    /// Half-close the read side: subsequent reads on this stream report EOF.
+    /// The write side stays open. See [`Self::run_shutdown`] for the mapping.
+    pub async fn shutdown_read(&self) -> io::Result<()> {
+        self.run_shutdown(libc::SHUT_RD).await
+    }
+
+    /// Half-close the write side: the peer observes EOF after the buffered
+    /// bytes; this stream stays readable.
+    pub async fn shutdown_write(&self) -> io::Result<()> {
+        self.run_shutdown(libc::SHUT_WR).await
+    }
+
+    /// Close both directions of the socket.
+    pub async fn shutdown_both(&self) -> io::Result<()> {
+        self.run_shutdown(libc::SHUT_RDWR).await
+    }
+
     /// Connects to the specified address.
     pub async fn connect<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
         use std::net::ToSocketAddrs;
@@ -1210,17 +1265,80 @@ pub mod borrowed {
         /// Rent write armed by a previous `EAGAIN`. Its pooled `Buffer` holds
         /// a copy of the caller's bytes while the socket is not writable.
         wait: Option<IoFuture>,
+        /// `Op::Shutdown` armed by `poll_close`, parked across re-polls the
+        /// same way `wait` parks a write. Kept separate so a pending close
+        /// can never alias an in-flight write.
+        shutdown_wait: Option<IoFuture>,
     }
 
     impl BorrowedWrite {
         pub(super) fn new() -> Self {
-            Self { wait: None }
+            Self {
+                wait: None,
+                shutdown_wait: None,
+            }
         }
 
         /// Cancel an armed write. Dropping the armed `IoFuture` cancels and
         /// discards the operation on the owning shard.
         pub(super) fn clear(&mut self) {
             self.wait = None;
+            self.shutdown_wait = None;
+        }
+
+        /// Parked half-close for `poll_close`: submit one `Op::Shutdown`
+        /// (`SHUT_WR`) leased against the stream descriptor and poll it
+        /// across re-polls until the backend completion lands. Only a
+        /// submit failure falls back to the pre-`Op::Shutdown` inline
+        /// `libc::shutdown(fd, SHUT_WR)` — a backend that refused admission
+        /// has no completion coming, so waiting would hang the close.
+        ///
+        /// Architecture audit: one leased op plus a stream-local parked
+        /// future — no shared state, locks, atomics, runtime creation,
+        /// blocking calls (fallback runs only on submit error), or
+        /// cross-core traffic.
+        pub(super) fn poll_shutdown(
+            &mut self,
+            state: &CpuIoState,
+            fd: RawFd,
+            lease: DescriptorLease,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.shutdown_wait.is_none() {
+                let op = Op::Shutdown {
+                    fd,
+                    how: libc::SHUT_WR,
+                };
+                match state.io_backend.submit_with_descriptor(op, lease) {
+                    Ok(token) => self.shutdown_wait = Some(IoFuture::new(token)),
+                    Err(_) => {
+                        // SAFETY: the descriptor lease keeps `fd` live for
+                        // this call; `shutdown` is the pre-existing inline
+                        // fallback, preserved verbatim.
+                        let result = unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+                        return if result == 0 {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Ready(Err(io::Error::last_os_error()))
+                        };
+                    }
+                }
+            }
+            let mut future = self
+                .shutdown_wait
+                .take()
+                .expect("armed shutdown polled without an operation");
+            match Pin::new(&mut future).poll(cx) {
+                Poll::Pending => {
+                    self.shutdown_wait = Some(future);
+                    Poll::Pending
+                }
+                Poll::Ready(Ok(CompletionKind::Shutdown)) => Poll::Ready(Ok(())),
+                Poll::Ready(Ok(other)) => {
+                    Poll::Ready(Err(unexpected_completion(other, "borrowed shutdown")))
+                }
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err.into())),
+            }
         }
 
         /// Poll the armed rent write. On completion returns the byte count the
@@ -1440,15 +1558,15 @@ impl AsyncWrite for AsyncTcpStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        // SAFETY: the descriptor is live for the duration of this call.
-        let result = unsafe { libc::shutdown(this.as_raw_fd(), libc::SHUT_WR) };
-        if result == 0 {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Ready(Err(io::Error::last_os_error()))
-        }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        with_io_state(|state| {
+            // SAFETY: AsyncTcpStream has no self-referential fields; poll only
+            // mutates fields in place and never moves them out of the pin.
+            let this = self.as_mut().get_mut();
+            let fd = this.as_raw_fd();
+            let descriptor = this.descriptor_lease();
+            this.write.poll_shutdown(state, fd, descriptor, cx)
+        })
     }
 }
 

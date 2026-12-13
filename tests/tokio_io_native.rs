@@ -17,7 +17,7 @@
 //! the native API) are pinned with type assertions: removing the promise makes
 //! this test binary fail to compile, which is a failure, not a hang.
 
-use std::io::{IoSlice, Read as _};
+use std::io::{IoSlice, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::time::Duration;
 
@@ -131,6 +131,112 @@ fn native_tcp_stream_shutdown_sends_eof_to_the_peer() {
     let mut received = Vec::new();
     peer.read_to_end(&mut received)
         .expect("read to EOF must succeed once the half-close lands");
+    assert_eq!(received, b"bye");
+}
+
+#[test]
+fn native_tcp_stream_shutdown_write_sends_eof_but_stays_readable() {
+    let (mut stream, mut peer) = connected_pair();
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        timer::timeout(BOUND, async {
+            stream
+                .write_all(b"bye")
+                .await
+                .expect("write before shutdown");
+            stream.flush().await.expect("flush");
+            stream
+                .shutdown_write()
+                .await
+                .expect("shutdown_write must complete");
+        })
+        .await
+        .expect("write + shutdown_write must complete within the bound");
+    });
+
+    // Outside the shard: the peer sees the payload, then EOF from the FIN.
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received)
+        .expect("read to EOF after shutdown_write");
+    assert_eq!(received, b"bye");
+
+    // The half-close is one-directional: the peer can still write and the
+    // miniss side can still read.
+    peer.write_all(b"ack").expect("peer write after EOF");
+    runtime.block_on(async {
+        let mut echoed = [0u8; 3];
+        timer::timeout(BOUND, stream.read_exact(&mut echoed))
+            .await
+            .expect("read after shutdown_write must complete within the bound")
+            .expect("read after shutdown_write");
+        assert_eq!(&echoed, b"ack");
+    });
+}
+
+#[test]
+fn native_tcp_stream_shutdown_read_reports_eof() {
+    let (mut stream, mut peer) = connected_pair();
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        timer::timeout(BOUND, async {
+            peer.write_all(b"data").expect("peer write");
+            stream
+                .shutdown_read()
+                .await
+                .expect("shutdown_read must complete");
+            // Divergence between platforms after `SHUT_RD`: Linux still
+            // serves bytes already queued and reports EOF once drained;
+            // macOS drops the queue and reports EOF immediately. Both then
+            // keep reporting EOF, which is the portable contract the pin
+            // asserts: loop reads until EOF and never blocks past the bound.
+            #[cfg(target_os = "linux")]
+            {
+                let mut buf = [0u8; 4];
+                stream
+                    .read_exact(&mut buf)
+                    .await
+                    .expect("Linux: buffered bytes still readable");
+                assert_eq!(&buf, b"data");
+            }
+            let mut buf = [0u8; 4];
+            let n = stream.read(&mut buf).await.expect("read to EOF");
+            assert_eq!(n, 0, "shutdown(SHUT_RD) must surface as EOF");
+        })
+        .await
+        .expect("shutdown_read path must complete within the bound");
+    });
+    let _ = &mut peer;
+}
+
+#[test]
+fn native_tcp_stream_shutdown_both_closes_both_directions() {
+    let (mut stream, mut peer) = connected_pair();
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        timer::timeout(BOUND, async {
+            stream
+                .write_all(b"bye")
+                .await
+                .expect("write before shutdown");
+            stream.flush().await.expect("flush");
+            stream
+                .shutdown_both()
+                .await
+                .expect("shutdown_both must complete");
+            let mut buf = [0u8; 4];
+            let n = stream
+                .read(&mut buf)
+                .await
+                .expect("read after shutdown_both");
+            assert_eq!(n, 0, "shutdown(SHUT_RDWR) must surface as EOF locally");
+        })
+        .await
+        .expect("shutdown_both path must complete within the bound");
+    });
+
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received)
+        .expect("peer must see EOF after shutdown_both");
     assert_eq!(received, b"bye");
 }
 

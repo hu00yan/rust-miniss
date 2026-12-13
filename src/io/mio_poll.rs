@@ -325,6 +325,21 @@ fn ftruncate_file(fd: RawFd, len: u64) -> io::Result<CompletionKind> {
     }
 }
 
+/// `shutdown(2)` (`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`) on every Unix — unlike
+/// the file ops it needs no Linux-only gate, so no platform reports
+/// `Unsupported`. Runs on the thread pool like `fallocate_file` so the
+/// owner's event loop never blocks on it.
+fn shutdown_socket(fd: RawFd, how: i32) -> io::Result<CompletionKind> {
+    // SAFETY: `fd` is held by the caller's descriptor lease for the
+    // duration of this call; `how` is a plain value.
+    let rc = unsafe { libc::shutdown(fd, how) };
+    if rc == 0 {
+        Ok(CompletionKind::Shutdown)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// `posix_fadvise(2)` on Linux; every other platform reports
 /// `Unsupported`. Unlike most syscalls this one returns the errno number
 /// directly (never -1 with `errno` set), so the helper maps the
@@ -1405,6 +1420,36 @@ impl IoProvider for MioBackend {
                         }
                         let result = fallocate_file(fd_copy, offset_copy, len_copy, mode_copy)
                             .map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::Shutdown { how, .. } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted shutdown retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let how_copy = *how;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = shutdown_socket(fd_copy, how_copy).map_err(IoError::Io);
                         drop(worker_lease);
                         let _ = completed_tx.send((io_token_copy, result));
                         let _ = waker.wake();
@@ -2868,6 +2913,7 @@ impl AsRawFd for Op {
             Op::Read { fd, .. } => fd,
             Op::WriteStatic { fd, .. } => fd,
             Op::Fsync { fd, .. } => fd,
+            Op::Shutdown { fd, .. } => fd,
             Op::Fdatasync { fd, .. } => fd,
             Op::Fallocate { fd, .. } => fd,
             Op::SyncFileRange { fd, .. } => fd,

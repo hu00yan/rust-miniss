@@ -1026,6 +1026,17 @@ pub enum Op {
     Fdatasync {
         fd: i32,
     },
+    /// Half-close a socket (`shutdown(2)` / `IORING_OP_SHUTDOWN`). `how` is
+    /// the raw `SHUT_RD`/`SHUT_WR`/`SHUT_RDWR` word. Carries the descriptor
+    /// lease like every fd op: the lease pins the socket identity to
+    /// terminal completion.
+    /// Architecture audit: shard-local `PendingOp` only (uring) or the
+    /// bounded thread pool (mio); no shared state, locks, atomics, runtime
+    /// creation, blocking calls on the owner thread, or cross-core traffic.
+    Shutdown {
+        fd: i32,
+        how: i32,
+    },
     /// Allocate or deallocate file space (`fallocate(2)` /
     /// `IORING_OP_FALLOCATE`). `mode` is the raw `fallocate` mode word
     /// (0 = allocate and extend the file size as needed).
@@ -1383,6 +1394,8 @@ pub enum CompletionKind {
     /// can tell which guarantee they were given, even when group commit served
     /// their request with a stronger `fsync(2)`.
     Fdatasync,
+    /// Terminal result of [`Op::Shutdown`].
+    Shutdown,
     /// Terminal result of [`Op::Fallocate`].
     Fallocate,
     /// Terminal result of [`Op::SyncFileRange`].

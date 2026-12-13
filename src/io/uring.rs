@@ -182,6 +182,7 @@ enum PendingOp {
     },
     Fsync,
     Fdatasync,
+    Shutdown,
     Fallocate,
     SyncFileRange,
     Ftruncate,
@@ -408,6 +409,18 @@ impl FileTarget {
                 } else {
                     entry.build()
                 }
+            }
+        }
+    }
+
+    /// `IORING_OP_SHUTDOWN`: `how` is the raw `SHUT_RD`/`SHUT_WR`/
+    /// `SHUT_RDWR` word, written to `sqe.len` by the opcode builder.
+    #[inline]
+    fn shutdown(self, how: i32) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::Shutdown::new(types::Fd(fd), how).build(),
+            FileTarget::Fixed { index, .. } => {
+                opcode::Shutdown::new(types::Fixed(index), how).build()
             }
         }
     }
@@ -1059,6 +1072,7 @@ impl UringBackend {
             | Op::WriteStatic { fd, .. }
             | Op::Fsync { fd }
             | Op::Fdatasync { fd }
+            | Op::Shutdown { fd, .. }
             | Op::Fallocate { fd, .. }
             | Op::SyncFileRange { fd, .. }
             | Op::Statx { fd, .. }
@@ -2517,6 +2531,10 @@ impl UringBackend {
                     let entry = target(fd).fsync(true);
                     (entry, PendingOp::Fdatasync)
                 }
+                Op::Shutdown { fd, how } => {
+                    let entry = target(fd).shutdown(how);
+                    (entry, PendingOp::Shutdown)
+                }
                 Op::Fallocate {
                     fd,
                     offset,
@@ -3192,6 +3210,13 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-result)))
             } else {
                 Ok(CompletionKind::Fdatasync)
+            }
+        }
+        PendingOp::Shutdown => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::Shutdown)
             }
         }
         PendingOp::Fallocate => {
