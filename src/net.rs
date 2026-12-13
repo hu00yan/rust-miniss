@@ -709,6 +709,46 @@ impl AsyncTcpStream {
         Ok(T::from(buffer))
     }
 
+    /// Send a rented buffer with a destination address using zero-copy
+    /// msghdr send (`IORING_OP_SENDMSG_ZC`, Linux 6.1+).
+    ///
+    /// The msghdr twin of [`send_zerocopy`](Self::send_zerocopy): on an
+    /// unconnected socket pass the peer address; on a connected stream
+    /// pass `None` and the kernel uses the connected peer. The caller's
+    /// buffer is returned on completion together with the byte count.
+    /// Platform and performance caveats are the same as
+    /// [`send_zerocopy`](Self::send_zerocopy): the zero-copy benefit needs
+    /// a real NIC; loopback sees a plain send.
+    pub async fn send_msg_zerocopy<T>(
+        &self,
+        data: T,
+        peer: Option<std::net::SocketAddr>,
+    ) -> io::Result<(usize, T)>
+    where
+        T: RentBuffer,
+    {
+        let fd = self.as_raw_fd();
+        let data: Buffer = data.into();
+        let op = crate::io::Op::SendMsgZc {
+            fd,
+            data,
+            addr: peer,
+        };
+        let descriptor = self.descriptor_lease();
+        let token = with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
+        let future = crate::io::future::IoFuture::new(token);
+        match future.await? {
+            crate::io::CompletionKind::SendMsgZc {
+                bytes_written,
+                data,
+            } => Ok((bytes_written, T::from(data))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unexpected completion for send_msg_zerocopy",
+            )),
+        }
+    }
+
     /// Write a static byte slice without copying it into an owned Buffer.
     pub async fn write_all_static(&self, mut data: &'static [u8]) -> io::Result<()> {
         while !data.is_empty() {

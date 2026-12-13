@@ -1477,6 +1477,20 @@ pub enum Op {
         fd: i32,
         data: Buffer,
     },
+    /// Zero-copy msghdr send (`IORING_OP_SENDMSG_ZC`, Linux 6.1+).
+    ///
+    /// Twin of [`Op::SendZc`] with a destination address: the backend
+    /// builds the `msghdr` (single iovec over `data`, `msg_name` copied
+    /// into backend-owned storage) and holds the caller's rented
+    /// [`Buffer`] until the terminal notification CQE. On the epoll
+    /// backend this is a plain `sendmsg` loopback of the same promise
+    /// (bytes written + buffer returned); zero-copy itself is a ring-only
+    /// property and needs a real NIC to matter.
+    SendMsgZc {
+        fd: i32,
+        data: Buffer,
+        addr: Option<SocketAddr>,
+    },
     /// Arm one long-lived multishot receive on `fd`.
     ///
     /// Requires the io_uring backend with a provided buffer ring
@@ -1722,6 +1736,10 @@ pub enum CompletionKind {
         data: Buffer,
     },
     SendZc {
+        bytes_written: usize,
+        data: Buffer,
+    },
+    SendMsgZc {
         bytes_written: usize,
         data: Buffer,
     },

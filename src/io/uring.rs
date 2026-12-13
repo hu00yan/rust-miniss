@@ -94,6 +94,31 @@ impl UdpMsg {
         this
     }
 
+    /// Build storage for a connected (address-less) send: `msg_name` is
+    /// null, the kernel uses the socket's peer.
+    fn new_connected_send(data: &Buffer) -> Box<Self> {
+        let mut this = Box::new(Self {
+            iov: iovec {
+                iov_base: data.as_ptr() as *mut _,
+                iov_len: data.len(),
+            },
+            // SAFETY: plain C storage; untouched on the connected path.
+            addr_storage: unsafe { std::mem::zeroed() },
+            // SAFETY: plain C storage; pointers are installed below.
+            msg: unsafe { std::mem::zeroed() },
+        });
+        this.msg = msghdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: (&mut this.iov) as *mut _,
+            msg_iovlen: 1,
+            msg_control: std::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        };
+        this
+    }
+
     #[inline]
     fn msg_ptr(&mut self) -> *mut msghdr {
         &mut self.msg as *mut _
@@ -169,6 +194,15 @@ enum PendingOp {
     /// Zero-copy send holding caller's owned buffer until terminal notification CQE.
     SendZc {
         data: Buffer,
+        first_result: Option<i32>,
+    },
+    /// `IORING_OP_SENDMSG_ZC` in flight: like `SendZc` plus the boxed
+    /// msghdr bundle (iovec + sockaddr storage) the SQE names. The bundle
+    /// is heap-allocated once (same shape as `UdpMsg`) so its address is
+    /// stable across slab moves.
+    SendMsgZc {
+        data: Buffer,
+        msg: Box<UdpMsg>,
         first_result: Option<i32>,
     },
     WriteStatic,
@@ -745,6 +779,19 @@ impl FileTarget {
         }
     }
 
+    /// Zero-copy msghdr send (`IORING_OP_SENDMSG_ZC`).
+    #[inline]
+    fn send_msg_zc(self, msg: *mut libc::msghdr) -> io_uring::squeue::Entry {
+        match self {
+            FileTarget::Normal(fd) => opcode::SendMsgZc::new(types::Fd(fd), msg)
+                .flags(SOCKET_SEND_FLAGS as u32)
+                .build(),
+            FileTarget::Fixed { index, .. } => opcode::SendMsgZc::new(types::Fixed(index), msg)
+                .flags(SOCKET_SEND_FLAGS as u32)
+                .build(),
+        }
+    }
+
     /// Read into a registered fixed buffer by index (`READ_FIXED`).
     #[inline]
     fn read_fixed(
@@ -871,6 +918,11 @@ fn kernel_supports_multishot_recv() -> bool {
 /// Zero-copy send (`IORING_OP_SEND_ZC`) landed in Linux 6.0.
 fn kernel_supports_send_zc() -> bool {
     kernel_version_at_least(6, 0)
+}
+
+/// Zero-copy msghdr send (`IORING_OP_SENDMSG_ZC`) landed in Linux 6.1.
+fn kernel_supports_send_msg_zc() -> bool {
+    kernel_version_at_least(6, 1)
 }
 
 /// Record a construction-time auto fallback: the feature resolved on as a
@@ -1110,6 +1162,7 @@ pub struct UringBackend {
     supports_multishot_accept: bool,
     /// Runtime probe result for IORING_OP_SEND_ZC (Linux 6.0+).
     supports_send_zc: bool,
+    supports_send_msg_zc: bool,
     /// High watermark for proactive submission. When pending SQEs reach this
     /// point, submit() flushes before the ring gets too full.
     flush_high_watermark: usize,
@@ -1185,6 +1238,7 @@ impl UringBackend {
             | Op::ReadRent { fd, .. }
             | Op::WriteRent { fd, .. }
             | Op::SendZc { fd, .. }
+            | Op::SendMsgZc { fd, .. }
             | Op::RecvMultishot { fd, .. } => Some(*fd),
             Op::Nop
             | Op::Madvise { .. }
@@ -1937,7 +1991,8 @@ impl UringBackend {
         flags: u32,
         deliver: &mut dyn FnMut(IoToken, Result<CompletionKind, IoError>),
     ) -> Option<bool> {
-        if !matches!(pending_ops.get(idx), Some(PendingOp::SendZc { .. })) {
+        let is_msg_zc = matches!(pending_ops.get(idx), Some(PendingOp::SendMsgZc { .. }));
+        if !is_msg_zc && !matches!(pending_ops.get(idx), Some(PendingOp::SendZc { .. })) {
             return None;
         }
 
@@ -1946,8 +2001,12 @@ impl UringBackend {
         if has_more {
             // First CQE of dual-CQE SendZc sequence (even if result < 0 on error).
             // Retain the buffer and slot in pending_ops until the NOTIF CQE arrives!
-            if let Some(PendingOp::SendZc { first_result, .. }) = pending_ops.get_mut(idx) {
-                *first_result = Some(result);
+            match pending_ops.get_mut(idx) {
+                Some(PendingOp::SendZc { first_result, .. })
+                | Some(PendingOp::SendMsgZc { first_result, .. }) => {
+                    *first_result = Some(result);
+                }
+                _ => {}
             }
             return Some(false);
         }
@@ -1962,14 +2021,27 @@ impl UringBackend {
             meta.discard_queued_results = false;
         }
 
-        let Some(PendingOp::SendZc { data, first_result }) = pending else {
-            return Some(true);
+        let (data, first_result, msg_pending) = match pending {
+            Some(PendingOp::SendZc { data, first_result }) => (data, first_result, None),
+            Some(PendingOp::SendMsgZc {
+                data,
+                msg,
+                first_result,
+            }) => (data, first_result, Some(msg)),
+            _ => return Some(true),
         };
+        // Keep the msghdr bundle alive until the terminal CQE is consumed.
+        let _msg_keepalive = msg_pending;
 
         if !discarded {
             let final_res = first_result.unwrap_or(result);
             let completion = if final_res < 0 {
                 Err(IoError::Io(io::Error::from_raw_os_error(-final_res)))
+            } else if is_msg_zc {
+                Ok(CompletionKind::SendMsgZc {
+                    bytes_written: final_res as usize,
+                    data,
+                })
             } else {
                 Ok(CompletionKind::SendZc {
                     bytes_written: final_res as usize,
@@ -2087,6 +2159,8 @@ impl UringBackend {
             && kernel_supports_multishot_accept();
         let supports_send_zc =
             probe.is_supported(opcode::SendZc::CODE) && kernel_supports_send_zc();
+        let supports_send_msg_zc =
+            probe.is_supported(opcode::SendMsgZc::CODE) && kernel_supports_send_msg_zc();
 
         // Provided buffer ring: a registration failure degrades with a
         // recorded resolution whenever the request was not explicit `on`
@@ -2264,6 +2338,7 @@ impl UringBackend {
             sqpoll_enabled,
             supports_multishot_accept,
             supports_send_zc,
+            supports_send_msg_zc,
             flush_high_watermark,
             flush_batch_size,
             drain_batch_size,
@@ -3310,6 +3385,28 @@ impl UringBackend {
                         },
                     )
                 }
+                Op::SendMsgZc { fd, data, addr } => {
+                    if !self.supports_send_msg_zc {
+                        self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
+                        return Err(IoError::Io(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "Op::SendMsgZc requires Linux 6.1+ kernel with IORING_OP_SENDMSG_ZC support",
+                        )));
+                    }
+                    let mut msg = match &addr {
+                        Some(addr) => UdpMsg::new_send(&data, addr),
+                        None => UdpMsg::new_connected_send(&data),
+                    };
+                    let entry = target(fd).send_msg_zc(msg.msg_ptr());
+                    (
+                        entry,
+                        PendingOp::SendMsgZc {
+                            data,
+                            msg,
+                            first_result: None,
+                        },
+                    )
+                }
                 Op::RecvMultishot { fd, buf_group } => {
                     // Multishot receive is only meaningful against a provided
                     // buffer ring: the kernel rejects IORING_RECV_MULTISHOT
@@ -3920,6 +4017,24 @@ unsafe fn reconstruct_completion(
                 Err(IoError::Io(io::Error::from_raw_os_error(-final_res)))
             } else {
                 Ok(CompletionKind::SendZc {
+                    bytes_written: final_res as usize,
+                    data,
+                })
+            }
+        }
+        PendingOp::SendMsgZc {
+            data,
+            msg,
+            first_result,
+        } => {
+            // Keep the address storage alive until consumed (kernel only
+            // reads it at submission; the iovec points at `data`).
+            let _ = &msg.addr_storage as *const _;
+            let final_res = first_result.unwrap_or(result);
+            if final_res < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-final_res)))
+            } else {
+                Ok(CompletionKind::SendMsgZc {
                     bytes_written: final_res as usize,
                     data,
                 })

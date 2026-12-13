@@ -1925,7 +1925,10 @@ impl IoProvider for MioBackend {
                         pending_ops[slot] = Some((io_token, op));
                     }
                 }
-                Op::WriteStatic { fd, .. } | Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => {
+                Op::WriteStatic { fd, .. }
+                | Op::WriteRent { fd, .. }
+                | Op::SendZc { fd, .. }
+                | Op::SendMsgZc { fd, .. } => {
                     let effective_fd = leased_fd.unwrap_or(*fd);
                     let mut source = mio::unix::SourceFd(&effective_fd);
                     if let Err(e) =
@@ -3799,6 +3802,46 @@ impl IoProvider for MioBackend {
                         })
                         .map_err(IoError::Io)
                     }
+                    Op::SendMsgZc { fd, data, addr } => {
+                        // Epoll bridge for the zero-copy msghdr promise:
+                        // a plain sendmsg to the same destination. There
+                        // is no ring and no NOTIF handshake on this backend,
+                        // so bytes-written + buffer-returned is the whole
+                        // contract; zero-copy itself is a ring-only property.
+                        let effective_fd = leased_fd.unwrap_or(fd);
+                        let sent = match addr {
+                            Some(peer) => {
+                                // SAFETY: UdpSocket temporarily wraps fd and
+                                // is converted back before drop.
+                                let socket =
+                                    unsafe { std::net::UdpSocket::from_raw_fd(effective_fd) };
+                                let sent = socket.send_to(data.as_ref(), peer);
+                                let _ = socket.into_raw_fd();
+                                sent
+                            }
+                            None => {
+                                // SAFETY: connected socket; write_no_sigpipe
+                                // keeps SIGPIPE out of the worker.
+                                let ret = unsafe {
+                                    write_no_sigpipe(
+                                        effective_fd,
+                                        data.as_ptr() as *const libc::c_void,
+                                        data.len(),
+                                    )
+                                };
+                                if ret < 0 {
+                                    Err(io::Error::last_os_error())
+                                } else {
+                                    Ok(ret as usize)
+                                }
+                            }
+                        };
+                        sent.map(|bytes_written| CompletionKind::SendMsgZc {
+                            bytes_written,
+                            data,
+                        })
+                        .map_err(IoError::Io)
+                    }
                     Op::Connect { fd, addr: _ } => {
                         let raw_fd = leased_fd.unwrap_or(fd);
                         // SAFETY: TcpStream temporarily wraps fd to call
@@ -4100,7 +4143,7 @@ impl AsRawFd for Op {
             Op::WriteVectored { fd, .. } => fd,
             Op::Connect { fd, .. } => fd,
             Op::ReadRent { fd, .. } => fd,
-            Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => fd,
+            Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } | Op::SendMsgZc { fd, .. } => fd,
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => fd_in,

@@ -1936,3 +1936,65 @@ fn test_async_file_kernel_timeout_fires_and_linked_read_cancels() {
         }
     });
 }
+
+/// SENDMSG_ZC gap pin: zero-copy msghdr send over a connected TCP pair.
+/// Behavioral contract: the peer receives exactly the payload bytes and
+/// the call returns the rented buffer with the full byte count. Kernel
+/// semantics are probed in the VM (dual-CQE + NOTIF); this pin asserts
+/// the user-visible outcome on both backends, not SQE shape.
+#[test]
+fn test_tcp_send_msg_zc_delivers_payload() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
+            use std::time::Duration;
+
+            let mut listener =
+                AsyncTcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+                    .expect("bind listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let payload: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+            let expected = payload.clone();
+
+            // Sender task: connect, then SENDMSG_ZC the full payload.
+            let client = AsyncTcpStream::connect(addr).await.expect("connect");
+            let (written, returned) = client
+                .send_msg_zerocopy(payload, None)
+                .await
+                .expect("send_msg_zerocopy");
+            assert_eq!(written, expected.len(), "full payload must be sent");
+            assert_eq!(returned.len(), expected.len(), "buffer returned whole");
+            drop(client);
+
+            // Receiver: accept and read exactly the payload, bounded.
+            let read_back = rust_miniss::timer::timeout(Duration::from_secs(5), async {
+                let (mut server, _) = listener.accept().await.expect("accept");
+                let mut got = Vec::new();
+                while got.len() < expected.len() {
+                    let chunk = vec![0u8; 4096];
+                    let (n, buf) = server.read_rent(chunk).await.expect("read_rent");
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                got
+            })
+            .await
+            .expect("receive must not time out");
+            assert_eq!(read_back, expected, "peer must receive exact payload bytes");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>(
+                s: &'a rust_miniss::net::AsyncTcpStream,
+            ) -> impl std::future::Future<Output = std::io::Result<(usize, Vec<u8>)>> + 'a
+            {
+                async move { s.send_msg_zerocopy(Vec::<u8>::new(), None).await }
+            }
+            let _ = _pin_shape;
+        }
+    });
+}
