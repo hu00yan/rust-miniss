@@ -272,3 +272,6 @@ libc's `futex_waitv.__reserved` is a `Padding<u32>` newtype (VM-only compile cat
 ## 2026-12-13 (xattr batch, measured)
 
 Three VM-only catches: pending-op fields that only the kernel reads trip `deny(warnings)` dead-code (bind-and-touch in the decode arm, same fix as WAITV storage); `Vec::truncate` cannot grow, so a size probe needs `resize`; ENODATA(61) maps to `ErrorKind::Uncategorized`, so pins must assert `raw_os_error`, not kind. C probes confirmed tmpfs user-xattr support and that NULL or dangling probe pointers both return the required size (the epoll leg's 0 was the truncate bug, not the pointer).
+## 2026-12-13 (openat2 batch, measured)
+
+Wrong syscall number (436 vs the aarch64-correct 437) makes every openat2 call fail `EINVAL` — indistinguishable from a resolver rejection, so probe plain-open first before pinning guard semantics. `libc::open_how` is non-exhaustive: struct-literal init is `E0639`; zeroed-plus-field-assign is the transcode (same shape as the futex_waitv reserved padding).

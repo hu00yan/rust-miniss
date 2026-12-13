@@ -1563,3 +1563,55 @@ fn test_async_file_xattr_roundtrip() {
         }
     });
 }
+
+#[test]
+fn test_async_file_open_at2_resolve_guards() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = std::env::temp_dir().join("miniss_openat2_probe_dir");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join("target.txt"), b"payload").expect("write target");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("target.txt", dir.join("link.txt")).expect("symlink");
+            let how = rust_miniss::fs::OpenHow {
+                flags: rust_miniss::fs::OPEN_READ_ONLY as u64,
+                mode: 0,
+                resolve: rust_miniss::fs::RESOLVE_NO_SYMLINKS,
+            };
+            let rejected = AsyncFile::open_at2(dir.join("link.txt"), how).await;
+            assert_eq!(
+                rejected.unwrap_err().raw_os_error(),
+                Some(libc::ELOOP),
+                "RESOLVE_NO_SYMLINKS must refuse a symlink component with ELOOP"
+            );
+            let plain = rust_miniss::fs::OpenHow {
+                flags: rust_miniss::fs::OPEN_READ_ONLY as u64,
+                mode: 0,
+                resolve: 0,
+            };
+            let file = AsyncFile::open_at2(dir.join("link.txt"), plain)
+                .await
+                .expect("plain openat2 follows the symlink");
+            let (n, buf) = file.read_at(0, 16).await.expect("read through openat2 file");
+            assert_eq!(&buf[..n], b"payload");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<AsyncFile>> + 'a {
+                async {
+                    let how = rust_miniss::fs::OpenHow {
+                        flags: 0,
+                        mode: 0,
+                        resolve: rust_miniss::fs::RESOLVE_NO_SYMLINKS,
+                    };
+                    AsyncFile::open_at2(std::path::Path::new("/nonexistent"), how).await
+                }
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

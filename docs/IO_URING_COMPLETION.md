@@ -58,6 +58,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_FUTEX_WAIT` / `IORING_OP_FUTEX_WAKE` | `fs::futex_wait(addr, val, mask, futex_flags)` / `fs::futex_wake(...) -> io::Result<usize>` (caller-owned shared word, no fd, no lease; futex2 flags `FUTEX_SIZE_*`/`FUTEX_PRIVATE` exported). | io_uring futex2 ops (fd-less; `sqe.fd` carries futex_flags, mask in `addr3`). epoll bridges to v1 `FUTEX_WAIT_BITSET`/`WAKE_BITSET` on the thread pool (U32 only; other sizes `Unsupported`). Value mismatch errors immediately on both legs (epoll `EAGAIN`; io_uring precheck `EINVAL` — pin asserts error, not kind). | `test_async_file_futex_wait_wake_roundtrip` |
 | `IORING_OP_FUTEX_WAITV` | `fs::futex_waitv(&[FutexWaitVEntry]) -> io::Result<usize>` (caller-owned shared words; entries copied into backend-owned storage at submit). | io_uring vectored op with a boxed pending-op array named by the SQE `addr`; epoll transcodes to `libc::futex_waitv` and issues `SYS_futex_waitv` on the thread pool (no timeout operand). | `test_async_file_futex_waitv_reports_woken_index` |
 | `IORING_OP_FSETXATTR` / `IORING_OP_FGETXATTR` | `AsyncFile::set_xattr(name, value, flags)` / `get_xattr(name, buf_len) -> Vec<u8>` / `remove_xattr(name)` (fd rides the primary lease; `buf_len == 0` is the size probe returning a required-length vector). | io_uring fd-form ops with backend-owned name/value copies in the pending op (Get buffer boxed before SQE construction). No removexattr opcode exists on this kernel generation, so the ring backend refuses `RemoveXattr` at submit with `Unsupported`; epoll performs `fremovexattr` on the thread pool. macOS `Unsupported` for all three. | `test_async_file_xattr_roundtrip` |
+| `IORING_OP_OPENAT2` | `AsyncFile::open_at2(path, OpenHow{flags, mode, resolve})` (public `RESOLVE_*` constants mirror the kernel bit names). | `OpenAt` twin with a backend-owned `how` copy in the pending op (boxed before the SQE on the ring; `libc::open_how` zeroed transcode on the epoll job). `O_NONBLOCK` force-added to `how.flags` like `open_at`. macOS `Unsupported`. | `test_async_file_open_at2_resolve_guards` |
 
 `SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
 
@@ -77,9 +78,6 @@ flaky timing symptom.
 
 ## Missing, VM-testable — sequenced
 
-- **P1 path operations:** `OPENAT2` (needs a `libc::open_how` owner in
-  `PendingOp` and a flags-plus-how API; `OPENAT` covers the common
-  cases with flag words today).
 - **P2 syscalls:** `EPOLL_CTL`.
   Listener construction: sync `bind`/`bind_reuse_port` remain; the async
   form is `bind_async`/`bind_reuse_port_async` (staged `SOCKET`+`BIND`+

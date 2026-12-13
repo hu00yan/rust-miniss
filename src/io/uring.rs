@@ -259,6 +259,11 @@ enum PendingOp {
     OpenAt {
         path: std::ffi::CString,
     },
+    #[allow(dead_code)]
+    OpenAt2 {
+        path: std::ffi::CString,
+        how: Box<types::OpenHow>,
+    },
     /// Staged listener construction (`Op::SocketBindListener`): the
     /// slab slot survives all three kernel stages (Socket CQE -> Bind
     /// CQE -> Listen CQE); `stage` names the SQE currently in flight.
@@ -1164,6 +1169,7 @@ impl UringBackend {
             | Op::LinkAt { .. }
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
+            | Op::OpenAt2 { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
@@ -3371,6 +3377,27 @@ impl UringBackend {
                         .build();
                     (entry, PendingOp::OpenAt { path: owned })
                 }
+                Op::OpenAt2 { dirfd, path, how } => {
+                    // Box the how storage before SQE construction so its
+                    // address survives the move into PendingOp and the slab.
+                    let owned_path = path.clone();
+                    let owned_how = Box::new(
+                        types::OpenHow::new()
+                            .flags(how.flags)
+                            .mode(how.mode)
+                            .resolve(how.resolve),
+                    );
+                    let entry =
+                        opcode::OpenAt2::new(types::Fd(dirfd), owned_path.as_ptr(), &*owned_how)
+                            .build();
+                    (
+                        entry,
+                        PendingOp::OpenAt2 {
+                            path: owned_path,
+                            how: owned_how,
+                        },
+                    )
+                }
                 Op::SocketBindListener {
                     addr,
                     backlog,
@@ -4187,6 +4214,17 @@ unsafe fn reconstruct_completion(
                 // set `O_NONBLOCK` because the submit flags forced it.
                 use std::os::fd::{FromRawFd, OwnedFd};
                 Ok(CompletionKind::OpenAt {
+                    fd: unsafe { OwnedFd::from_raw_fd(result) },
+                })
+            }
+        }
+        PendingOp::OpenAt2 { .. } => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                // SAFETY: same single-owner transfer as `PendingOp::OpenAt`.
+                use std::os::fd::{FromRawFd, OwnedFd};
+                Ok(CompletionKind::OpenAt2 {
                     fd: unsafe { OwnedFd::from_raw_fd(result) },
                 })
             }

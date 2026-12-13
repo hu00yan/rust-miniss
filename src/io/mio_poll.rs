@@ -905,6 +905,51 @@ fn bind_tcp_listener_socket(
     Ok(std::os::fd::OwnedFd::from(socket))
 }
 
+fn open_at2_path(
+    dirfd: i32,
+    path: std::ffi::CString,
+    how: crate::io::BackendOpenHow,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // `libc::open_how` is non-exhaustive for struct literals;
+        // zeroed storage plus field assignment is the transcode.
+        let mut raw: libc::open_how = unsafe { std::mem::zeroed() };
+        raw.flags = how.flags;
+        raw.mode = how.mode;
+        raw.resolve = how.resolve;
+        // SAFETY: `dirfd` is `AT_FDCWD` from the public API; `path`
+        // and `raw` are owned storage living for this call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dirfd as libc::c_int,
+                path.as_ptr(),
+                &raw as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: `fd` is the brand-new descriptor just returned by
+            // openat2; this `OwnedFd` is its single owner from here.
+            Ok(CompletionKind::OpenAt2 {
+                fd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
+            })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dirfd, path, how);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "openat2 requires Linux",
+        ))
+    }
+}
+
 fn open_at_path(
     dirfd: i32,
     path: std::ffi::CString,
@@ -1444,6 +1489,7 @@ impl IoProvider for MioBackend {
                 | Op::LinkAt { .. }
                 | Op::SymlinkAt { .. }
                 | Op::OpenAt { .. }
+                | Op::OpenAt2 { .. }
                 | Op::SocketBindListener { .. }
                 | Op::FutexWait { .. }
                 | Op::FutexWake { .. }
@@ -2526,6 +2572,32 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::OpenAt2 { dirfd, path, how } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let dir_copy = *dirfd;
+                    let owned = path.clone();
+                    let how_copy = *how;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = open_at2_path(dir_copy, owned, how_copy).map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::SocketBindListener {
                     addr,
                     backlog,
@@ -2750,6 +2822,7 @@ impl IoProvider for MioBackend {
             | Op::LinkAt { .. }
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
+            | Op::OpenAt2 { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
@@ -2953,6 +3026,7 @@ impl IoProvider for MioBackend {
                     | Op::LinkAt { .. }
                     | Op::SymlinkAt { .. }
                     | Op::OpenAt { .. }
+                    | Op::OpenAt2 { .. }
                     | Op::SocketBindListener { .. }
                     | Op::FutexWait { .. }
                     | Op::FutexWake { .. }
@@ -3730,6 +3804,7 @@ impl AsRawFd for Op {
             | Op::LinkAt { .. }
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
+            | Op::OpenAt2 { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }

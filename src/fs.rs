@@ -142,6 +142,30 @@ pub(crate) const OPEN_FORCE_NONBLOCK: i32 = libc::O_NONBLOCK;
 /// `std::fs::File::create`'s 0o666 policy).
 pub const OPEN_MODE_DEFAULT: u32 = 0o666;
 
+/// `openat2(2)` resolver flag: block mount-point crossings.
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+/// `openat2(2)` resolver flag: block procfs-style magic links.
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+/// `openat2(2)` resolver flag: block traversal through all symlinks.
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+/// `openat2(2)` resolver flag: block lexical `..` tricks escaping the dirfd.
+pub const RESOLVE_BENEATH: u64 = 0x08;
+/// `openat2(2)` resolver flag: treat the dirfd as a fake root.
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+/// `openat2(2)` resolver flag: only complete if resolution needs no IO.
+pub const RESOLVE_CACHED: u64 = 0x20;
+
+/// Resolver policy for [`AsyncFile::open_at2`]: a mirror of
+/// `struct open_how`. `flags` is the open flag word (the `OPEN_*`
+/// constants, as `u64`), `mode` applies only with `O_CREAT`, and
+/// `resolve` is a `RESOLVE_*` bit word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenHow {
+    pub flags: u64,
+    pub mode: u64,
+    pub resolve: u64,
+}
+
 /// Convert a path to the owned NUL-terminated bytes every backend
 /// carries. Interior NULs are rejected at the API boundary with
 /// `InvalidInput` before anything is submitted.
@@ -689,6 +713,55 @@ impl AsyncFile {
     }
 
     /// Opens an existing file in read-only mode.
+    /// Asynchronous `openat2(2)` (`IORING_OP_OPENAT2`): like
+    /// [`open_at`](Self::open_at), but the `how` word adds resolver
+    /// policy (`RESOLVE_*`) to the usual flag/mode pair. The
+    /// nonblocking invariant is force-added to `how.flags` exactly
+    /// as in `open_at`.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `openat2` resolves the path under `resolve` policy then opens, or fails with the kernel error (`ELOOP` under `RESOLVE_NO_SYMLINKS`) | `Ok(file)` only after the terminal completion; `how` is copied into the pending op per backend; the error kind surfaces unchanged | io_uring: one `IORING_OP_OPENAT2` through the ring (path + how owned by the pending op); mio/epoll: one `openat2` syscall on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_open_at2_resolve_guards` |
+    ///
+    /// Architecture audit: shard-local pending op plus owned path/how
+    /// allocations; the new descriptor is born inside the completion
+    /// and moved straight into the caller's `RegisteredDescriptor` —
+    /// no backend registry, shared state, locks, atomics, runtime
+    /// creation, blocking calls on the shard thread, or cross-core traffic.
+    pub async fn open_at2<P: AsRef<Path>>(path: P, how: OpenHow) -> io::Result<Self> {
+        let op = Op::OpenAt2 {
+            dirfd: libc::AT_FDCWD,
+            path: path_cstring(path.as_ref())?,
+            how: crate::io::BackendOpenHow {
+                flags: how.flags | OPEN_FORCE_NONBLOCK as u64,
+                mode: how.mode,
+                resolve: how.resolve,
+            },
+        };
+        let token = with_io_state(|state| state.io_backend.submit(op));
+        let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+        let fd = match completion {
+            CompletionKind::OpenAt2 { fd } => fd,
+            other => {
+                return Err(io::Error::other(format!(
+                    "open_at2 completed with a foreign completion kind: {other:?}"
+                )))
+            }
+        };
+        let file = {
+            use std::os::fd::{FromRawFd, IntoRawFd};
+            // SAFETY: `fd` was just produced by the backend open; wrapping
+            // it as a `std::fs::File` transfers its single ownership to
+            // the `RegisteredDescriptor` below (same shape as `open_at`).
+            let file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
+            Self::set_nonblocking(&file)?;
+            file
+        };
+        Ok(Self::from_nonblocking(file))
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = std::fs::File::open(path)?;
         Self::set_nonblocking(&file)?;

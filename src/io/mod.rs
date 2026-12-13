@@ -1000,6 +1000,16 @@ impl IoProvider for NoopIoProvider {
     }
 }
 
+/// Backend-neutral mirror of `struct open_how` (`openat2(2)`). The
+/// io_uring backend transcodes it into `types::OpenHow` and the mio
+/// backend into `libc::open_how`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendOpenHow {
+    pub flags: u64,
+    pub mode: u64,
+    pub resolve: u64,
+}
+
 /// One `futex_waitv` arm: a futex word address, the expected value,
 /// and futex2 flags. Backend-neutral (both backends transcode it).
 #[derive(Debug, Clone, Copy)]
@@ -1197,6 +1207,17 @@ pub enum Op {
         path: std::ffi::CString,
         flags: i32,
         mode: u32,
+    },
+    /// `openat2(2)` / `IORING_OP_OPENAT2`. Like `OpenAt`, but the
+    /// resolver policy rides along in a backend-owned `how` copy.
+    /// No lease: no caller-owned descriptor exists yet.
+    /// Architecture audit: shard-local pending op plus owned path/how
+    /// allocations only; no shared state, locks, atomics, runtime
+    /// creation, blocking calls on the shard thread, or cross-core traffic.
+    OpenAt2 {
+        dirfd: i32,
+        path: std::ffi::CString,
+        how: BackendOpenHow,
     },
     /// Create a listening TCP socket end-to-end (socket+bind+listen) as
     /// one backend operation: the descriptor is born inside the
@@ -1555,6 +1576,10 @@ pub enum CompletionKind {
     /// Terminal result of [`Op::OpenAt`]: the newly opened descriptor,
     /// owned by the completion until the caller wraps it.
     OpenAt {
+        fd: std::os::fd::OwnedFd,
+    },
+    /// Terminal result of [`Op::OpenAt2`]: the newly opened descriptor.
+    OpenAt2 {
         fd: std::os::fd::OwnedFd,
     },
     /// Terminal result of [`Op::SocketBindListener`]: the newly created
