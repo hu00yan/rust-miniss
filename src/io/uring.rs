@@ -1150,6 +1150,7 @@ impl UringBackend {
             | Op::SetXattr { fd, .. }
             | Op::GetXattr { fd, .. }
             | Op::RemoveXattr { fd, .. }
+            | Op::ListXattr { fd, .. }
             | Op::Fadvise { fd, .. }
             | Op::Close { fd }
             | Op::ReadFile { fd, .. }
@@ -3024,6 +3025,15 @@ impl UringBackend {
                     return Err(IoError::Io(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "removexattr not supported by io_uring backend",
+                    )));
+                }
+                Op::ListXattr { .. } => {
+                    // io_uring has no listxattr opcode on this kernel
+                    // generation; refuse at submit rather than fake it.
+                    self.release_unslabbed_fixed_leases(fixed_file, fixed_buf_handle);
+                    return Err(IoError::Io(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "listxattr not supported by io_uring backend",
                     )));
                 }
                 Op::Ftruncate { fd, len } => {

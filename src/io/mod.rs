@@ -1352,6 +1352,13 @@ pub enum Op {
         fd: i32,
         name: std::ffi::CString,
     },
+    /// `flistxattr(fd, buf, buf_len)`: same value shape as `GetXattr`
+    /// (terminal carries the copied-out NUL-separated name list;
+    /// `buf_len == 0` is the size probe).
+    ListXattr {
+        fd: i32,
+        buf_len: usize,
+    },
     Close {
         fd: i32,
     },
@@ -1627,6 +1634,11 @@ pub enum CompletionKind {
         value: Vec<u8>,
     },
     RemoveXattr,
+    /// Terminal result of [`Op::ListXattr`]: the raw NUL-separated name
+    /// list exactly as the kernel wrote it.
+    ListXattr {
+        value: Vec<u8>,
+    },
     /// Vectored futex wait terminal: index of the woken entry.
     FutexWaitV {
         index: usize,

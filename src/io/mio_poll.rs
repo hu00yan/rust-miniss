@@ -403,6 +403,39 @@ fn remove_xattr_file(fd: RawFd, name: &std::ffi::CString) -> io::Result<Completi
     }
 }
 
+/// `flistxattr(2)` on Linux; every other platform reports
+/// `Unsupported`. Same terminal shape as `get_xattr_file`: `buf_len
+/// == 0` is the size probe and the kernel reports the needed size.
+fn list_xattr_file(fd: RawFd, buf_len: usize) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = vec![0u8; buf_len];
+        // The size probe must pass NULL (see `get_xattr_file`).
+        let value_ptr = if buf_len == 0 {
+            std::ptr::null_mut::<libc::c_void>()
+        } else {
+            buf.as_mut_ptr() as *mut libc::c_void
+        };
+        // SAFETY: `fd` is held by the caller's descriptor lease; the
+        // buffer is backend-owned with capacity `buf_len`.
+        let rc = unsafe { libc::flistxattr(fd, value_ptr as *mut libc::c_char, buf.len()) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            buf.resize(rc as usize, 0);
+            Ok(CompletionKind::ListXattr { value: buf })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, buf_len);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "listxattr requires Linux",
+        ))
+    }
+}
+
 /// `ftruncate(2)` on Linux; every other platform reports `Unsupported`.
 /// Runs on the file thread pool like `fallocate_file`.
 fn ftruncate_file(fd: RawFd, len: u64) -> io::Result<CompletionKind> {
@@ -2243,6 +2276,36 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::ListXattr { buf_len, .. } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted listxattr retains its descriptor lease")
+                        .lease();
+                    let fd_copy = worker_lease.as_raw_fd();
+                    let buf_len_copy = *buf_len;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = list_xattr_file(fd_copy, buf_len_copy).map_err(IoError::Io);
+                        drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Ftruncate { len, .. } => {
                     let completed_tx = self.completed_tx.clone();
                     let thread_pool = self.thread_pool.clone();
@@ -3851,7 +3914,10 @@ impl AsRawFd for Op {
             Op::RecvMultishot { fd, .. } => fd,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => fd_in,
             Op::WaitId { fd, .. } => fd,
-            Op::SetXattr { fd, .. } | Op::GetXattr { fd, .. } | Op::RemoveXattr { fd, .. } => fd,
+            Op::SetXattr { fd, .. }
+            | Op::GetXattr { fd, .. }
+            | Op::RemoveXattr { fd, .. }
+            | Op::ListXattr { fd, .. } => fd,
             Op::Nop
             | Op::Madvise { .. }
             | Op::UnlinkAt { .. }

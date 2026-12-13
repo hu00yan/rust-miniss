@@ -1670,3 +1670,67 @@ fn test_async_file_pipe_round_trip() {
         }
     });
 }
+
+#[test]
+fn test_async_file_list_xattr_enumerates_names() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = std::env::temp_dir().join("miniss_listx_probe_dir");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let path = dir.join("probe.bin");
+            let file = AsyncFile::open_at(
+                &path,
+                rust_miniss::fs::OPEN_READ_WRITE | rust_miniss::fs::OPEN_CREATE,
+            )
+            .await
+            .expect("create probe file");
+            file.set_xattr("user.alpha", b"1", 0)
+                .await
+                .expect("set alpha");
+            file.set_xattr("user.beta", b"22", 0)
+                .await
+                .expect("set beta");
+            let listed = file.list_xattr(256).await;
+            if std::env::var("MINISS_IO_BACKEND").as_deref() == Ok("epoll") {
+                let raw = listed.expect("listxattr must succeed on epoll backend");
+                let mut names: Vec<String> = raw
+                    .split(|b| *b == 0)
+                    .filter(|chunk| !chunk.is_empty())
+                    .map(|chunk| String::from_utf8(chunk.to_vec()).expect("utf8 name"))
+                    .collect();
+                names.sort();
+                assert_eq!(names, ["user.alpha", "user.beta"]);
+                let sized = file
+                    .list_xattr(0)
+                    .await
+                    .expect("size probe must succeed on epoll backend");
+                assert_eq!(sized.len(), raw.len(), "probe reports the list size");
+            } else {
+                assert_eq!(
+                    listed.unwrap_err().kind(),
+                    std::io::ErrorKind::Unsupported,
+                    "io_uring has no listxattr opcode: refusal must surface Unsupported"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<Vec<u8>>> + 'a
+            {
+                async {
+                    let file = AsyncFile::open_at(
+                        std::path::Path::new("/nonexistent"),
+                        rust_miniss::fs::OPEN_READ_WRITE,
+                    )
+                    .await?;
+                    file.list_xattr(64).await
+                }
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

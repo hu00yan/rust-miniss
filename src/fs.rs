@@ -1222,6 +1222,32 @@ impl AsyncFile {
         .await
     }
 
+    /// Asynchronous `flistxattr(2)`: enumerate this file's extended
+    /// attribute names as the kernel's raw NUL-separated byte list.
+    /// `buf_len == 0` is the size probe (the returned vector's length
+    /// is the required size). A list longer than `buf_len` surfaces
+    /// `ERANGE` unchanged.
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `flistxattr` writes the name list before returning | `Ok(Vec<u8>)` carrying the copied-out list only after the terminal completion; `buf_len == 0` returns a zero-filled vector of the required length | io_uring: no listxattr opcode on this kernel generation, so the ring backend refuses at submit with `Unsupported` rather than faking enumeration; mio/epoll: one `flistxattr` on the file thread pool; macOS: `ErrorKind::Unsupported` | `test_async_file_list_xattr_enumerates_names` |
+    ///
+    /// Architecture audit: same shard-local pending-op/lease shape as
+    /// `get_xattr`; the result buffer is backend-owned until terminal.
+    pub async fn list_xattr(&self, buf_len: usize) -> io::Result<Vec<u8>> {
+        let op = Op::ListXattr {
+            fd: self.descriptor.as_raw_fd(),
+            buf_len,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::ListXattr { value } => Some(value),
+            _ => None,
+        })
+        .await
+    }
+
     pub async fn advise(&self, offset: u64, len: u64, advice: i32) -> io::Result<()> {
         let op = Op::Fadvise {
             fd: self.descriptor.as_raw_fd(),

@@ -278,3 +278,6 @@ Wrong syscall number (436 vs the aarch64-correct 437) makes every openat2 call f
 ## 2026-12-13 (pipe batch, measured)
 
 `AsyncFile` is positioned-I/O only: `write_at` on a pipe end is `ESPIPE` on the epoll bridge (thread-pool `pwrite` honors the offset) while io_uring ignores it — a backend-divergent pin shape that only the VM epoll leg caught. The pipe pin therefore verifies connectivity by splicing through the pair (file->pipe, pipe->file) and reading the landing file with `std::fs::read`, never by positioned pipe I/O. Also: a write-only sink read back through the same handle is `EBADF` on both legs.
+## 2026-12-13 (listxattr batch, measured)
+
+ListXattr joins RemoveXattr as the second `Unsupported`-refusal shape: when the ring has no opcode (probed: no `ListXattr` in io-uring 0.7.15 opcode/sys tables), submit-side refusal is the honest terminal, and the pin branches its expectation per backend instead of asserting one behavior. The fs API still ships because the epoll leg is fully functional and the unified surface documents the refusal.
