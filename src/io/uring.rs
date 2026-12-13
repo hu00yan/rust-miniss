@@ -1065,6 +1065,17 @@ pub struct UringOptions {
     pub fixed_buf_count: u16,
     /// Bytes per buffer in the fixed-buffer pool.
     pub fixed_buf_size: usize,
+    /// Requested completion-queue entries (`IORING_SETUP_CQSIZE`).
+    /// `0` (default) leaves the kernel default (typically `2 * entries`)
+    /// untouched — no flag is written. A non-zero value is passed through
+    /// verbatim: the kernel requires it to be `>= entries` and rounds it
+    /// up to a power of two (VM probe 7.2.12-orbstack: 100 -> 128, 9 -> 16;
+    /// `0`-via-`Some`-equivalent and `< entries` fail `EINVAL` at setup).
+    /// Read back the effective value with
+    /// [`UringBackend::ring_params`] / `params.cq_entries` rather than
+    /// assuming equality. Struct-field only by design: no environment knob
+    /// in this batch (see commit CQSIZE rationale).
+    pub cq_entries: u32,
 }
 
 impl Default for UringOptions {
@@ -1079,6 +1090,7 @@ impl Default for UringOptions {
             fixed_buffers: false,
             fixed_buf_count: DEFAULT_FIXED_BUF_COUNT,
             fixed_buf_size: DEFAULT_FIXED_BUF_SIZE,
+            cq_entries: 0,
         }
     }
 }
@@ -1276,6 +1288,17 @@ impl UringBackend {
     /// stay readable after the fact.
     pub fn resolved_features(&self) -> &ResolvedFlags {
         &self.resolved_features
+    }
+
+    /// Kernel-reported parameters this ring was constructed with
+    /// (`sq_entries`, `cq_entries`, `features`, ...): the ground truth for
+    /// any size request, since the kernel rounds CQSIZE requests and the
+    /// crate's stored params are the kernel-filled values.
+    pub fn ring_params(&self) -> &io_uring::Parameters {
+        // SAFETY: owner-thread only; the ring is immutable after
+        // construction apart from the submitter/completions internals,
+        // which `params()` does not touch.
+        unsafe { (*self.ring.get()).params() }
     }
 
     #[inline]
@@ -2220,6 +2243,9 @@ impl UringBackend {
         if resolved.defer_taskrun {
             builder.setup_defer_taskrun();
         }
+        if options.cq_entries != 0 {
+            builder.setup_cqsize(options.cq_entries);
+        }
         let (ring, sqpoll_enabled) = if resolved.sqpoll {
             // SQPOLL is explicit-on only (auto resolves off): setup failures
             // propagate instead of degrading to a plain ring.
@@ -2237,7 +2263,16 @@ impl UringBackend {
                     tracing::warn!(
                         "io_uring COOP_TASKRUN unavailable (auto), using plain ring: {error}"
                     );
-                    (IoUring::builder().build(entries)?, false)
+                    // The retry rebuilds a fresh builder without the resolved
+                    // flags; it must still carry an explicit CQSIZE request
+                    // verbatim, or an out-of-range size would silently
+                    // degrade to a default-sized ring (measured: cq=4<sq=8
+                    // EINVAL on the first build must stay loud after retry).
+                    let mut plain = IoUring::builder();
+                    if options.cq_entries != 0 {
+                        plain.setup_cqsize(options.cq_entries);
+                    }
+                    (plain.build(entries)?, false)
                 }
                 Err(error) => return Err(error),
             }
@@ -5569,6 +5604,53 @@ mod tests {
                 .all(|resolution| resolution.action
                     != crate::io::uring_features::ResolutionAction::Paired),
             "a default set with multishot off must not promote the provided buffer ring"
+        );
+    }
+
+    #[test]
+    fn cqsize_request_is_reported_by_ring_params_and_default_is_kernel_derived() {
+        // CQSIZE leg: explicit request must be observable in kernel params
+        // (rounded up to a power of two, measured VM 7.2.12-orbstack:
+        // 100 -> 128), the default must NOT write the flag (kernel derives
+        // 2*entries), and an out-of-range request refuses at construction
+        // instead of silently building a default-sized ring.
+        let default = UringBackend::new_with_options(8, UringOptions::default())
+            .expect("default backend must be available");
+        assert_eq!(
+            default.ring_params().cq_entries(),
+            16,
+            "default CQ must stay kernel-derived (2*entries for sq=8)"
+        );
+
+        let sized = UringBackend::new_with_options(
+            8,
+            UringOptions {
+                cq_entries: 100,
+                ..UringOptions::default()
+            },
+        )
+        .expect("cqsize backend must be available");
+        assert_eq!(
+            sized.ring_params().cq_entries(),
+            128,
+            "kernel must round 100 up to the next power of two"
+        );
+        assert!(
+            sized.ring_params().cq_entries() > default.ring_params().cq_entries(),
+            "explicit CQ size must exceed the default-derived size"
+        );
+
+        // < sq entries: kernel EINVAL must surface as construction error.
+        let refused = UringBackend::new_with_options(
+            8,
+            UringOptions {
+                cq_entries: 4,
+                ..UringOptions::default()
+            },
+        );
+        assert!(
+            refused.is_err(),
+            "cq_entries below sq entries must refuse at construction, got a live ring"
         );
     }
 
