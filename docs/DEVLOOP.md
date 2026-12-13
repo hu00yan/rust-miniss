@@ -281,3 +281,6 @@ Wrong syscall number (436 vs the aarch64-correct 437) makes every openat2 call f
 ## 2026-12-13 (listxattr batch, measured)
 
 ListXattr joins RemoveXattr as the second `Unsupported`-refusal shape: when the ring has no opcode (probed: no `ListXattr` in io-uring 0.7.15 opcode/sys tables), submit-side refusal is the honest terminal, and the pin branches its expectation per backend instead of asserting one behavior. The fs API still ships because the epoll leg is fully functional and the unified surface documents the refusal.
+## 2026-12-13 (path xattr batch, measured)
+
+Path-form xattrs needed their own VM probe instead of inheriting fd-form conclusions: the measured novelties are (a) missing-path `ENOENT(2)` vs missing-attribute `ENODATA(61)` staying distinguishable through the unified error surface, (b) symlink following — set through a link lands on the target while `lgetxattr` on the link itself reports ENODATA — and (c) probe/small-buffer numerics identical to the fd form (`n=3`, `ERANGE=34`). The pin cross-checks path-set against fd-get on the target so the two forms cannot silently drift apart. Terminal kinds are shared with the fd forms (`SetXattr`/`GetXattr`), so no new completion vocabulary was introduced.

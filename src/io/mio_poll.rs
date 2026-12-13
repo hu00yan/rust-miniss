@@ -379,6 +379,79 @@ fn get_xattr_file(
     }
 }
 
+/// `setxattr(2)` on Linux (follows symlinks); every other platform
+/// reports `Unsupported`.
+fn set_xattr_at_path(
+    path: &std::ffi::CString,
+    name: &std::ffi::CString,
+    value: &[u8],
+    flags: i32,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `path`/`name`/`value` all outlive the call (owned by
+        // the thread-pool job closure).
+        let rc = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr() as *const libc::c_void,
+                value.len(),
+                flags,
+            )
+        };
+        if rc == 0 {
+            Ok(CompletionKind::SetXattr)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, name, value, flags);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "setxattr requires Linux",
+        ))
+    }
+}
+
+/// `getxattr(2)` on Linux (follows symlinks); every other platform
+/// reports `Unsupported`. Same terminal shape as `get_xattr_file`.
+fn get_xattr_at_path(
+    path: &std::ffi::CString,
+    name: &std::ffi::CString,
+    buf_len: usize,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = vec![0u8; buf_len];
+        // The size probe must pass NULL (see `get_xattr_file`).
+        let value_ptr = if buf_len == 0 {
+            std::ptr::null_mut::<libc::c_void>()
+        } else {
+            buf.as_mut_ptr() as *mut libc::c_void
+        };
+        // SAFETY: `path`/`name` outlive the call; the buffer is
+        // backend-owned with capacity `buf_len`.
+        let rc = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), value_ptr, buf.len()) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            buf.resize(rc as usize, 0);
+            Ok(CompletionKind::GetXattr { value: buf })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, name, buf_len);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "getxattr requires Linux",
+        ))
+    }
+}
+
 /// `fremovexattr(2)` on Linux; every other platform reports
 /// `Unsupported`.
 fn remove_xattr_file(fd: RawFd, name: &std::ffi::CString) -> io::Result<CompletionKind> {
@@ -1553,6 +1626,8 @@ impl IoProvider for MioBackend {
                 | Op::OpenAt { .. }
                 | Op::OpenAt2 { .. }
                 | Op::Pipe { .. }
+                | Op::SetXattrAt { .. }
+                | Op::GetXattrAt { .. }
                 | Op::SocketBindListener { .. }
                 | Op::FutexWait { .. }
                 | Op::FutexWake { .. }
@@ -2238,6 +2313,71 @@ impl IoProvider for MioBackend {
                         let result =
                             get_xattr_file(fd_copy, &name_copy, buf_len_copy).map_err(IoError::Io);
                         drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::SetXattrAt {
+                    path,
+                    name,
+                    value,
+                    flags,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let path_owned = path.clone();
+                    let name_owned = name.clone();
+                    let value_owned = value.clone();
+                    let flags_copy = *flags;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result =
+                            set_xattr_at_path(&path_owned, &name_owned, &value_owned, flags_copy)
+                                .map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::GetXattrAt {
+                    path,
+                    name,
+                    buf_len,
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let path_owned = path.clone();
+                    let name_owned = name.clone();
+                    let buf_len_copy = *buf_len;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = get_xattr_at_path(&path_owned, &name_owned, buf_len_copy)
+                            .map_err(IoError::Io);
                         let _ = completed_tx.send((io_token_copy, result));
                         let _ = waker.wake();
                         #[cfg(test)]
@@ -2941,6 +3081,8 @@ impl IoProvider for MioBackend {
             | Op::OpenAt { .. }
             | Op::OpenAt2 { .. }
             | Op::Pipe { .. }
+            | Op::SetXattrAt { .. }
+            | Op::GetXattrAt { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
@@ -3146,6 +3288,8 @@ impl IoProvider for MioBackend {
                     | Op::OpenAt { .. }
                     | Op::OpenAt2 { .. }
                     | Op::Pipe { .. }
+                    | Op::SetXattrAt { .. }
+                    | Op::GetXattrAt { .. }
                     | Op::SocketBindListener { .. }
                     | Op::FutexWait { .. }
                     | Op::FutexWake { .. }
@@ -3928,6 +4072,8 @@ impl AsRawFd for Op {
             | Op::OpenAt { .. }
             | Op::OpenAt2 { .. }
             | Op::Pipe { .. }
+            | Op::SetXattrAt { .. }
+            | Op::GetXattrAt { .. }
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }

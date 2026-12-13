@@ -1734,3 +1734,89 @@ fn test_async_file_list_xattr_enumerates_names() {
         }
     });
 }
+
+#[test]
+fn test_async_file_path_xattr_round_trip() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = std::env::temp_dir().join("miniss_pathx_probe_dir");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let path = dir.join("probe.bin");
+            std::fs::write(&path, b"x").expect("seed file");
+            rust_miniss::fs::set_xattr_at(&path, "user.gamma", b"abc", 0)
+                .await
+                .expect("path setxattr must succeed");
+            let got = rust_miniss::fs::get_xattr_at(&path, "user.gamma", 64)
+                .await
+                .expect("path getxattr must succeed");
+            assert_eq!(got, b"abc", "path round trip returns the stored value");
+            let probe = rust_miniss::fs::get_xattr_at(&path, "user.gamma", 0)
+                .await
+                .expect("path size probe must succeed");
+            assert_eq!(probe.len(), 3, "probe reports the required size");
+            let missing_attr = rust_miniss::fs::get_xattr_at(&path, "user.missing", 64).await;
+            assert_eq!(
+                missing_attr.unwrap_err().raw_os_error(),
+                Some(libc::ENODATA),
+                "absent attribute on an existing path is ENODATA"
+            );
+            let missing_path =
+                rust_miniss::fs::get_xattr_at(&dir.join("nofile.bin"), "user.gamma", 64).await;
+            assert_eq!(
+                missing_path.unwrap_err().raw_os_error(),
+                Some(libc::ENOENT),
+                "absent path is ENOENT, distinct from absent attribute"
+            );
+            let small = rust_miniss::fs::get_xattr_at(&path, "user.gamma", 2).await;
+            assert_eq!(
+                small.unwrap_err().raw_os_error(),
+                Some(libc::ERANGE),
+                "undersized buffer surfaces ERANGE unchanged"
+            );
+            // Path form follows symlinks: an attribute set through a
+            // link lands on the target (measured VM probe), and the
+            // fd form on the target sees the same value.
+            let link = dir.join("link.bin");
+            rust_miniss::fs::sym_link_at(&path, &link)
+                .await
+                .expect("create symlink");
+            rust_miniss::fs::set_xattr_at(&link, "user.delta", b"z", 0)
+                .await
+                .expect("setxattr through symlink must follow to the target");
+            let via_target = rust_miniss::fs::get_xattr_at(&path, "user.delta", 64)
+                .await
+                .expect("getxattr on target after link set");
+            assert_eq!(
+                via_target, b"z",
+                "link-set attribute is visible on the target"
+            );
+            let file = AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_WRITE)
+                .await
+                .expect("open target for fd cross-check");
+            let via_fd = file
+                .get_xattr("user.delta", 64)
+                .await
+                .expect("fd getxattr sees the link-set value");
+            assert_eq!(
+                via_fd, b"z",
+                "path and fd forms observe the same attribute store"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<Vec<u8>>> + 'a
+            {
+                async {
+                    let path = std::path::Path::new("/nonexistent");
+                    rust_miniss::fs::set_xattr_at(path, "user.gamma", b"abc", 0).await?;
+                    rust_miniss::fs::get_xattr_at(path, "user.gamma", 64).await
+                }
+            }
+            let _ = _pin_shape;
+        }
+    });
+}

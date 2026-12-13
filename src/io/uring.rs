@@ -212,6 +212,19 @@ enum PendingOp {
         name: std::ffi::CString,
         buf: Box<[u8]>,
     },
+    /// `setxattr` in flight; owns path+name+value copies the SQE names.
+    SetXattrAt {
+        path: std::ffi::CString,
+        name: std::ffi::CString,
+        value: Vec<u8>,
+    },
+    /// `getxattr` in flight; owns path+name copies and the
+    /// kernel-filled value buffer (boxed before SQE construction).
+    GetXattrAt {
+        path: std::ffi::CString,
+        name: std::ffi::CString,
+        buf: Box<[u8]>,
+    },
     Close,
     ReadFile {
         buf: Buffer,
@@ -1169,6 +1182,8 @@ impl UringBackend {
             | Op::RecvMultishot { fd, .. } => Some(*fd),
             Op::Nop
             | Op::Madvise { .. }
+            | Op::SetXattrAt { .. }
+            | Op::GetXattrAt { .. }
             | Op::UnlinkAt { .. }
             | Op::MkdirAt { .. }
             | Op::RenameAt { .. }
@@ -3018,6 +3033,40 @@ impl UringBackend {
                     };
                     (entry, PendingOp::GetXattr { name, buf })
                 }
+                Op::SetXattrAt {
+                    path,
+                    name,
+                    value,
+                    flags,
+                } => {
+                    // Path/name/value heap buffers keep their addresses
+                    // across the move into PendingOp (same rule as the
+                    // `UnlinkAt` path arm).
+                    let entry = opcode::SetXattr::new(
+                        name.as_ptr(),
+                        value.as_ptr() as *const libc::c_void,
+                        path.as_ptr(),
+                        value.len() as u32,
+                    )
+                    .flags(flags)
+                    .build();
+                    (entry, PendingOp::SetXattrAt { path, name, value })
+                }
+                Op::GetXattrAt {
+                    path,
+                    name,
+                    buf_len,
+                } => {
+                    let mut buf: Box<[u8]> = vec![0u8; buf_len].into_boxed_slice();
+                    let entry = opcode::GetXattr::new(
+                        name.as_ptr(),
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        path.as_ptr(),
+                        buf.len() as u32,
+                    )
+                    .build();
+                    (entry, PendingOp::GetXattrAt { path, name, buf })
+                }
                 Op::RemoveXattr { .. } => {
                     // io_uring has no removexattr opcode on this kernel;
                     // refuse at submit rather than fake the removal.
@@ -3944,6 +3993,32 @@ unsafe fn reconstruct_completion(
                 // nothing and reports the required size as the result.
                 // Mirror the epoll bridge: a probe returns a vector of
                 // the required length (zero-filled), never a short read.
+                let need = result as usize;
+                if need <= buf.len() {
+                    Ok(CompletionKind::GetXattr {
+                        value: buf[..need].to_vec(),
+                    })
+                } else {
+                    let mut value = buf.to_vec();
+                    value.resize(need, 0);
+                    Ok(CompletionKind::GetXattr { value })
+                }
+            }
+        }
+        PendingOp::SetXattrAt { path, name, value } => {
+            let _ = (&path, &name, &value);
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::SetXattr)
+            }
+        }
+        PendingOp::GetXattrAt { path, name, buf } => {
+            let _ = (&path, &name);
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                // Probe semantics mirror `PendingOp::GetXattr` exactly.
                 let need = result as usize;
                 if need <= buf.len() {
                     Ok(CompletionKind::GetXattr {

@@ -1359,6 +1359,23 @@ pub enum Op {
         fd: i32,
         buf_len: usize,
     },
+    /// `setxattr(path, name, value, flags)`: path twin of `SetXattr`
+    /// (follows symlinks, like the syscall). No lease: there is no
+    /// caller-owned descriptor; path bytes are owned by the op for
+    /// the flight (same rule as `UnlinkAt`).
+    SetXattrAt {
+        path: std::ffi::CString,
+        name: std::ffi::CString,
+        value: Vec<u8>,
+        flags: i32,
+    },
+    /// `getxattr(path, name, buf, buf_len)`: path twin of `GetXattr`
+    /// with the same terminal shape.
+    GetXattrAt {
+        path: std::ffi::CString,
+        name: std::ffi::CString,
+        buf_len: usize,
+    },
     Close {
         fd: i32,
     },

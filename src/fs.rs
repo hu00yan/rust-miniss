@@ -322,6 +322,70 @@ pub async fn sym_link_at(target: &Path, linkpath: &Path) -> io::Result<()> {
     run_path_op(op, CompletionKind::SymlinkAt).await
 }
 
+/// Asynchronous `setxattr(2)`: set `name` to `value` on the file at
+/// `path`, following symlinks (the syscall resolves the final
+/// component; `lsetxattr` is not exposed). `flags` is a raw xattr
+/// flag word (`XATTR_CREATE`/`XATTR_REPLACE`); 0 is the common case.
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `setxattr` stores the value on the resolved target before returning; a missing path is `ENOENT` | `Ok(())` only after the terminal completion; path/name/value copies ride the pending op; kernel errno surfaces unchanged | io_uring: one `IORING_OP_SETXATTR` through the ring; mio/epoll: one `setxattr` on the file thread pool, never the shard thread; macOS: `ErrorKind::Unsupported` | `test_async_file_path_xattr_round_trip` |
+///
+/// Architecture audit: shard-local pending op plus owned
+/// path/name/value allocations only; no descriptor lease (no
+/// caller-owned descriptor exists), no shared state, locks, atomics,
+/// runtime creation, blocking calls on the shard thread, or cross-core
+/// traffic.
+pub async fn set_xattr_at(path: &Path, name: &str, value: &[u8], flags: i32) -> io::Result<()> {
+    let op = Op::SetXattrAt {
+        path: path_cstring(path)?,
+        name: name_cstring(name)?,
+        value: value.to_vec(),
+        flags,
+    };
+    let token = with_io_state(|state| state.io_backend.submit(op));
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    match completion {
+        CompletionKind::SetXattr => Ok(()),
+        other => Err(io::Error::other(format!(
+            "set_xattr_at completed with a foreign completion kind: {other:?}"
+        ))),
+    }
+}
+
+/// Asynchronous `getxattr(2)`: read `name` from the file at `path`,
+/// following symlinks. `buf_len == 0` is the size probe (the returned
+/// vector's length is the required size). An absent attribute is
+/// `ENODATA(61)`; an absent path is `ENOENT(2)` — the two stay
+/// distinguishable (measured VM probe). An undersized buffer is
+/// `ERANGE(34)`.
+///
+/// Semantics mapping (AGENTS.md MUST #10):
+///
+/// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+/// |---|---|---|---|
+/// | `getxattr` copies the value into the caller's buffer before returning | `Ok(Vec<u8>)` carrying the copied-out value only after the terminal completion; `buf_len == 0` returns a zero-filled vector of the required length; `ENODATA`/`ENOENT`/`ERANGE` surface unchanged | io_uring: one `IORING_OP_GETXATTR` with a backend-owned buffer (boxed before the SQE); mio/epoll: one `getxattr` on the file thread pool; macOS: `ErrorKind::Unsupported` | `test_async_file_path_xattr_round_trip` |
+///
+/// Architecture audit: same shard-local pending-op shape as
+/// `set_xattr_at`; the result buffer is backend-owned until terminal.
+pub async fn get_xattr_at(path: &Path, name: &str, buf_len: usize) -> io::Result<Vec<u8>> {
+    let op = Op::GetXattrAt {
+        path: path_cstring(path)?,
+        name: name_cstring(name)?,
+        buf_len,
+    };
+    let token = with_io_state(|state| state.io_backend.submit(op));
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    match completion {
+        CompletionKind::GetXattr { value } => Ok(value),
+        other => Err(io::Error::other(format!(
+            "get_xattr_at completed with a foreign completion kind: {other:?}"
+        ))),
+    }
+}
+
 /// The four `siginfo_t` fields a `waitid` caller consumes, copied
 /// out of backend-owned kernel storage at the terminal completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
