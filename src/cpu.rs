@@ -466,6 +466,22 @@ impl CpuIoState {
     /// The caller must own the shard and keep the token slot reserved until
     /// the backend reports terminal completion.
     pub(crate) unsafe fn cancel_and_discard(&self, token: IoToken) {
+        // A token whose backend generation ledger no longer names it is
+        // dead: its slot was already consumed and the index already
+        // returned to the recycle pool (ledger #45). A late drop — off-shard
+        // `CancelIoToken` racing the owner's consumption, or a second drop
+        // path — must be a no-op here. Without this check the trailing
+        // `prepare_slot` below would stamp the dead identity back into the
+        // (already zeroed, so the slot-local stale check cannot see it)
+        // slot, and that residue later trips the parking poll's
+        // `recycle_unprepared_slot` assertion when the index is reissued
+        // to an operation that never prepares a cpu-side slot.
+        // The backend generation ledger is the single source of truth for
+        // liveness; the cpu-side slot cannot distinguish "never prepared"
+        // from "already released".
+        if !self.io_backend.is_live_iotoken(token) {
+            return;
+        }
         let idx = token.slot_index();
         // SAFETY: the contract above says the caller owns the shard, so this thread
         // has exclusive `slots` access.
@@ -947,8 +963,15 @@ mod tests {
 
     #[test]
     fn abandoned_slot_discards_late_completion_even_when_cancel_request_is_rejected() {
-        let state = CpuIoState::default();
-        let token = IoToken::from_id(23);
+        // Seeded on the recording provider so the identity is live in its
+        // generation ledger (its `cancel` is the trait default, i.e.
+        // rejected) and the discard-marker fall-through is exercised on
+        // every host backend shape. The previous hand-minted identity on
+        // the real default backend only worked because the ledger had no
+        // entry for it — and `cancel_and_discard` now (correctly) no-ops
+        // on identities the ledger has already released.
+        let (state, _recycled) = recording_state();
+        let token = packed(1, 23);
         // SAFETY: the test owns this shard-local state.
         unsafe {
             let waker = futures::task::noop_waker();
@@ -995,8 +1018,14 @@ mod tests {
 
     /// Records `recycle_io_slot` notifications so tests can assert the exact
     /// release discipline behind ledger #45.
+    ///
+    /// `released: (slot_index, generation)` mirrors the real backends'
+    /// generation ledger: `recycle_io_slot` zeroes that entry, so an
+    /// identity whose generation the ledger no longer names is dead.
+    /// `is_live_iotoken` derives from it the same way the real backends do.
     struct RecordingProvider {
         recycled: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        released: std::rc::Rc<std::cell::RefCell<Vec<(usize, u32)>>>,
     }
 
     impl IoProvider for RecordingProvider {
@@ -1015,7 +1044,17 @@ mod tests {
         }
 
         fn recycle_io_slot(&self, token: IoToken) {
+            self.released
+                .borrow_mut()
+                .push((token.slot_index(), token.generation()));
             self.recycled.borrow_mut().push(token.id());
+        }
+
+        fn is_live_iotoken(&self, token: IoToken) -> bool {
+            !self
+                .released
+                .borrow()
+                .contains(&(token.slot_index(), token.generation()))
         }
     }
 
@@ -1023,6 +1062,7 @@ mod tests {
         let recycled = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let state = test_io_state(RecordingProvider {
             recycled: std::rc::Rc::clone(&recycled),
+            released: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         });
         (state, recycled)
     }
@@ -1146,6 +1186,52 @@ mod tests {
             );
             assert_eq!(*recycled.borrow(), vec![token.id()]);
             assert!(!state.take_discarded(token));
+        }
+    }
+
+    /// Mechanism probe (VM parallel `test_protocols` failure, 2026-12-13):
+    /// a token whose completion was already consumed and whose slot index
+    /// was already returned to the backend recycle pool can still reach
+    /// `cancel_and_discard` late (off-shard `CancelIoToken` racing the
+    /// owner's consumption, or a second drop path). The slot is already
+    /// zeroed, so the stale check (`token_id != 0`) does not fire, and the
+    /// trailing `prepare_slot` stamps the *dead* identity back into the
+    /// slot with `discarded = true`. When that index is later reissued to
+    /// the parking poll — which by design never prepares a cpu-side slot —
+    /// its fused-drain recycle trips `recycle_unprepared_slot`'s
+    /// `token_id == 0` assertion on the residue. Semantics mapping:
+    /// source = backend generation ledger (released ⇒ dead); miniss
+    /// semantics = a dead identity must be a no-op at every cpu-side entry
+    /// point; pin = this test fails if the dead-token guard is removed.
+    #[test]
+    fn cancelled_dead_token_does_not_restamp_released_slot() {
+        let (state, recycled) = recording_state();
+        let dead = packed(5, 1);
+        let waker = futures::task::noop_waker();
+        // SAFETY: the test owns this shard-local state on one thread.
+        unsafe {
+            state.store_waker(dead, &waker);
+            state.insert_completed(dead, Ok(CompletionKind::Nop));
+            assert!(state.take_completed(dead).is_some());
+            assert_eq!(
+                *recycled.borrow(),
+                vec![dead.id()],
+                "consumption releases the slot exactly once"
+            );
+            // Late cancel for the already-released identity.
+            state.cancel_and_discard(dead);
+            let slots = &*state.io_slots.get();
+            assert_eq!(
+                slots[dead.slot_index()].token_id,
+                0,
+                "a released identity must not be stamped back into its slot"
+            );
+            assert_eq!(
+                *recycled.borrow(),
+                vec![dead.id()],
+                "a dead-token cancel must not release the slot again"
+            );
+            assert!(!state.take_discarded(dead));
         }
     }
 

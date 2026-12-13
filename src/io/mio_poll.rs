@@ -4026,6 +4026,22 @@ impl IoProvider for MioBackend {
         unsafe { &mut *self.free_io_slots.get() }.push(Self::recycled_token_id(token));
     }
 
+    fn is_live_iotoken(&self, token: IoToken) -> bool {
+        // The generation ledger is shard-local and read on the owner thread,
+        // the same discipline as `recycle_io_slot` above. An out-of-range
+        // slot, a zero generation, or a generation the ledger no longer
+        // names are all dead. A slot the ledger has never covered cannot
+        // be live: allocation always installs the entry first.
+        let generations = unsafe { &*self.io_slot_generations.get() };
+        if token.generation() == 0 {
+            return false;
+        }
+        let slot = token.slot_index();
+        generations
+            .get(slot)
+            .is_some_and(|gen| *gen == token.generation())
+    }
+
     fn interrupt_waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         let waker = self.waker.clone();
         Some(Arc::new(move || {

@@ -601,6 +601,22 @@ pub trait IoProvider: 'static {
     /// operations instead of cumulative operations (ledger #45).
     fn recycle_io_slot(&self, _token: IoToken) {}
 
+    /// Whether `token`'s identity is still the live generation its backend
+    /// ledger names for the slot. The real backends (io_uring, and mio
+    /// where it reissues recycled identities) keep a per-slot generation
+    /// table: allocation installs it, `recycle_io_slot` zeroes it, and a
+    /// later reissue bumps it. Once released, the identity is dead even
+    /// though its cpu-side slot may still be waiting for a late consumer
+    /// to notice — and must never be stamped back in (see
+    /// `cancel_and_discard`).
+    ///
+    /// Backends that never reissue a slot index (the default) keep the
+    /// trivially-live answer: their token generations are never recycled,
+    /// so no identity can be dead while a slot still names it.
+    fn is_live_iotoken(&self, _token: IoToken) -> bool {
+        true
+    }
+
     /// Request cancellation for every accepted operation during owner-local
     /// escalation. Resources remain backend-owned until terminal drain or
     /// backend destruction after the bounded escalation window.
