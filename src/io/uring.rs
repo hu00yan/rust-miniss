@@ -7193,8 +7193,21 @@ mod multishot_recv_tests {
             .expect("multishot arm admission");
         backend.flush_logged();
 
-        // Arm is active. cancel_all() must cancel active arms and purge multishot queues
+        // Arm is active. cancel_all() must cancel active arms and purge multishot queues.
+        // Cancellation is asynchronous, though: cancel() only queues an
+        // AsyncCancel SQE plus the arm-terminated marker, and the pending
+        // slot is reclaimed when the terminal CQE is drained (the same
+        // bounded-drain contract every other cancel test uses). Asserting
+        // zero before the drain would race the kernel, so drain boundedly
+        // (flush already happened in cancel_all) until the slot is gone.
         backend.cancel_all();
+        for _ in 0..16 {
+            let _ = backend.park(Duration::from_millis(20));
+            let _ = backend.drain_completions();
+            if backend.pending_operation_count() == 0 {
+                break;
+            }
+        }
         assert_eq!(backend.pending_operation_count(), 0);
     }
 
