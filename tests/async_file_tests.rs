@@ -1215,9 +1215,13 @@ fn test_async_file_splice_to_copies_range() {
             // fc rejection of unreachable shapes stays the caller's
             // business (flags passed through verbatim).
             let mut pipe_fds = [0i32; 2];
+            // SAFETY: `pipe_fds` is a live two-slot output array owned
+            // by this test; pipe writes both ends into it.
             let rc = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) };
             assert_eq!(rc, 0, "pipe() must succeed");
             let (read_end, write_end) = (pipe_fds[0], pipe_fds[1]);
+            // SAFETY: `write_end` is the fresh pipe write end just
+            // created above; wrapping it transfers single ownership.
             let sink_file = unsafe { std::fs::File::from_raw_fd(write_end) };
             let sink = rust_miniss::fs::AsyncFile::from_std(sink_file)
                 .expect("pipe write end wraps as AsyncFile destructor-owned");
@@ -1231,6 +1235,8 @@ fn test_async_file_splice_to_copies_range() {
             let mut buf = [0u8; 8];
             let mut filled = 0usize;
             while filled < 8 {
+                // SAFETY: `read_end` is the live pipe read end and
+                // `buf[filled..]` is writable for the requested count.
                 let got = unsafe {
                     libc::read(
                         read_end,
@@ -1241,6 +1247,8 @@ fn test_async_file_splice_to_copies_range() {
                 assert!(got > 0, "pipe read must deliver spliced bytes");
                 filled += got as usize;
             }
+            // SAFETY: `read_end` is closed exactly once here and was
+            // never wrapped in an owned handle.
             unsafe { libc::close(read_end) };
             assert_eq!(&buf, b"456789ab");
         }
@@ -1266,9 +1274,15 @@ fn test_async_file_tee_to_copies_without_consuming() {
             use std::os::unix::io::FromRawFd;
             let mut p = [0i32; 2];
             let mut q = [0i32; 2];
+            // SAFETY: `p` is a live two-slot output array owned by
+            // this test; the pipe call writes both ends into it.
             assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+            // SAFETY: `q` is a live two-slot output array owned by
+            // this test; the pipe call writes both ends into it.
             assert_eq!(unsafe { libc::pipe(q.as_mut_ptr()) }, 0);
             assert_eq!(
+                // SAFETY: `p[1]` is the live pipe write end and the
+                // 16-byte literal slice is readable for the count.
                 unsafe {
                     libc::write(
                         p[1],
@@ -1278,12 +1292,20 @@ fn test_async_file_tee_to_copies_without_consuming() {
                 },
                 16
             );
-            let src =
-                rust_miniss::fs::AsyncFile::from_std(unsafe { std::fs::File::from_raw_fd(p[0]) })
-                    .expect("pipe read end wraps");
-            let sink =
-                rust_miniss::fs::AsyncFile::from_std(unsafe { std::fs::File::from_raw_fd(q[1]) })
-                    .expect("pipe write end wraps");
+            // SAFETY: `p[0]`/`q[1]` are fresh pipe ends just created
+            // above; each wrap transfers single ownership.
+            let src = rust_miniss::fs::AsyncFile::from_std(
+                // SAFETY: `p[0]` is the fresh pipe read end just created
+                // above; wrapping transfers single ownership.
+                unsafe { std::fs::File::from_raw_fd(p[0]) },
+            )
+            .expect("pipe read end wraps");
+            let sink = rust_miniss::fs::AsyncFile::from_std(
+                // SAFETY: `q[1]` is the fresh pipe write end just created
+                // above; wrapping transfers single ownership.
+                unsafe { std::fs::File::from_raw_fd(q[1]) },
+            )
+            .expect("pipe write end wraps");
             // tee copies the first 8 bytes to the sink pipe WITHOUT
             // consuming the source (measured VM probe: file->pipe tee is
             // EINVAL; pipe->pipe tee returns 8 and leaves the source).
@@ -1293,6 +1315,8 @@ fn test_async_file_tee_to_copies_without_consuming() {
             let mut buf = [0u8; 8];
             let mut filled = 0;
             while filled < 8 {
+                // SAFETY: `q[0]` is the live sink read end and
+                // `buf[filled..]` is writable for the requested count.
                 let got = unsafe {
                     libc::read(
                         q[0],
@@ -1303,10 +1327,14 @@ fn test_async_file_tee_to_copies_without_consuming() {
                 assert!(got > 0, "sink pipe must deliver teed bytes");
                 filled += got as usize;
             }
+            // SAFETY: `q[0]` is closed exactly once here and was never
+            // wrapped in an owned handle.
             unsafe { libc::close(q[0]) };
             assert_eq!(&buf, b"01234567");
             // Source still holds the bytes (tee does not consume).
             let mut buf2 = [0u8; 8];
+            // SAFETY: `p[0]` is the live source read end and `buf2`
+            // is writable for the requested 8 bytes.
             let reread = unsafe { libc::read(p[0], buf2.as_mut_ptr() as *mut libc::c_void, 8) };
             assert_eq!(
                 reread,
@@ -1316,6 +1344,8 @@ fn test_async_file_tee_to_copies_without_consuming() {
             );
             assert_eq!(&buf2, b"01234567");
             drop(src);
+            // SAFETY: `p[0]` raw end is closed here after the wrapped
+            // source handle above has been dropped by this test.
             unsafe { libc::close(p[0]) };
         }
         #[cfg(not(target_os = "linux"))]
@@ -1340,14 +1370,21 @@ fn test_async_file_wait_pidfd_reports_exit_status() {
             // fork a child that exits 42 immediately; waitid(P_PIDFD)
             // through the async op must report it (VM probe measured:
             // pidfd_open + waitid(P_PIDFD, WEXITED) -> si_status=42).
+            // SAFETY: fork creates the exiting child this pin waits
+            // on; the parent keeps the returned pid.
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0, "fork must succeed");
             if pid == 0 {
+                // SAFETY: child side exits immediately with status 42;
+                // no Rust cleanup runs after fork in this branch.
                 unsafe { libc::_exit(42) };
             }
+            // SAFETY: pid is the live forked child pid from above.
             let pfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
             assert!(pfd >= 0, "pidfd_open must succeed: {}", std::io::Error::last_os_error());
             use std::os::unix::io::FromRawFd;
+            // SAFETY: `pfd` is the fresh pidfd from pidfd_open just
+            // above; wrapping it transfers single ownership.
             let pidfd_file = unsafe { std::fs::File::from_raw_fd(pfd as i32) };
             let pidfd = rust_miniss::fs::AsyncFile::from_std(pidfd_file).expect("pidfd wraps");
             // pidfd becomes readable once the child exits; wait for
@@ -1358,6 +1395,8 @@ fn test_async_file_wait_pidfd_reports_exit_status() {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `pfd_poll` is a fully initialized pollfd for the
+            // live pidfd above, valid for the poll call duration.
             let polled = unsafe { libc::poll(&mut pfd_poll, 1, 5000) };
             assert!(polled > 0, "child must exit promptly");
             let info = rust_miniss::fs::wait_pidfd(&pidfd, libc::WEXITED)
@@ -1415,6 +1454,10 @@ fn test_async_file_futex_wait_wake_roundtrip() {
                 CELL.store(1, Ordering::SeqCst);
                 // The wake side uses the raw syscall from the helper
                 // thread (the wait side is what this pin exercises).
+                // SAFETY: `CELL`/`VB` in the two tests is a static
+                // atomic word whose address stays valid for the wake
+                // syscall; the null timeout/registrations are the
+                // documented no-timeout form for this FUTEX_WAKE.
                 unsafe {
                     libc::syscall(
                         libc::SYS_futex,
@@ -1468,6 +1511,10 @@ fn test_async_file_futex_waitv_reports_woken_index() {
             let helper = std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 VB.store(1, Ordering::SeqCst);
+                // SAFETY: `CELL`/`VB` in the two tests is a static
+                // atomic word whose address stays valid for the wake
+                // syscall; the null timeout/registrations are the
+                // documented no-timeout form for this FUTEX_WAKE.
                 unsafe {
                     libc::syscall(
                         libc::SYS_futex,

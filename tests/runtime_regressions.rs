@@ -555,6 +555,9 @@ mod completion_connect_tests {
             };
             let mut tcp_info = [0_u8; 256];
             let mut tcp_info_len = tcp_info.len() as libc::socklen_t;
+            // SAFETY: `fd` is the live socket under test, `tcp_info`
+            // is a writable 256-byte buffer, and the length word
+            // matches it for the getsockopt call.
             let info_result = unsafe {
                 libc::getsockopt(
                     fd,
@@ -569,6 +572,9 @@ mod completion_connect_tests {
             }
             self.socket_state_before_submit.set(Some(tcp_info[0]));
             let storage = socket_addr_to_storage(&addr);
+            // SAFETY: `storage` is a fully initialized sockaddr_storage
+            // for `addr` living across the connect call, and the length
+            // matches the address family.
             let result = unsafe {
                 libc::connect(
                     fd,
@@ -676,15 +682,23 @@ mod sigpipe_tests {
     #[test]
     fn borrowed_write_syscalls_do_not_raise_sigpipe() {
         if let Some(mode) = std::env::var_os(CHILD_MODE) {
+            // SAFETY: restoring the default SIGPIPE disposition in
+            // this test child process before the borrowed-write probe.
             unsafe {
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             }
             let mut fds = [-1; 2];
             assert_eq!(
+                // SAFETY: `fds` is a live two-slot output array owned
+                // by this test; socketpair writes both ends into it.
                 unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
                 0
             );
+            // SAFETY: `fds[0]` is the fresh socketpair write end;
+            // this `OwnedFd` takes its single ownership.
             let writer = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            // SAFETY: `fds[1]` is the other fresh end and is closed
+            // exactly once here, never wrapped.
             assert_eq!(unsafe { libc::close(fds[1]) }, 0);
             let result = match mode.to_str().expect("ASCII test mode") {
                 "scalar" => try_write(writer.as_raw_fd(), b"x"),

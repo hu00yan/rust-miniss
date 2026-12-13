@@ -897,6 +897,9 @@ impl AsyncFile {
         // as `open_at`).
         let read_file = unsafe { std::fs::File::from_raw_fd(read_fd.into_raw_fd()) };
         Self::set_nonblocking(&read_file)?;
+        // SAFETY: `write_fd` was just produced by the backend pipe;
+        // wrapping it transfers its single ownership to the
+        // `RegisteredDescriptor` below (same shape as `read_fd`).
         let write_file = unsafe { std::fs::File::from_raw_fd(write_fd.into_raw_fd()) };
         Self::set_nonblocking(&write_file)?;
         Ok((

@@ -1272,9 +1272,15 @@ impl RingHandle {
         entry: &io_uring::squeue::Entry,
     ) -> Result<(), io_uring::squeue::PushError> {
         match self {
+            // SAFETY: caller contract above (`push_entry` doc): the
+            // entry's pointee buffers stay valid for the op lifetime
+            // and the ring is borrowed exclusively on the owner thread.
             RingHandle::Std(ring) => unsafe { ring.submission().push(entry) },
             RingHandle::Wide(ring) => {
                 let wide = io_uring::squeue::Entry128::from(entry.clone());
+                // SAFETY: same caller contract as the Std arm; `wide`
+                // is a local copy pushed before it drops, and the
+                // pointee buffers outlive the operation per contract.
                 unsafe { ring.submission().push(&wide) }
             }
         }
@@ -4074,6 +4080,10 @@ impl UringBackend {
                     (entry, PendingOp::Tee)
                 }
                 Op::WaitId { fd, options } => {
+                    // SAFETY: `siginfo_t` is a plain C struct whose
+                    // all-zero bit pattern is valid; the kernel fills
+                    // this boxed storage and no reference to the
+                    // uninitialized bytes escapes before completion.
                     let storage = Box::new(unsafe { std::mem::zeroed::<libc::siginfo_t>() });
                     // WAITID's `id` is the pidfd number itself, not a
                     // fixed-file slot: name the lease's dup'ed number
@@ -4805,6 +4815,9 @@ unsafe fn reconstruct_completion(
                 // descriptor to this completion (measured VM probe:
                 // res is the new fd number, readable).
                 Ok(CompletionKind::FixedFdInstall {
+                    // SAFETY: `result` is the fresh descriptor the
+                    // successful install CQE transferred to this
+                    // completion; this `OwnedFd` is its single owner.
                     fd: unsafe { OwnedFd::from_raw_fd(result) },
                 })
             }
@@ -4861,6 +4874,9 @@ unsafe fn reconstruct_completion(
                 // set `O_NONBLOCK` because the submit flags forced it.
                 use std::os::fd::{FromRawFd, OwnedFd};
                 Ok(CompletionKind::OpenAt {
+                    // SAFETY: io_uring returned the new descriptor
+                    // number in `result`; this `OwnedFd` is its single
+                    // owner from here (caller wraps it immediately).
                     fd: unsafe { OwnedFd::from_raw_fd(result) },
                 })
             }
@@ -4872,6 +4888,9 @@ unsafe fn reconstruct_completion(
                 // SAFETY: same single-owner transfer as `PendingOp::OpenAt`.
                 use std::os::fd::{FromRawFd, OwnedFd};
                 Ok(CompletionKind::OpenAt2 {
+                    // SAFETY: same single-owner transfer as
+                    // `PendingOp::OpenAt`: `result` is the fresh
+                    // descriptor number from the successful open.
                     fd: unsafe { OwnedFd::from_raw_fd(result) },
                 })
             }
@@ -4886,7 +4905,12 @@ unsafe fn reconstruct_completion(
                 // end from here (the caller wraps them immediately).
                 use std::os::fd::{FromRawFd, OwnedFd};
                 Ok(CompletionKind::Pipe {
+                    // SAFETY: the kernel wrote both pipe ends into
+                    // the pending op's `fds` storage on success; each
+                    // `OwnedFd` below is the single owner of its end.
                     read: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+                    // SAFETY: same kernel-written pipe storage as
+                    // `read` above; single ownership transfers here.
                     write: unsafe { OwnedFd::from_raw_fd(fds[1]) },
                 })
             }
@@ -4987,6 +5011,8 @@ unsafe fn reconstruct_completion(
                 // SAFETY: fd is the listener this slot built; single
                 // ownership moves into this OwnedFd.
                 Ok(CompletionKind::SocketBindListener {
+                    // SAFETY: `fd` is the listener this slot built;
+                    // single ownership moves into this `OwnedFd`.
                     fd: unsafe { OwnedFd::from_raw_fd(fd) },
                 })
             } else {
@@ -5184,6 +5210,10 @@ impl IoProvider for UringBackend {
         // slot, a zero generation, or a generation the ledger no longer
         // names are all dead. A slot the ledger has never covered cannot
         // be live: allocation always installs the entry first.
+        // SAFETY: the generation ledger is shard-local `Cell` storage
+        // owned by this backend on the owner thread; the shared
+        // reference cannot alias a concurrent mutation (same discipline
+        // as `recycle_io_slot`).
         let generations = unsafe { &*self.io_slot_generations.get() };
         if token.generation() == 0 {
             return false;
@@ -7065,6 +7095,8 @@ mod multishot_recv_tests {
         let mut fds = [-1; 2];
         // SAFETY: fds is a live pipe output pair owned by this test.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both raw fds came from the `pipe` call just above
+        // and each is wrapped exactly once here into its `OwnedFd`.
         let (reader, writer) = unsafe {
             (
                 std::os::fd::OwnedFd::from_raw_fd(fds[0]),
@@ -7854,6 +7886,9 @@ mod fixed_resource_tests {
                     "install must hand a fresh descriptor"
                 );
                 // no_cloexec: FD_CLOEXEC must be clear.
+                // SAFETY: `fd` is the live installed descriptor owned
+                // by this test's completion value; F_GETFD only reads
+                // its flags.
                 let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
                 assert!(flags >= 0, "installed fd must be live");
                 assert_eq!(

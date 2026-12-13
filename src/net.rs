@@ -2011,6 +2011,9 @@ fn accepted_stream_was_aborted(stream: &TcpStream) -> bool {
         // length word starts at its size.
         let mut tcp_info = [0_u8; 256];
         let mut tcp_info_len = tcp_info.len() as libc::socklen_t;
+        // SAFETY: `stream` owns a live socket fd, `tcp_info` is a
+        // writable 256-byte buffer at least `struct tcp_info` size,
+        // and `tcp_info_len` is its valid length word for the call.
         let rc = unsafe {
             libc::getsockopt(
                 stream.as_raw_fd(),
