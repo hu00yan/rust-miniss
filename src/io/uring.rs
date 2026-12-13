@@ -318,6 +318,12 @@ enum PendingOp {
     FutexWaitV {
         storage: Box<[types::FutexWaitV]>,
     },
+    /// `IORING_OP_TIMEOUT` in flight; owns the timespec the SQE names
+    /// (boxed before SQE construction so the pointer survives slab moves).
+    #[allow(dead_code)]
+    KernelTimeout {
+        timespec: Box<types::Timespec>,
+    },
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1195,7 +1201,8 @@ impl UringBackend {
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
-            | Op::FutexWaitV { .. } => None,
+            | Op::FutexWaitV { .. }
+            | Op::KernelTimeout { .. } => None,
             Op::Splice { fd_in, .. } | Op::Tee { fd_in, .. } => Some(*fd_in),
             Op::WaitId { fd, .. } => Some(*fd),
         }
@@ -3625,6 +3632,14 @@ impl UringBackend {
                         opcode::FutexWaitV::new(storage.as_ptr(), storage.len() as u32).build();
                     (entry, PendingOp::FutexWaitV { storage })
                 }
+                Op::KernelTimeout { duration } => {
+                    // Boxed before SQE construction (kernel-visible lifetime
+                    // rule): the pending-op copy keeps the timespec alive
+                    // until the terminal CQE.
+                    let timespec = Box::new(types::Timespec::from(duration));
+                    let entry = opcode::Timeout::new(&*timespec as *const types::Timespec).build();
+                    (entry, PendingOp::KernelTimeout { timespec })
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -4340,6 +4355,18 @@ unsafe fn reconstruct_completion(
                     read: unsafe { OwnedFd::from_raw_fd(fds[0]) },
                     write: unsafe { OwnedFd::from_raw_fd(fds[1]) },
                 })
+            }
+        }
+        PendingOp::KernelTimeout { .. } => {
+            // Expiry is the success path of this op, so the kernel's
+            // ETIME result surfaces as an error the caller can match on
+            // (raw_os_error == ETIME), never as a fabricated Ok. A zero
+            // result (count-triggered, unreachable with count 0) maps to
+            // the same ETIME error to keep one caller-visible shape.
+            if result <= 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(libc::ETIME)))
+            } else {
+                Ok(CompletionKind::KernelTimeout)
             }
         }
         PendingOp::Nop => {

@@ -284,3 +284,14 @@ ListXattr joins RemoveXattr as the second `Unsupported`-refusal shape: when the 
 ## 2026-12-13 (path xattr batch, measured)
 
 Path-form xattrs needed their own VM probe instead of inheriting fd-form conclusions: the measured novelties are (a) missing-path `ENOENT(2)` vs missing-attribute `ENODATA(61)` staying distinguishable through the unified error surface, (b) symlink following — set through a link lands on the target while `lgetxattr` on the link itself reports ENODATA — and (c) probe/small-buffer numerics identical to the fd form (`n=3`, `ERANGE=34`). The pin cross-checks path-set against fd-get on the target so the two forms cannot silently drift apart. Terminal kinds are shared with the fd forms (`SetXattr`/`GetXattr`), so no new completion vocabulary was introduced.
+
+## 2026-12-13 (kernel timeout batch, measured)
+
+Plain `TIMEOUT` shipped as `fs::kernel_timeout`; `LINK_TIMEOUT` /
+`TIMEOUT_REMOVE` evaluated and deliberately not added (see
+`docs/DECISION_LOG.md` kernel-timeout row). VM C probes measured:
+plain 50ms `-ETIME` at t=53ms; multishot 30ms → 8 CQEs / 200ms;
+`TIMEOUT_REMOVE` remover 0 / removed `-ECANCELED`; linked
+read+link-timeout first-wins both directions. Pin
+`test_async_file_kernel_timeout_fires_and_linked_read_cancels` green on
+both VM legs. Host `test_io` 86/86, `just fast` 0, architecture audit 0.

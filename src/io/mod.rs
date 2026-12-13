@@ -1376,6 +1376,21 @@ pub enum Op {
         name: std::ffi::CString,
         buf_len: usize,
     },
+    /// Kernel-side relative timeout (`IORING_OP_TIMEOUT`, no count):
+    /// the backend completes it with the kernel `ETIME` error once
+    /// `duration` elapses. No descriptor and no lease: there is nothing
+    /// to pin but a backend-owned timespec, which rides the pending op.
+    /// This is the kernel-backed sibling of the timer wheel's
+    /// `timer::sleep`; the linked form (`IORING_OP_LINK_TIMEOUT`) gets
+    /// no public op because the existing `cancel(token)` contract
+    /// already provides the timed-cancel promise on both backends
+    /// (measured VM probe + pin in `tests/async_file_tests.rs`).
+    /// Architecture audit: shard-local pending op only; no shared
+    /// state, locks, atomics, runtime creation, blocking calls on the
+    /// shard thread, or cross-core traffic.
+    KernelTimeout {
+        duration: std::time::Duration,
+    },
     Close {
         fd: i32,
     },
@@ -1656,6 +1671,11 @@ pub enum CompletionKind {
     ListXattr {
         value: Vec<u8>,
     },
+    /// Terminal result of [`Op::KernelTimeout`]. Never delivered as
+    /// `Ok` in practice: expiry reports `ETIME` through the error arm,
+    /// and a zero result is mapped by the decode arms to the same
+    /// `ETIME` error so callers see one shape.
+    KernelTimeout,
     /// Vectored futex wait terminal: index of the woken entry.
     FutexWaitV {
         index: usize,

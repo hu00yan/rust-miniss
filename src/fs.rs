@@ -573,6 +573,43 @@ pub async fn futex_waitv(entries: &[FutexWaitVEntry]) -> io::Result<usize> {
     }
 }
 
+/// Kernel-side relative timeout (`IORING_OP_TIMEOUT`): resolves with
+/// the kernel `ETIME` error (`raw_os_error() == Some(ETIME)`,
+/// `ErrorKind::TimedOut` on the io_uring leg) once `duration` elapses.
+///
+/// This is the kernel-backed sibling of [`crate::timer::sleep`]: the
+/// timer wheel schedules a waker on the shard, while this op asks the
+/// kernel ring for a timed completion. Prefer the wheel for ordinary
+/// sleeps; reach for this form when the wait must ride the I/O ring
+/// itself (e.g. a timed park alongside other completions).
+///
+/// Semantics mapping:
+///
+/// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+/// |---|---|---|---|
+/// | `IORING_OP_TIMEOUT` completes with `-ETIME` when the interval expires | `kernel_timeout` submits one `Op::KernelTimeout` (no descriptor, no lease; the timespec rides the pending op) and surfaces the `ETIME` error unchanged | io_uring: one ring TIMEOUT SQE; epoll: one sleep on the file thread pool, never the shard thread; both report the identical `ETIME` shape. macOS: `Unsupported` | `test_async_file_kernel_timeout_fires_and_linked_read_cancels` |
+///
+/// The linked form (`IORING_OP_LINK_TIMEOUT`) gets no public op: the
+/// timed-cancel promise it would express is already provided by
+/// dropping/cancelling the raced operation's token, on both backends.
+///
+/// Architecture audit: one fd-less op on the existing shard backend;
+/// boxed timespec in the pending op only; no shared state, locks,
+/// atomics, runtime creation, blocking calls on the shard thread, or
+/// cross-core traffic added.
+pub async fn kernel_timeout(duration: std::time::Duration) -> io::Result<()> {
+    let op = Op::KernelTimeout { duration };
+    let token = with_io_state(|state| state.io_backend.submit(op));
+    let completion = IoFuture::new(token).await.map_err(io::Error::from)?;
+    match completion {
+        CompletionKind::KernelTimeout => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected completion kind",
+        )),
+    }
+}
+
 pub async fn advise_memory(addr: usize, len: usize, advice: i32) -> io::Result<()> {
     let op = Op::Madvise { addr, len, advice };
     let token = with_io_state(|state| state.io_backend.submit(op));

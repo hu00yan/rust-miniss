@@ -837,6 +837,26 @@ fn madvise_range(addr: usize, len: usize, advice: i32) -> io::Result<CompletionK
     }
 }
 
+/// Kernel timeout bridge for the epoll backend: sleep on the file
+/// thread pool, then report the same `ETIME` error shape the io_uring
+/// `IORING_OP_TIMEOUT` CQE carries. Linux-only; other platforms refuse
+/// at submit with `Unsupported` (same gate as the other Linux file ops).
+fn kernel_timeout_bridge(duration: std::time::Duration) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::sleep(duration);
+        Err(io::Error::from_raw_os_error(libc::ETIME))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = duration;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kernel timeout requires Linux",
+        ))
+    }
+}
+
 /// `unlinkat(2)` on Linux; every other platform reports `Unsupported`.
 /// Runs on the file thread pool. The owned `CString` travels into the
 /// job, so the kernel-visible bytes outlive the call by construction.
@@ -1632,6 +1652,7 @@ impl IoProvider for MioBackend {
                 | Op::FutexWait { .. }
                 | Op::FutexWake { .. }
                 | Op::FutexWaitV { .. }
+                | Op::KernelTimeout { .. }
         ) {
             None
         } else {
@@ -2602,6 +2623,30 @@ impl IoProvider for MioBackend {
                         }
                     });
                 }
+                Op::KernelTimeout { duration } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let duration_copy = *duration;
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = kernel_timeout_bridge(duration_copy).map_err(IoError::Io);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
                 Op::Madvise { addr, len, advice } => {
                     let completed_tx = self.completed_tx.clone();
                     let thread_pool = self.thread_pool.clone();
@@ -3086,7 +3131,8 @@ impl IoProvider for MioBackend {
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
-            | Op::FutexWaitV { .. } => None,
+            | Op::FutexWaitV { .. }
+            | Op::KernelTimeout { .. } => None,
             other => Some(other.as_raw_fd()),
         });
         // SAFETY: read-only borrow of the shard-local lease table for this slot.
@@ -3293,7 +3339,8 @@ impl IoProvider for MioBackend {
                     | Op::SocketBindListener { .. }
                     | Op::FutexWait { .. }
                     | Op::FutexWake { .. }
-                    | Op::FutexWaitV { .. } => None,
+                    | Op::FutexWaitV { .. }
+                    | Op::KernelTimeout { .. } => None,
                     other => Some(leased_fd.unwrap_or_else(|| other.as_raw_fd())),
                 };
                 if let Some(raw_fd) = op_fd {
@@ -4077,7 +4124,8 @@ impl AsRawFd for Op {
             | Op::SocketBindListener { .. }
             | Op::FutexWait { .. }
             | Op::FutexWake { .. }
-            | Op::FutexWaitV { .. } => {
+            | Op::FutexWaitV { .. }
+            | Op::KernelTimeout { .. } => {
                 panic!("no file descriptor")
             }
         }

@@ -29,9 +29,11 @@ accept (5.19+), multishot recv (6.0+), send-zc (6.0+). Build floor: kernel
 6.12 selects io_uring, below falls back to epoll (`build.rs`).
 
 Deliberately not revived: TCP queued `WriteVectored` (deleted 2026-10-17,
-zero callers; see `docs/DECISION_LOG.md`). `Timeout` opcode not added:
-`src/timer/` already provides timer-wheel `timeout()`/`sleep()`; kernel
-linked timeouts are a P2 design question, not a duplicate.
+zero callers; see `docs/DECISION_LOG.md`). The kernel `Timeout` opcode
+shipped narrowly (plain relative timeout only, as `fs::kernel_timeout`);
+the linked/remove forms stay unadded per the P2 evaluation below —
+`src/timer/`'s wheel plus the unified `cancel(token)` already carry
+that promise on both backends.
 
 ## Implemented by this branch (VM-testable, no NIC needed)
 
@@ -62,6 +64,7 @@ linked timeouts are a P2 design question, not a duplicate.
 | `IORING_OP_OPENAT2` | `AsyncFile::open_at2(path, OpenHow{flags, mode, resolve})` (public `RESOLVE_*` constants mirror the kernel bit names). | `OpenAt` twin with a backend-owned `how` copy in the pending op (boxed before the SQE on the ring; `libc::open_how` zeroed transcode on the epoll job). `O_NONBLOCK` force-added to `how.flags` like `open_at`. macOS `Unsupported`. | `test_async_file_open_at2_resolve_guards` |
 | `IORING_OP_PIPE` | `AsyncFile::pipe() -> (reader, writer)` (both ends nonblocking from birth). | `OpenAt` twin with a pending-op-owned two-fd array (boxed before the SQE on the ring; `pipe2` on the epoll thread-pool job). `O_NONBLOCK|O_CLOEXEC` forced. macOS `Unsupported`. | `test_async_file_pipe_round_trip` |
 | (none) | `AsyncFile::list_xattr(buf_len)` — raw NUL-separated name list; `0` is the size probe. | Same terminal shape as `GetXattr`; the ring refuses at submit (`Unsupported`, no listxattr opcode on this kernel generation), the epoll bridge runs real `flistxattr` on the thread pool. | `test_async_file_list_xattr_enumerates_names` |
+| `IORING_OP_TIMEOUT` | `fs::kernel_timeout(duration)` — kernel relative timeout resolving with the `ETIME` error (fd-less; boxed `Timespec` rides the pending op). | io_uring `IORING_OP_TIMEOUT` (no count; expiry is the error arm so callers match `raw_os_error() == ETIME`); epoll bridge sleeps on the file thread pool and reports the identical `ETIME` shape; macOS `Unsupported`. `LINK_TIMEOUT`/`TIMEOUT_REMOVE` get no public op: the timed-cancel promise is already the existing `cancel(token)` + `timer::timeout` contract on both backends (measured probe + pin), and the packed user_data `TIMEOUT_REMOVE` names is slab-internal (PollRemove precedent). | `test_async_file_kernel_timeout_fires_and_linked_read_cancels` |
 
 `SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
 
@@ -85,9 +88,18 @@ flaky timing symptom.
   Listener construction: sync `bind`/`bind_reuse_port` remain; the async
   form is `bind_async`/`bind_reuse_port_async` (staged `SOCKET`+`BIND`+
   `LISTEN` above).
-- **P2 kernel timeouts:** `TIMEOUT`, `TIMEOUT_REMOVE`, `LINK_TIMEOUT` —
-  evaluate against the timer wheel before adding; linked timeouts only
-  earn their place if they retire scheduler work measurably.
+- **P2 kernel timeouts:** `TIMEOUT` shipped (row above). `TIMEOUT_REMOVE`
+  and `LINK_TIMEOUT` evaluated 2026-12-13 and deliberately not added as
+  public ops: VM probes measured the kernel semantics (plain timeout
+  `-ETIME`; remove reports 0 and the removed op `-ECANCELED`; linked
+  read+timeout first-wins with the loser `-ECANCELED`), and the
+  user-visible promise — *race this op against a deadline and cancel
+  the loser* — already exists as `timer::timeout` over the wheel plus
+  the unified `cancel(token)` on both backends, pinned by
+  `test_async_file_kernel_timeout_fires_and_linked_read_cancels`.
+  Revisit `LINK_TIMEOUT` only if a chained-submit need appears (the
+  submit path is one-SQE-per-op today); revisit `TIMEOUT_REMOVE` if a
+  public multishot-style timeout arm ever exists to remove.
 - **P2 lifecycle/registration:** `POLL_REMOVE` (evaluated 2026-12-13: the unified `cancel(token)`
   already retires PollAdd on both backends — mio deregisters
   synchronously, io_uring via AsyncCancel with terminal reclaim — and
