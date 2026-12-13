@@ -609,7 +609,7 @@ impl FileTarget {
     /// path storage lifetime is needed.
     #[inline]
     fn statx(self, buf: *mut libc::statx, mask: u32) -> io_uring::squeue::Entry {
-        const EMPTY_PATH: *const libc::c_char = b"\0".as_ptr() as *const libc::c_char;
+        const EMPTY_PATH: *const libc::c_char = c"".as_ptr();
         match self {
             FileTarget::Normal(fd) => opcode::Statx::new(
                 types::Fd(fd),
@@ -1321,20 +1321,21 @@ impl RingHandle {
         }
     }
 
+    #[cfg(test)]
+    fn as_raw_fd(&self) -> RawFd {
+        use std::os::unix::io::AsRawFd;
+        match self {
+            RingHandle::Std(ring) => ring.as_raw_fd(),
+            RingHandle::Wide(ring) => ring.as_raw_fd(),
+        }
+    }
+
     /// Register the provided buffer ring on whichever geometry this
     /// backend uses; registration is fd-level and identical for both.
     fn create_buf_ring(&self, count: u16, buf_size: usize) -> io::Result<BufRing> {
         match self {
             RingHandle::Std(ring) => BufRing::create(ring, count, buf_size),
             RingHandle::Wide(ring) => BufRing::create(ring, count, buf_size),
-        }
-    }
-
-    fn as_raw_fd(&self) -> RawFd {
-        use std::os::unix::io::AsRawFd;
-        match self {
-            RingHandle::Std(ring) => ring.as_raw_fd(),
-            RingHandle::Wide(ring) => ring.as_raw_fd(),
         }
     }
 }
@@ -7066,7 +7067,7 @@ mod multishot_recv_tests {
         {
             use std::io::Write as _;
             let mut w = std::fs::File::from(writer.try_clone().expect("clone pipe writer"));
-            let _ = w.write_all(&payload).expect("write pipe payload");
+            w.write_all(&payload).expect("write pipe payload");
         }
         drop(writer);
 

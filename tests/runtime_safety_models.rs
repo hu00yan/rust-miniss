@@ -863,7 +863,7 @@ proptest! {
 // `WheelPair::apply`.
 
 use rust_miniss::timer::TimerWheel;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant};
@@ -881,6 +881,10 @@ struct MarkWake {
     _mark: u64,
 }
 
+// Identity-bearing by design: each mark is a distinct Arc allocation so
+// `will_wake` distinguishes timers after the wheel returns cloned
+// wakers — `Waker::noop()` would collapse all marks to one identity.
+#[allow(clippy::manual_noop_waker)]
 impl Wake for MarkWake {
     fn wake(self: Arc<Self>) {}
     fn wake_by_ref(self: &Arc<Self>) {}
@@ -949,14 +953,6 @@ impl WheelPair {
     fn at(&self, tick: u64) -> Instant {
         // Midpoint of tick `tick`: floor tick = tick, ceil tick = tick+1.
         self.base + Duration::from_millis(tick * TICK_MS + TICK_MS / 2)
-    }
-
-    fn expected_fired(&self) -> BTreeSet<u64> {
-        self.deadlines
-            .iter()
-            .filter(|(_, deadline)| **deadline <= self.now_tick)
-            .map(|(mark, _)| *mark)
-            .collect()
     }
 
     fn apply(&mut self, action: WheelAction) {

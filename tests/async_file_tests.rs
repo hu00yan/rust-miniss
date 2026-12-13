@@ -654,8 +654,8 @@ fn test_async_file_truncate_matches_reference_model() {
         let mut image: Vec<u8> = Vec::new();
         let mut rng = Lcg(0x5eed_2026_1215);
         for step in 0..48u64 {
-            if rng.next() % 3 == 0 {
-                let len = (rng.next() % 40) as u64;
+            if rng.next().is_multiple_of(3) {
+                let len = rng.next() % 40;
                 #[cfg(target_os = "linux")]
                 {
                     file.set_len(len).await.expect("model truncate");
@@ -1149,7 +1149,7 @@ fn test_async_file_open_at_matches_reference_model() {
                 )
                 .await
                 .unwrap_or_else(|e| panic!("step {step} open {name}: {e}"));
-                let offset = (rng.next() % 16) as u64;
+                let offset = rng.next() % 16;
                 let byte = ((step * 29 + 11) % 251) as u8;
                 let n = file
                     .write_at(offset, &[byte])
@@ -1921,7 +1921,7 @@ fn test_async_file_kernel_timeout_fires_and_linked_read_cancels() {
             assert_eq!(moved_out, 9);
             drop(sink2);
             assert_eq!(
-                std::fs::read(&sink_path.with_file_name("sink2.bin")).expect("read back"),
+                std::fs::read(sink_path.with_file_name("sink2.bin")).expect("read back"),
                 b"late-data",
                 "pipe payload survived the timed-out race intact"
             );
@@ -1970,7 +1970,7 @@ fn test_tcp_send_msg_zc_delivers_payload() {
 
             // Receiver: accept and read exactly the payload, bounded.
             let read_back = rust_miniss::timer::timeout(Duration::from_secs(5), async {
-                let (mut server, _) = listener.accept().await.expect("accept");
+                let (server, _) = listener.accept().await.expect("accept");
                 let mut got = Vec::new();
                 while got.len() < expected.len() {
                     let chunk = vec![0u8; 4096];
