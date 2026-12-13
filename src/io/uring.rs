@@ -265,6 +265,10 @@ enum PendingOp {
         reuse_port: bool,
         fd: i32,
     },
+    /// Dual-descriptor splice in flight. Carries no kernel-visible
+    /// storage (no buffers); the second lease lives in
+    /// `extra_descriptor_leases` under the same slab index.
+    Splice,
     Nop,
     /// A long-lived multishot receive arm (`Op::RecvMultishot`). Carries no
     /// kernel-visible storage: every CQE selects a provided-ring buffer and
@@ -1011,6 +1015,11 @@ pub struct UringBackend {
     pending_ops: UnsafeCell<Slab<PendingOp>>,
     /// Descriptor lease kept alive from acceptance through terminal CQE.
     descriptor_leases: UnsafeCell<Vec<Option<DescriptorLease>>>,
+    /// Second descriptor lease for dual-descriptor ops (`Op::Splice`):
+    /// the backend-acquired (dup'ed) `fd_out` lease, indexed by the
+    /// same slab slot. Released together with the primary table in
+    /// `release_descriptor_lease`; both sides are ledger-counted.
+    extra_descriptor_leases: UnsafeCell<Vec<Option<DescriptorLease>>>,
     /// Generation per slab slot. Packed with the slot index into CQE user_data
     /// so stale completions can be dropped without a hash table lookup.
     slot_meta: UnsafeCell<Vec<SlotMeta>>,
@@ -1127,6 +1136,7 @@ impl UringBackend {
             | Op::SymlinkAt { .. }
             | Op::OpenAt { .. }
             | Op::SocketBindListener { .. } => None,
+            Op::Splice { fd_in, .. } => Some(*fd_in),
         }
     }
 
@@ -1137,6 +1147,17 @@ impl UringBackend {
         if let Some(lease) = leases.get_mut(idx) {
             // Release side of the lease ledger: counted exactly when the
             // table entry is removed.
+            if let Some(lease) = lease.take() {
+                let _ = lease.complete();
+                self.ledger.lease_released();
+            }
+        }
+        // Dual-descriptor ops (`Op::Splice`) hold a second, backend-acquired
+        // lease in the parallel table; it is released on the same terminal
+        // paths and counted on the same ledger.
+        // SAFETY: `extra_descriptor_leases` is shard-local; owner thread only.
+        let extra_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
+        if let Some(lease) = extra_leases.get_mut(idx) {
             if let Some(lease) = lease.take() {
                 let _ = lease.complete();
                 self.ledger.lease_released();
@@ -1337,6 +1358,7 @@ impl UringBackend {
             // owning runtime thread at a drain/park boundary.
             let live_leases = unsafe { &*self.descriptor_leases.get() }
                 .iter()
+                .chain(unsafe { &*self.extra_descriptor_leases.get() }.iter())
                 .filter(|lease| lease.is_some())
                 .count();
             // SAFETY: same owner-thread-only slab. `Slab::len` counts occupied
@@ -2162,6 +2184,7 @@ impl UringBackend {
             // Use at least 64 entries for slab capacity
             pending_ops: UnsafeCell::new(Slab::with_capacity(capacity)),
             descriptor_leases: UnsafeCell::new(Vec::with_capacity(capacity)),
+            extra_descriptor_leases: UnsafeCell::new(Vec::with_capacity(capacity)),
             slot_meta: UnsafeCell::new(vec![SlotMeta::default(); capacity]),
             free_io_slots: UnsafeCell::new(Vec::new()),
             io_slot_generations: UnsafeCell::new(Vec::new()),
@@ -2764,6 +2787,19 @@ impl UringBackend {
                 None => FileTarget::Normal(raw),
             }
         };
+        // Dual-descriptor ops (`Op::Splice`) carry a second raw fd whose
+        // lease must be installed under the slab index assigned below.
+        // Acquire (dup) it BEFORE building the SQE: the SQE must name
+        // the dup'ed descriptor number, never the caller's original,
+        // so a close+recycle of the original mid-flight cannot hijack
+        // the operation. The lease travels in this local until the
+        // slab insert installs it into the extra table (ledger-counted
+        // exactly at install).
+        let mut extra_lease_pre: Option<crate::io::DescriptorLease> = None;
+        if let Op::Splice { fd_out, .. } = &op {
+            extra_lease_pre =
+                Some(crate::io::DescriptorLease::acquire(*fd_out).map_err(IoError::Io)?);
+        }
         // Build the SQE entry and PendingOp WITHOUT user_data — we set it after
         // inserting into the slab to get the index.
         let (entry, pending_op) = {
@@ -3273,6 +3309,49 @@ impl UringBackend {
                         },
                     )
                 }
+                Op::Splice {
+                    fd_in,
+                    off_in,
+                    fd_out,
+                    off_out,
+                    len,
+                    flags,
+                } => {
+                    // Dual-descriptor op: `fd_in` rides the primary lease
+                    // target (fixed-file aware); `fd_out` rides the
+                    // dup'ed extra lease acquired before this match,
+                    // installed into the extra table after slab insert.
+                    // `fd_in` rides the primary lease target (fixed-file
+                    // aware); `fd_out` always rides the dup'ed extra
+                    // lease's raw fd as a plain `Fd` (the extra table
+                    // holds no fixed-file registration).
+                    let extra_raw = extra_lease_pre
+                        .as_ref()
+                        .expect("splice extra lease acquired before match")
+                        .as_raw_fd();
+                    let _ = fd_out;
+                    let entry = match target(fd_in) {
+                        FileTarget::Normal(raw) => opcode::Splice::new(
+                            types::Fd(raw),
+                            off_in,
+                            types::Fd(extra_raw),
+                            off_out,
+                            len,
+                        )
+                        .flags(flags)
+                        .build(),
+                        FileTarget::Fixed { index, .. } => opcode::Splice::new(
+                            types::Fixed(index),
+                            off_in,
+                            types::Fd(extra_raw),
+                            off_out,
+                            len,
+                        )
+                        .flags(flags)
+                        .build(),
+                    };
+                    (entry, PendingOp::Splice)
+                }
                 Op::Nop => {
                     let entry = opcode::Nop::new().build();
                     (entry, PendingOp::Nop)
@@ -3323,6 +3402,22 @@ impl UringBackend {
             self.ledger.lease_acquired();
         }
         leases[idx] = descriptor_lease;
+
+        // Second lease for dual-descriptor ops: install the pre-acquired
+        // (dup'ed) lease into the extra table under the same slab index.
+        // Ledger-counted exactly at install; released together with the
+        // primary table in `release_descriptor_lease`.
+        if let Some(extra) = extra_lease_pre.take() {
+            // SAFETY: `extra_descriptor_leases` is shard-local and
+            // resized/written only by this backend owner thread while
+            // submitting.
+            let extra_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
+            if idx >= extra_leases.len() {
+                extra_leases.resize_with(idx + 1, || None);
+            }
+            extra_leases[idx] = Some(extra);
+            self.ledger.lease_acquired();
+        }
 
         // Record the fixed-file/fixed-buffer references for terminal release.
         // Stored after the lease so a submission failure that calls
@@ -3899,6 +3994,15 @@ unsafe fn reconstruct_completion(
                 Ok(CompletionKind::Nop)
             }
         }
+        PendingOp::Splice => {
+            if result < 0 {
+                Err(IoError::Io(io::Error::from_raw_os_error(-result)))
+            } else {
+                Ok(CompletionKind::Splice {
+                    bytes_transferred: result as usize,
+                })
+            }
+        }
         // SocketBindListener completions are normally consumed earlier
         // in the drain loop by `handle_socket_bind_listener_cqe`
         // (three-stage advance). This arm satisfies exhaustive pattern
@@ -4077,6 +4181,7 @@ impl IoProvider for UringBackend {
         // event loop stopped mutating the shard-local tables.
         let live_leases = unsafe { &*self.descriptor_leases.get() }
             .iter()
+            .chain(unsafe { &*self.extra_descriptor_leases.get() }.iter())
             .filter(|lease| lease.is_some())
             .count();
         // SAFETY: same owner-thread-only slab; occupied entries are the live

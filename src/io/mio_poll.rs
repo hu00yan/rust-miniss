@@ -329,6 +329,65 @@ fn ftruncate_file(fd: RawFd, len: u64) -> io::Result<CompletionKind> {
 /// the file ops it needs no Linux-only gate, so no platform reports
 /// `Unsupported`. Runs on the thread pool like `fallocate_file` so the
 /// owner's event loop never blocks on it.
+/// `splice(2)` on Linux; every other platform reports `Unsupported`.
+/// Runs on the file thread pool. Both descriptors are held by the
+/// caller's leases cloned into the job (the primary slot lease and
+/// the second, backend-acquired lease), so neither number can be
+/// recycled mid-flight.
+fn splice_files(
+    fd_in: RawFd,
+    off_in: i64,
+    fd_out: RawFd,
+    off_out: i64,
+    len: u32,
+    flags: u32,
+) -> io::Result<CompletionKind> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: both fds are held by leases cloned into this job.
+        // `splice(2)` takes offset pointers where NULL names the stream
+        // position: our `-1` sentinel maps to NULL, any other value
+        // points at a local copy the kernel reads.
+        let mut off_in_v = off_in as libc::loff_t;
+        let mut off_out_v = off_out as libc::loff_t;
+        let off_in_ptr = if off_in < 0 {
+            std::ptr::null_mut()
+        } else {
+            &mut off_in_v
+        };
+        let off_out_ptr = if off_out < 0 {
+            std::ptr::null_mut()
+        } else {
+            &mut off_out_v
+        };
+        let rc = unsafe {
+            libc::splice(
+                fd_in,
+                off_in_ptr,
+                fd_out,
+                off_out_ptr,
+                len as libc::size_t,
+                flags as libc::c_uint,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(CompletionKind::Splice {
+                bytes_transferred: rc as usize,
+            })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd_in, off_in, fd_out, off_out, len, flags);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "splice requires Linux",
+        ))
+    }
+}
+
 fn shutdown_socket(fd: RawFd, how: i32) -> io::Result<CompletionKind> {
     // SAFETY: `fd` is held by the caller's descriptor lease for the
     // duration of this call; `how` is a plain value.
@@ -665,6 +724,10 @@ pub struct MioBackend {
     /// duplicate alive through terminal completion prevents fd-number reuse
     /// from retargeting a queued fallback operation.
     descriptor_leases: UnsafeCell<Vec<Option<crate::io::DescriptorLease>>>,
+    /// Second lease for dual-descriptor ops (`Op::Splice`): backend-
+    /// acquired (dup'ed) `fd_out` lease, indexed by the same slot.
+    /// Released together with the primary table at slot recycle.
+    extra_descriptor_leases: UnsafeCell<Vec<Option<crate::io::DescriptorLease>>>,
     descriptor_lease_tokens: UnsafeCell<Vec<Option<IoToken>>>,
     /// UDP receive buffers indexed by the `mio::Token` slot.
     udp_recv_buffers: UnsafeCell<Vec<Option<crate::buffer::Buffer>>>,
@@ -732,6 +795,7 @@ pub struct MioBackend {
 struct SlotTables<'a> {
     pending_ops: &'a mut Vec<Option<(IoToken, Op)>>,
     descriptor_leases: &'a mut Vec<Option<DescriptorLease>>,
+    extra_descriptor_leases: &'a mut Vec<Option<DescriptorLease>>,
     descriptor_lease_tokens: &'a mut Vec<Option<IoToken>>,
     udp_recv_buffers: &'a mut Vec<Option<Buffer>>,
     mio_tokens: &'a mut Vec<Option<Token>>,
@@ -761,6 +825,7 @@ impl MioBackend {
             events: UnsafeCell::new(Events::with_capacity(1024)),
             pending_ops: UnsafeCell::new(Vec::with_capacity(1024)),
             descriptor_leases: UnsafeCell::new(Vec::with_capacity(1024)),
+            extra_descriptor_leases: UnsafeCell::new(Vec::with_capacity(1024)),
             descriptor_lease_tokens: UnsafeCell::new(Vec::with_capacity(1024)),
             udp_recv_buffers: UnsafeCell::new(Vec::with_capacity(1024)),
             next_token: UnsafeCell::new(0),
@@ -822,6 +887,10 @@ impl MioBackend {
             let _ = lease.complete();
             self.ledger.lease_released();
         }
+        if let Some(lease) = tables.extra_descriptor_leases[slot].take() {
+            let _ = lease.complete();
+            self.ledger.lease_released();
+        }
         tables.descriptor_lease_tokens[slot] = None;
         tables.udp_recv_buffers[slot] = None;
         tables.free_slots.push(slot);
@@ -838,6 +907,7 @@ impl MioBackend {
             // owning event-loop thread at a drain/park boundary.
             let live_leases = unsafe { &*self.descriptor_leases.get() }
                 .iter()
+                .chain(unsafe { &*self.extra_descriptor_leases.get() }.iter())
                 .filter(|lease| lease.is_some())
                 .count();
             let live_ops =
@@ -1033,6 +1103,7 @@ impl MioBackend {
         let pending_ops = unsafe { &mut *self.pending_ops.get() };
         // SAFETY: shard-local descriptor leases; this thread is their only accessor.
         let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
         // SAFETY: shard-local lease→token map; this thread is its only accessor.
         let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
         // SAFETY: `drain_pool_completions` runs on the backend owner thread, the sole accessor to UDP buffers.
@@ -1056,6 +1127,7 @@ impl MioBackend {
                     &mut SlotTables {
                         pending_ops: &mut *pending_ops,
                         descriptor_leases: &mut *descriptor_leases,
+                        extra_descriptor_leases: &mut *extra_descriptor_leases,
                         descriptor_lease_tokens: &mut *descriptor_lease_tokens,
                         udp_recv_buffers: &mut *udp_recv_buffers,
                         mio_tokens: &mut *mio_tokens,
@@ -1121,6 +1193,7 @@ impl IoProvider for MioBackend {
         let pending_ops = unsafe { &mut *self.pending_ops.get() };
         // SAFETY: `submit` runs on this backend's owner thread, the sole accessor to descriptor leases.
         let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
         // SAFETY: `submit` runs on this backend's owner thread, the sole accessor to the lease-token map.
         let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
         // SAFETY: `submit` runs on this backend's owner thread, the sole accessor to mio tokens.
@@ -1133,6 +1206,7 @@ impl IoProvider for MioBackend {
         let mio_token = Token(token_value);
         Self::ensure_slot_capacity(pending_ops, slot);
         Self::ensure_slot_capacity(descriptor_leases, slot);
+        Self::ensure_slot_capacity(extra_descriptor_leases, slot);
         Self::ensure_slot_capacity(descriptor_lease_tokens, slot);
         Self::ensure_slot_capacity(mio_tokens, slot);
         // SAFETY: udp_recv_buffers is shard-local and only accessed by this
@@ -1146,6 +1220,42 @@ impl IoProvider for MioBackend {
             self.ledger.lease_acquired();
         }
         descriptor_leases[slot] = descriptor_lease;
+        // Dual-descriptor ops (`Op::Splice`): acquire the second lease (dup
+        // of `fd_out`) before dispatch; installed into the extra table
+        // under the same slot and released with it at recycle. On failure
+        // the primary slot install above is rolled back through the same
+        // recycle path so the ledger stays balanced.
+        let mut extra_lease_pre: Option<crate::io::DescriptorLease> = None;
+        if let Op::Splice { fd_out, .. } = &op {
+            match crate::io::DescriptorLease::acquire(*fd_out) {
+                Ok(extra) => {
+                    extra_lease_pre = Some(extra);
+                }
+                Err(error) => {
+                    // Roll back: recycle the slot (releases primary lease)
+                    // and return the dup failure as an admission error.
+                    self.recycle_slot(
+                        slot,
+                        &mut SlotTables {
+                            pending_ops: &mut *pending_ops,
+                            descriptor_leases: &mut *descriptor_leases,
+                            extra_descriptor_leases: &mut *extra_descriptor_leases,
+                            descriptor_lease_tokens: &mut *descriptor_lease_tokens,
+                            udp_recv_buffers: &mut *udp_recv_buffers,
+                            mio_tokens: &mut *mio_tokens,
+                            active_mio_slots: &mut *active_mio_slots,
+                            free_slots: &mut *free_slots,
+                        },
+                    );
+                    return Err(IoError::Io(error));
+                }
+            }
+        }
+        if let Some(extra) = extra_lease_pre.take() {
+            Self::ensure_slot_capacity(extra_descriptor_leases, slot);
+            extra_descriptor_leases[slot] = Some(extra);
+            self.ledger.lease_acquired();
+        }
         descriptor_lease_tokens[slot] = Some(io_token);
         mio_tokens[slot] = Some(mio_token);
         active_mio_slots.insert(mio_token, slot);
@@ -1452,6 +1562,57 @@ impl IoProvider for MioBackend {
                         let result = fallocate_file(fd_copy, offset_copy, len_copy, mode_copy)
                             .map_err(IoError::Io);
                         drop(worker_lease);
+                        let _ = completed_tx.send((io_token_copy, result));
+                        let _ = waker.wake();
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.after_send();
+                        }
+                    });
+                }
+                Op::Splice {
+                    off_in,
+                    off_out,
+                    len,
+                    flags,
+                    ..
+                } => {
+                    let completed_tx = self.completed_tx.clone();
+                    let thread_pool = self.thread_pool.clone();
+                    let waker = self.waker.clone();
+                    let io_token_copy = io_token;
+                    let worker_lease = descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted splice retains its primary descriptor lease")
+                        .lease();
+                    let worker_lease_out = extra_descriptor_leases[slot]
+                        .as_ref()
+                        .expect("accepted splice retains its second descriptor lease")
+                        .lease();
+                    let fd_in_copy = worker_lease.as_raw_fd();
+                    let fd_out_copy = worker_lease_out.as_raw_fd();
+                    let (off_in_copy, off_out_copy, len_copy, flags_copy) =
+                        (*off_in, *off_out, *len, *flags);
+                    #[cfg(test)]
+                    let test_gate = self.blocking_test_gate();
+                    self.blocking_operations
+                        .set(self.blocking_operations.get() + 1);
+                    thread_pool.execute(move || {
+                        #[cfg(test)]
+                        if let Some(gate) = &test_gate {
+                            gate.before_work();
+                        }
+                        let result = splice_files(
+                            fd_in_copy,
+                            off_in_copy,
+                            fd_out_copy,
+                            off_out_copy,
+                            len_copy,
+                            flags_copy,
+                        )
+                        .map_err(IoError::Io);
+                        drop(worker_lease);
+                        drop(worker_lease_out);
                         let _ = completed_tx.send((io_token_copy, result));
                         let _ = waker.wake();
                         #[cfg(test)]
@@ -1875,6 +2036,7 @@ impl IoProvider for MioBackend {
                         &mut SlotTables {
                             pending_ops: &mut *pending_ops,
                             descriptor_leases: &mut *descriptor_leases,
+                            extra_descriptor_leases: &mut *extra_descriptor_leases,
                             descriptor_lease_tokens: &mut *descriptor_lease_tokens,
                             udp_recv_buffers: &mut *udp_recv_buffers,
                             mio_tokens: &mut *mio_tokens,
@@ -1916,6 +2078,7 @@ impl IoProvider for MioBackend {
                         &mut SlotTables {
                             pending_ops: &mut *pending_ops,
                             descriptor_leases: &mut *descriptor_leases,
+                            extra_descriptor_leases: &mut *extra_descriptor_leases,
                             descriptor_lease_tokens: &mut *descriptor_lease_tokens,
                             udp_recv_buffers: &mut *udp_recv_buffers,
                             mio_tokens: &mut *mio_tokens,
@@ -1954,6 +2117,7 @@ impl IoProvider for MioBackend {
                 &mut SlotTables {
                     pending_ops: &mut *pending_ops,
                     descriptor_leases: &mut *descriptor_leases,
+                    extra_descriptor_leases: &mut *extra_descriptor_leases,
                     descriptor_lease_tokens: &mut *descriptor_lease_tokens,
                     udp_recv_buffers: &mut *udp_recv_buffers,
                     mio_tokens: &mut *mio_tokens,
@@ -2064,6 +2228,7 @@ impl IoProvider for MioBackend {
         }
         // SAFETY: deregistration has completed, and this owner thread is the sole accessor to descriptor leases.
         let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
         // SAFETY: `cancel` runs on the owning event-loop thread, the sole accessor to the lease-token map.
         let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
         // SAFETY: `cancel` runs on the owning event-loop thread, the sole accessor to UDP receive buffers.
@@ -2079,6 +2244,7 @@ impl IoProvider for MioBackend {
             &mut SlotTables {
                 pending_ops: &mut *pending_ops,
                 descriptor_leases: &mut *descriptor_leases,
+                extra_descriptor_leases: &mut *extra_descriptor_leases,
                 descriptor_lease_tokens: &mut *descriptor_lease_tokens,
                 udp_recv_buffers: &mut *udp_recv_buffers,
                 mio_tokens: &mut *mio_tokens,
@@ -2181,6 +2347,7 @@ impl IoProvider for MioBackend {
         let pending_ops = unsafe { &mut *self.pending_ops.get() };
         // SAFETY: shard-local descriptor leases; this thread is their only accessor.
         let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
         // SAFETY: shard-local lease→token map; this thread is its only accessor.
         let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
         // SAFETY: `drain_completions` runs on the backend owner thread, the sole accessor to UDP buffers.
@@ -2827,6 +2994,7 @@ impl IoProvider for MioBackend {
                     &mut SlotTables {
                         pending_ops: &mut *pending_ops,
                         descriptor_leases: &mut *descriptor_leases,
+                        extra_descriptor_leases: &mut *extra_descriptor_leases,
                         descriptor_lease_tokens: &mut *descriptor_lease_tokens,
                         udp_recv_buffers: &mut *udp_recv_buffers,
                         mio_tokens: &mut *mio_tokens,
@@ -3006,6 +3174,7 @@ impl AsRawFd for Op {
             Op::WriteRent { fd, .. } | Op::SendZc { fd, .. } => fd,
             Op::PollAdd { fd, .. } => fd,
             Op::RecvMultishot { fd, .. } => fd,
+            Op::Splice { fd_in, .. } => fd_in,
             Op::Nop
             | Op::Madvise { .. }
             | Op::UnlinkAt { .. }

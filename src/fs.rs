@@ -30,6 +30,16 @@ pub const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
 pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 2;
 /// `sync_file_range(2)` flag: queue writeback of the range (dirty pages only).
 pub const SYNC_FILE_RANGE_WRITE: u32 = 4;
+
+/// `SPLICE_F_MOVE`: splice hints the kernel to perform a true move
+/// rather than a copy (no-op where the kernel cannot move).
+pub const SPLICE_F_MOVE: u32 = 0x01;
+/// `SPLICE_F_NONBLOCK`: do not block waiting for data on `fd_in`.
+pub const SPLICE_F_NONBLOCK: u32 = 0x02;
+/// `SPLICE_F_MORE`: advertise that more data is coming (socket targets).
+pub const SPLICE_F_MORE: u32 = 0x04;
+/// `SPLICE_F_GIFT`: user memory is being donated after the call.
+pub const SPLICE_F_GIFT: u32 = 0x08;
 /// Upper bound on shards accepted by [`AsyncFile::write_vectored_at`] in one
 /// call. Equals POSIX `IOV_MAX` and Linux `UIO_MAXIOV`, so the bound is
 /// identical on every backend and kernel instead of backend specific.
@@ -846,6 +856,49 @@ impl AsyncFile {
         };
         self.run(op, |completion| match completion {
             CompletionKind::SyncFileRange => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Transfer bytes from this file to `target` in-kernel (`splice(2)`):
+    /// up to `len` bytes starting at `off_in` on this file land at
+    /// `off_out` on `target`; `-1` on either side names the stream
+    /// position (splice(2)'s NULL offset), which pipe/socket ends
+    /// require. Pairs the kernel cannot splice (e.g. two plain files)
+    /// surface the kernel's `EINVAL`.
+    /// `off_out` on `target`; returns the byte count actually moved
+    /// (may be short, like a `read`).
+    ///
+    /// Semantics mapping:
+    ///
+    /// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | `splice(2)` moves `len` bytes in one syscall | `splice_to` submits one `Op::Splice`; both ends are lease-pinned for the whole flight (primary lease from this file, backend-dup'ed second lease for `target`) | never blocks the shard thread; short counts surface unchanged | `test_async_file_splice_to_copies_range` |
+    ///
+    /// Architecture audit: one dual-lease op on the existing shard
+    /// backend; the second lease is dup'ed by the backend at submit
+    /// and released with the primary at the terminal CQE (ledger
+    /// balanced); no shared state, locks, atomics, runtime creation,
+    /// blocking calls on the shard thread, or cross-core traffic.
+    pub async fn splice_to(
+        &self,
+        off_in: i64,
+        target: &AsyncFile,
+        off_out: i64,
+        len: u32,
+        flags: u32,
+    ) -> io::Result<usize> {
+        let op = Op::Splice {
+            fd_in: self.descriptor.as_raw_fd(),
+            off_in,
+            fd_out: target.descriptor.as_raw_fd(),
+            off_out,
+            len,
+            flags,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::Splice { bytes_transferred } => Some(bytes_transferred),
             _ => None,
         })
         .await

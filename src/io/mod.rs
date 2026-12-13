@@ -1207,6 +1207,31 @@ pub enum Op {
         backlog: i32,
         reuse_port: bool,
     },
+    /// Move bytes between two descriptors in-kernel (`splice(2)`):
+    /// `len` bytes from `fd_in` at `off_in` to `fd_out` at `off_out`
+    /// (either offset may be -1 for stream-style position tracking).
+    /// `flags` is the raw `SPLICE_F_*` word.
+    ///
+    /// The first dual-descriptor operation in this layer: BOTH ends
+    /// must stay alive for the whole flight, so it takes two leases.
+    /// The caller supplies the `fd_in` lease via `submit_with_descriptor`
+    /// (the primary lease, exactly like every other fd op); the
+    /// backend acquires the `fd_out` lease itself by `dup` at submit
+    /// and holds it in the second lease table until the terminal CQE,
+    /// so an abandoned future or a closed target can never recycle
+    /// either descriptor number mid-flight.
+    /// Architecture audit: shard-local pending op plus two leases
+    /// (one caller-supplied, one backend-duped); no shared state, no
+    /// locks, no atomics, no runtime creation, no blocking calls on
+    /// the shard thread, no cross-core traffic.
+    Splice {
+        fd_in: i32,
+        off_in: i64,
+        fd_out: i32,
+        off_out: i64,
+        len: u32,
+        flags: u32,
+    },
     Close {
         fd: i32,
     },
@@ -1448,6 +1473,10 @@ pub enum CompletionKind {
     /// wraps it (mirrors `OpenAt`).
     SocketBindListener {
         fd: std::os::fd::OwnedFd,
+    },
+    /// Terminal result of [`Op::Splice`]: bytes transferred.
+    Splice {
+        bytes_transferred: usize,
     },
     Close,
     ReadFile {

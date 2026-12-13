@@ -1192,3 +1192,67 @@ fn test_async_file_open_at_matches_reference_model() {
         }
     });
 }
+
+#[test]
+fn test_async_file_splice_to_copies_range() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::FromRawFd;
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let src_path = temp_dir.path().join("src.bin");
+            std::fs::write(&src_path, b"0123456789abcdef").expect("seed src");
+
+            let src =
+                rust_miniss::fs::AsyncFile::open_at(&src_path, rust_miniss::fs::OPEN_READ_ONLY)
+                    .await
+                    .expect("open src");
+            // VM probe (measured): file->file splice(2) is EINVAL on this
+            // kernel (7.2 orbstack), file->pipe succeeds. The pin therefore
+            // targets a pipe write end wrapped as an AsyncFile, which is
+            // the reachable dual-lease shape on this host; the kernel's
+            // fc rejection of unreachable shapes stays the caller's
+            // business (flags passed through verbatim).
+            let mut pipe_fds = [0i32; 2];
+            let rc = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) };
+            assert_eq!(rc, 0, "pipe() must succeed");
+            let (read_end, write_end) = (pipe_fds[0], pipe_fds[1]);
+            let sink_file = unsafe { std::fs::File::from_raw_fd(write_end) };
+            let sink = rust_miniss::fs::AsyncFile::from_std(sink_file)
+                .expect("pipe write end wraps as AsyncFile destructor-owned");
+            let n = src
+                .splice_to(4, &sink, -1, 8, rust_miniss::fs::SPLICE_F_MOVE)
+                .await
+                .expect("splice_to must complete");
+            assert_eq!(n, 8, "file->pipe splice transfers the full range");
+            drop(sink);
+            drop(src);
+            let mut buf = [0u8; 8];
+            let mut filled = 0usize;
+            while filled < 8 {
+                let got = unsafe {
+                    libc::read(
+                        read_end,
+                        buf[filled..].as_mut_ptr() as *mut libc::c_void,
+                        8 - filled,
+                    )
+                };
+                assert!(got > 0, "pipe read must deliver spliced bytes");
+                filled += got as usize;
+            }
+            unsafe { libc::close(read_end) };
+            assert_eq!(&buf, b"456789ab");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fn _pin_shape<'a>(
+                f: &'a rust_miniss::fs::AsyncFile,
+                t: &'a rust_miniss::fs::AsyncFile,
+            ) -> impl std::future::Future<Output = std::io::Result<usize>> + 'a {
+                f.splice_to(0, t, 0, 0, rust_miniss::fs::SPLICE_F_MOVE)
+            }
+            let _ = _pin_shape;
+        }
+    });
+}
