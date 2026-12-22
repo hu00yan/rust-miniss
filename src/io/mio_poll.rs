@@ -3025,9 +3025,14 @@ impl IoProvider for MioBackend {
                         },
                     );
                     self.recycle_io_slot(io_token);
-                    return Err(IoError::Other(
-                        "FixedFdInstall requires the io_uring backend".into(),
-                    ));
+                    // Documented refusal kind: the sibling unsupported ops
+                    // (open_at/metadata/xattr/file ops) all surface
+                    // `Unsupported`, and `AsyncFile::install_fd`'s mapping
+                    // table promises the same on this backend.
+                    return Err(IoError::Io(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "FixedFdInstall requires the io_uring backend",
+                    )));
                 }
                 _ => {
                     registration_error = Some(io::Error::new(

@@ -1,7 +1,5 @@
 //! Shared deterministic chaos primitives for the cross-shard delivery and
-//! shard-freeze probes (`spawn_delivery_probe.rs`, `chaos_shard_freeze.rs`) and
-//! for the findings #66 quic accept-in-flight probe
-//! (`quic_shutdown_props.rs::drop_with_accept_in_flight_publishes_timed_out`).
+//! shard-freeze probes (`spawn_delivery_probe.rs`, `chaos_shard_freeze.rs`).
 //!
 //! Included via `#[path = "common/probe.rs"] mod probe;` in each binary, so
 //! every helper may be dead in some binaries; unused ones carry an explicit
@@ -9,7 +7,6 @@
 //! `common/quic_sim`).
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -31,28 +28,6 @@ pub fn busy_spin_poll(
         // probe panic would be absorbed and fail confusingly later.
         let _ = entered.try_send(());
         while start.elapsed() < duration {
-            std::hint::spin_loop();
-        }
-        Poll::Ready(())
-    })
-}
-
-/// Event-released sibling of [`busy_spin_poll`]: spins in one poll until
-/// `released` flips true (or `cap` elapses as a hang guard — a leaked
-/// freeze must fail the test loudly, never deadlock the suite). The quic
-/// accept-in-flight probe uses this instead of a wall-clock duration so
-/// its freeze outlives the drain bound by construction, not by a 1 s
-/// margin that load can eat.
-#[allow(dead_code)] // consumed by the quic #66 binary
-pub fn busy_spin_until_released(
-    entered: std::sync::mpsc::SyncSender<()>,
-    released: Arc<AtomicBool>,
-    cap: Duration,
-) -> impl Future<Output = ()> {
-    futures::future::poll_fn(move |_cx| {
-        let start = Instant::now();
-        let _ = entered.try_send(());
-        while !released.load(Ordering::Acquire) && start.elapsed() < cap {
             std::hint::spin_loop();
         }
         Poll::Ready(())

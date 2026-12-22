@@ -152,3 +152,54 @@ http_slow_loris_partial_preface_is_bounded` (16/16 evicted within
 `runtime-safety-findings.md` #70: the eviction is a log line, not yet a metrics
 slot, and `examples/http_hyper_h2_echo.rs` still calls `serve_connection`
 directly.
+
+---
+
+## UX-5 `install_signal_handler` never received a signal: `SIGTERM` killed the process
+
+**What a user sees.** A service `main` installs the documented handler, deploys,
+and a rollout sends `SIGTERM` — the process dies on the default action with no
+drain, no log line, and in-flight RPCs aborted. There is nothing to debug,
+because the handler appears installed.
+
+**Evidence.** A probe (`kill(getpid(), SIGTERM)` 200 ms after
+`install_signal_handler()`) exited `143` (= 128+SIGTERM) for both 1 and 2 cores;
+the "still alive" line never printed. Mechanism: the implementation blocked the
+three signals **only in its own waiter thread** and called `SigSet::wait` there.
+A process-directed signal is delivered to any thread that does not block it — the
+main thread or a worker — so the default action ran first. Nothing in
+`examples/`, `tests/` or the docs exercised the API, which is why the defect
+survived: `tests/integration_signal.rs` tests `signal-hook`, not the runtime
+handler.
+
+**Why it matters.** Graceful shutdown on `SIGTERM` is the one lifecycle
+behaviour every deployed backend depends on. A handler that cannot be reached is
+worse than no handler, because the code reads as if the property holds.
+
+**Disposition (fixed 2026-12-14).** The `sigwait` form is deleted. The handler is
+now a process-wide `sigaction` whose context does exactly one async-signal-safe
+`write(2)` of the signal number into a close-on-exec wake pipe (`pipe` +
+`FD_CLOEXEC`: macOS has no `pipe2`); a `miniss-signal` thread turns that byte
+into the shutdown sequence:
+
+1. the embedder's drain hook runs on its own thread, **bounded** by the window
+   passed to `install_graceful_signal_handler` — the shards are still polling, so
+   `MinissServerHandle::shutdown_with_timeout` really drains;
+2. the runtime's own `begin_shutdown_with_timeout` stops the workers (graceful
+   window, then the existing owner-local forced teardown) — a shard task that
+   never finishes cannot make `SIGTERM` a no-op;
+3. the previous dispositions are restored and the wake pipe is closed, so the
+   handler does not outlive its runtime.
+
+A second signal exits immediately, including during the drain. `wait_for_shutdown`
+/ `wait_for_shutdown_with_timeout` were added because a service `main` had no
+honest way to stay up: `join()` is bounded by an invented 10 s constant and
+escalates, so using it to wait for a trigger tears a healthy server down.
+
+Pinning test: `tests/signal_shutdown.rs::
+sigterm_drains_before_workers_stop_and_bounds_the_drain` — phase 1 sends a real
+`SIGTERM` and asserts shard tickers advance *inside* the drain hook and that the
+workers stop afterwards; phase 2 gives the hook a 50 ms window but a 500 ms body
+and asserts shutdown completes anyway and does not wait for it. Mutation
+evidence: calling the stop before the drain makes phase 1 fail
+(`workers must still be polling inside the drain hook`).

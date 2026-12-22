@@ -56,6 +56,7 @@ with the reason.
 | `ShardConcurrencyLimitLayer` | Supported | Shard-local, atomic-free concurrency limit. |
 | `ShardLocal<T>` | Supported | Safe `Send` handle to shard-local state (replaces the removed `unsafe impl Send` wrappers). |
 | `MinissGrpcServer` / `MinissServerHandle` | Supported | Per-shard `SO_REUSEPORT` accept loops, readiness handshake, graceful drain. |
+| Service `main` lifecycle (SIGINT/SIGTERM → drain → exit) | Supported | `MultiCoreRuntime::install_graceful_signal_handler(drain_timeout, || handle.shutdown_with_timeout(..))` runs the drain **while every worker is still serving**, then stops the runtime through its own bounded shutdown; `wait_for_shutdown()` + `join_with_timeout(..)` complete `main`. See [the tutorial](TUTORIAL.md#production-shape-sigterm--drain--exit). |
 | `serve_grpc_connection` / `grpc_http2_builder` | Supported | Manual wiring for a single already-accepted connection. |
 | Hyper `http2::Builder` + `MinissHyperExecutor`/`MinissHyperTimer` | Supported | The executor/timer bridge used by the above (server side). |
 | `MinissLocalHyperExecutor` | Supported | The `!Send` executor for Hyper's **client** connection task (which carries the stream inside it). `spawn_local` only; a refused admission is logged, never silently shipped. |

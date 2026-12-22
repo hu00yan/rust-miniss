@@ -66,9 +66,10 @@ rules:
     legs:
       - {platform: any, backend: host, cmd: "cargo test --test test_runtime metrics_aggregation -- --test-threads=1"}
 
-  - match: ["src/signal.rs"]
-    comment: "信号处理:integration_signal(业主评审 2026-10-31 补)"
+  - match: ["src/signal.rs", "tests/signal_shutdown.rs"]
+    comment: "信号处理:真实 SIGTERM 排空/停止顺序 + integration_signal(业主评审 2026-10-31 补; 2026-12-14 加 graceful-shutdown pin)"
     legs:
+      - {platform: any, backend: host, cmd: "cargo test --test test_runtime signal_shutdown -- --test-threads=1"}
       - {platform: any, backend: host, cmd: "cargo test --test test_runtime integration_signal -- --test-threads=1"}
 
   # ── HTTP / 网络协议面 ─────────────────────────────────────────

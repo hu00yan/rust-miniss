@@ -248,6 +248,7 @@ impl FixedFileTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::os::unix::io::FromRawFd;
 
     /// Create a `dup`ed fd that `FixedFileTable` can take ownership of.
@@ -372,5 +373,256 @@ mod tests {
         assert_eq!(table.occupied(), 3);
         assert_eq!(table.high_water(), 3);
         assert_eq!(table.capacity(), 3);
+    }
+
+    // ------------------------------------------------------------------
+    // Deterministic differential model (not a unit test).
+    //
+    // Random install/acquire/release/rollback/evict sequences drive the
+    // production table and an independent slot oracle in lockstep; after
+    // every action the observable occupancy, in-flight count, idle count,
+    // high-water mark, and each slot's (fd, refs) must agree. The oracle is
+    // deliberately written from the documented contract, not by calling the
+    // production methods, so a drift in generation stamping, refcounting,
+    // or eviction choice fails as a model mismatch instead of a timing
+    // symptom. 64 cases keeps it inside the Tier-1 budget.
+    // ------------------------------------------------------------------
+
+    #[derive(Clone, Copy, Debug)]
+    enum TableAction {
+        InsertNew,
+        Acquire(u8),
+        Release(u8),
+        Rollback(u8),
+        EvictIdle,
+        EvictFd(u8),
+    }
+
+    fn table_action() -> impl Strategy<Value = TableAction> {
+        prop_oneof![
+            Just(TableAction::InsertNew),
+            (0u8..8).prop_map(TableAction::Acquire),
+            (0u8..8).prop_map(TableAction::Release),
+            (0u8..8).prop_map(TableAction::Rollback),
+            Just(TableAction::EvictIdle),
+            (0u8..8).prop_map(TableAction::EvictFd),
+        ]
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct OracleSlot {
+        fd: Option<RawFd>,
+        generation: u32,
+        refs: u32,
+    }
+
+    struct OracleTable {
+        slots: Vec<OracleSlot>,
+        free: Vec<u32>,
+        by_fd: HashMap<RawFd, u32>,
+        high_water: usize,
+    }
+
+    impl OracleTable {
+        fn new(capacity: u32) -> Self {
+            let mut free: Vec<u32> = (0..capacity).collect();
+            free.reverse();
+            Self {
+                slots: (0..capacity)
+                    .map(|_| OracleSlot {
+                        fd: None,
+                        generation: 0,
+                        refs: 0,
+                    })
+                    .collect(),
+                free,
+                by_fd: HashMap::new(),
+                high_water: 0,
+            }
+        }
+
+        fn occupied(&self) -> usize {
+            self.by_fd.len()
+        }
+
+        fn idle(&self) -> usize {
+            self.slots
+                .iter()
+                .filter(|slot| slot.fd.is_some() && slot.refs == 0)
+                .count()
+        }
+
+        fn in_flight(&self) -> u64 {
+            self.slots.iter().map(|slot| u64::from(slot.refs)).sum()
+        }
+
+        fn acquire(&mut self, fd: RawFd) -> Option<FixedFileHandle> {
+            let index = *self.by_fd.get(&fd)?;
+            let slot = &mut self.slots[index as usize];
+            slot.refs = slot.refs.checked_add(1)?;
+            Some(FixedFileHandle {
+                index,
+                generation: slot.generation,
+            })
+        }
+
+        fn insert(&mut self, fd: RawFd) -> Option<FixedFileHandle> {
+            let index = self.free.pop()?;
+            let slot = &mut self.slots[index as usize];
+            slot.fd = Some(fd);
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.refs = 1;
+            self.by_fd.insert(fd, index);
+            self.high_water = self.high_water.max(self.by_fd.len());
+            Some(FixedFileHandle {
+                index,
+                generation: slot.generation,
+            })
+        }
+
+        fn rollback(&mut self, handle: FixedFileHandle) -> Option<RawFd> {
+            let slot = self.slots.get_mut(handle.index as usize)?;
+            if slot.generation != handle.generation || slot.refs != 1 {
+                return None;
+            }
+            let fd = slot.fd.take();
+            slot.refs = 0;
+            if let Some(fd) = fd {
+                self.by_fd.remove(&fd);
+            }
+            self.free.push(handle.index);
+            fd
+        }
+
+        fn release(&mut self, handle: FixedFileHandle) -> bool {
+            let Some(slot) = self.slots.get_mut(handle.index as usize) else {
+                return false;
+            };
+            if slot.generation != handle.generation || slot.refs == 0 {
+                return false;
+            }
+            slot.refs -= 1;
+            true
+        }
+
+        fn evict_idle(&mut self) -> Option<u32> {
+            let index = self
+                .slots
+                .iter()
+                .position(|slot| slot.fd.is_some() && slot.refs == 0)?;
+            self.retire(index as u32)
+        }
+
+        fn evict_fd(&mut self, fd: RawFd) -> Option<u32> {
+            let index = *self.by_fd.get(&fd)?;
+            if self.slots[index as usize].refs != 0 {
+                return None;
+            }
+            self.retire(index)
+        }
+
+        fn retire(&mut self, index: u32) -> Option<u32> {
+            let slot = &mut self.slots[index as usize];
+            slot.fd.take()?;
+            slot.refs = 0;
+            self.by_fd.retain(|_, slot_index| *slot_index != index);
+            self.free.push(index);
+            Some(index)
+        }
+    }
+
+    fn assert_tables_agree(production: &FixedFileTable, oracle: &OracleTable) {
+        assert_eq!(production.capacity(), oracle.slots.len() as u32);
+        assert_eq!(production.occupied(), oracle.occupied(), "occupied");
+        assert_eq!(production.idle(), oracle.idle(), "idle");
+        assert_eq!(production.in_flight(), oracle.in_flight(), "in_flight");
+        assert_eq!(production.high_water(), oracle.high_water, "high_water");
+        for index in 0..production.capacity() {
+            assert_eq!(
+                production.installed_fd(index),
+                oracle.slots[index as usize].fd,
+                "slot {index} fd"
+            );
+            assert_eq!(
+                production.refs(index),
+                oracle.slots[index as usize].refs,
+                "slot {index} refs"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn fixed_file_table_matches_slot_oracle(
+            actions in prop::collection::vec(table_action(), 0..24)
+        ) {
+            let mut production = FixedFileTable::new(4);
+            let mut oracle = OracleTable::new(4);
+            let mut seen: Vec<RawFd> = Vec::new();
+            let mut handles: Vec<FixedFileHandle> = Vec::new();
+
+            for action in actions {
+                match action {
+                    TableAction::InsertNew => {
+                        let fd = owned_fd();
+                        let raw = fd.as_raw_fd();
+                        seen.push(raw);
+                        let produced = production.insert(raw, fd);
+                        let expected = oracle.insert(raw);
+                        assert_eq!(produced, expected, "insert {raw}");
+                        if let Some(handle) = produced {
+                            handles.push(handle);
+                        }
+                    }
+                    TableAction::Acquire(selector) => {
+                        if seen.is_empty() {
+                            continue;
+                        }
+                        let raw = seen[selector as usize % seen.len()];
+                        assert_eq!(
+                            production.acquire_existing(raw),
+                            oracle.acquire(raw),
+                            "acquire {raw}"
+                        );
+                    }
+                    TableAction::Release(selector) => {
+                        if handles.is_empty() {
+                            continue;
+                        }
+                        let handle = handles[selector as usize % handles.len()];
+                        assert_eq!(
+                            production.release(handle),
+                            oracle.release(handle),
+                            "release {handle:?}"
+                        );
+                    }
+                    TableAction::Rollback(selector) => {
+                        if handles.is_empty() {
+                            continue;
+                        }
+                        let handle = handles[selector as usize % handles.len()];
+                        let produced = production
+                            .rollback_insert(handle)
+                            .map(|owned| owned.as_raw_fd());
+                        assert_eq!(produced, oracle.rollback(handle), "rollback {handle:?}");
+                    }
+                    TableAction::EvictIdle => {
+                        let produced = production.evict_idle().map(|slot| slot.index);
+                        assert_eq!(produced, oracle.evict_idle(), "evict_idle");
+                    }
+                    TableAction::EvictFd(selector) => {
+                        if seen.is_empty() {
+                            continue;
+                        }
+                        let raw = seen[selector as usize % seen.len()];
+                        let produced = production.evict_fd(raw).map(|slot| slot.index);
+                        assert_eq!(produced, oracle.evict_fd(raw), "evict_fd {raw}");
+                    }
+                }
+                assert_tables_agree(&production, &oracle);
+            }
+        }
     }
 }

@@ -23,9 +23,6 @@
 //!   fails within the bound with `DrainError::TimedOut` and publishes
 //!   `TimedOut`, instead of hanging forever.
 
-#[path = "common/probe.rs"]
-mod probe;
-
 use crate::quiescent;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -45,6 +42,90 @@ const IDLE: Duration = Duration::from_secs(30);
 // this module — sibling props modules' real legs would still pollute the
 // fd count (2026-12-13 open finding).
 
+#[allow(dead_code)]
+struct DropInboundRuntime {
+    inner: rust_miniss::quic::MinissQuicRuntime,
+}
+
+impl std::fmt::Debug for DropInboundRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropInboundRuntime").finish_non_exhaustive()
+    }
+}
+
+impl DropInboundRuntime {
+    fn new(runtime: Arc<rust_miniss::MultiCoreRuntime>) -> Self {
+        Self {
+            inner: rust_miniss::quic::MinissQuicRuntime::new(runtime),
+        }
+    }
+}
+
+impl quinn::Runtime for DropInboundRuntime {
+    fn new_timer(&self, i: std::time::Instant) -> std::pin::Pin<Box<dyn quinn::AsyncTimer>> {
+        quinn::Runtime::new_timer(&self.inner, i)
+    }
+
+    fn spawn(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
+        quinn::Runtime::spawn(&self.inner, future)
+    }
+
+    fn wrap_udp_socket(
+        &self,
+        socket: std::net::UdpSocket,
+    ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        Ok(Arc::new(DropInboundSocket {
+            inner: quinn::Runtime::wrap_udp_socket(&self.inner, socket)?,
+        }))
+    }
+}
+
+/// Test-side wrapper (MUST NOT #10 emergent-concept registration):
+/// delegates send/receive plumbing to the inner socket but discards every
+/// inbound datagram, so the client handshake can never complete.
+#[derive(Debug)]
+struct DropInboundSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+}
+
+impl quinn::AsyncUdpSocket for DropInboundSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.inner.poll_recv(cx, bufs, meta) {
+            std::task::Poll::Ready(Ok(_)) => std::task::Poll::Pending,
+            other => other,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
 fn certs() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("rcgen");
     (
@@ -56,6 +137,14 @@ fn certs() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 fn server_config(
     cert: &CertificateDer<'static>,
     key: &PrivateKeyDer<'static>,
+) -> quinn::ServerConfig {
+    server_config_with_rtt(cert, key, None)
+}
+
+fn server_config_with_rtt(
+    cert: &CertificateDer<'static>,
+    key: &PrivateKeyDer<'static>,
+    initial_rtt: Option<Duration>,
 ) -> quinn::ServerConfig {
     let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -71,6 +160,9 @@ fn server_config(
     ));
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(IDLE.try_into().expect("idle")));
+    if let Some(rtt) = initial_rtt {
+        transport.initial_rtt(rtt);
+    }
     config.transport = Arc::new(transport);
     config
 }
@@ -299,7 +391,7 @@ fn guard_drop_reports_drain_outcome() {
 /// handshake completion as if it were the *server's* accept receipt. When the
 /// drop then closed the endpoint while the server-side accept was still in
 /// flight, the connection could not drain inside the guard's bound — measured
-/// at ~3.07 s, quinn's 3×PTO closing timer for a connection closed before its
+/// at ~3.07 s, quinn's 3xPTO closing timer for a connection closed before its
 /// handshake finished, against a 2 s bound — so the drop path published
 /// `TimedOut` and the accept point saw a closed endpoint (`None`): the two
 /// messages the flake reported. Under six CPU hogs that in-flight state came
@@ -309,21 +401,25 @@ fn guard_drop_reports_drain_outcome() {
 /// This probe pins the consequence that makes the ordering mandatory. It holds
 /// the accept in flight *by construction* instead of racing for it:
 ///
-/// 1. the client lives on its own one-core runtime, and only `connect` is
-///    called (its handshake is never awaited),
+/// 1. the client endpoint is built on `DropInboundRuntime`, whose socket
+///    discards every inbound datagram (`DropInboundSocket::poll_recv`), so
+///    the client's handshake can never complete and the server connection
+///    never receives an ACK — hence no RTT sample ever reaches the server,
 /// 2. the accept point on the server shard takes the arrival's `Incoming` and
 ///    calls `Incoming::accept()`, so the connection is tracked by the endpoint
 ///    (`recv_state.connections`) exactly like `QuicAcceptor`'s accept point,
 ///    and `Connecting` is never polled: the accept is in flight,
-/// 3. the client's shard is frozen with one event-released spin turn
-///    (`tests/common/probe.rs::busy_spin_until_released`) right after its
-///    first flight, so its handshake can never finish — the in-flight
-///    accept stays in flight for the whole probe instead of for the
-///    ~3 s the load race produced. The freeze is released explicitly
-///    only after the outcome was observed (findings #66 follow-up: a
-///    wall-clock freeze left only a 1 s margin over the 2 s drain
-///    bound, which full-suite load ate — the frozen shard thawed
-///    before the bound expired and the endpoint idled into `Drained`),
+/// 3. the server transport sets `initial_rtt` to 10 s. With no RTT sample,
+///    quinn-proto's `pto_base` stays at `latest + max(4*var, 1ms)` =
+///    10 s + 20 s = 30 s, so the close timer armed at `close_inner`
+///    (`now + 3 * pto(highest_space)`, Initial/Handshake spaces carry no
+///    `max_ack_delay`) is ~90 s — far across the 2 s drain bound, with no
+///    wall-clock margin for load to eat. (Earlier wall-clock and
+///    event-released shard freezes failed this: the freeze could start
+///    after the handshake had already completed and an RTT sample had
+///    pulled 3xPTO under the bound, publishing a truthful-but-unintended
+///    `Drained`. Discarding inbound at the socket makes completion
+///    impossible by construction instead of improbable by timing.)
 /// 4. the guard is dropped (endpoint closed) with that accept in flight.
 ///
 /// Pinned outcome: the drop path publishes the truthful terminal `TimedOut`
@@ -340,9 +436,6 @@ fn guard_drop_reports_drain_outcome() {
 fn drop_with_accept_in_flight_publishes_timed_out() {
     let guard_runtime = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard_runtime.runtime());
-    // The client gets its own one-core runtime so its shard can be frozen in a
-    // single poll; a shared runtime would freeze the server shard too.
-    let client_runtime = rust_miniss::MultiCoreRuntime::new(Some(1)).expect("client runtime");
     let app = rust_miniss::Runtime::new();
     let (cert, key) = certs();
 
@@ -350,12 +443,19 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
         let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
             rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
         );
-        let client_quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-            rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&client_runtime)),
-        );
+        // Client runtime drops all inbound datagrams: its handshake can
+        // never complete, so the server-side accept stays in flight by
+        // construction (see the doc comment above) and no RTT sample can
+        // shrink the server's close timer under the drain bound.
+        let client_quic_runtime: Arc<dyn quinn::Runtime> =
+            Arc::new(DropInboundRuntime::new(Arc::clone(&runtime)));
         let endpoint = quinn::Endpoint::new(
             Default::default(),
-            Some(server_config(&cert, &key)),
+            Some(server_config_with_rtt(
+                &cert,
+                &key,
+                Some(Duration::from_secs(10)),
+            )),
             std::net::UdpSocket::bind("127.0.0.1:0").expect("bind server"),
             Arc::clone(&quic_runtime),
         )
@@ -367,7 +467,6 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
         // The accept point, hand-driven so the close is ordered against the
         // *accept* and never against the handshake.
         let (tracked_tx, tracked_rx) = futures::channel::oneshot::channel::<bool>();
-        let (engaged_tx, engaged_rx) = futures::channel::oneshot::channel::<()>();
         let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
         let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
         runtime
@@ -379,7 +478,6 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
                     let _ = tracked_tx.send(connecting.is_ok());
                     // `Connecting` is never polled: the application has not
                     // observed the accept, and it stays that way.
-                    let _ = engaged_tx.send(());
                     let _ = release_rx.await;
                     drop(connecting);
                     let _ = done_tx.send(());
@@ -397,23 +495,10 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
         client.set_default_client_config(client_config(&cert));
         let connecting = client.connect(addr, "localhost").expect("connect");
 
-        // Freeze the client's shard after its first flight and before
-        // it can act on the server's response, so the server-side
-        // handshake can never finish. Event-released: the freeze is
-        // lifted only after the drain outcome was observed below, so
-        // load cannot thaw it early.
-        //
-        // The freeze task is admitted only *after* the tracked/engaged
-        // receipts below prove the first flight already reached the
-        // server. Admitting it earlier lets the spin win the shard's
-        // first turn and starve the client driver before its flight
-        // leaves — the flight then never arrives and the tracked
-        // receipt times out instead (measured on the io_uring leg).
-        let (spin_entered_tx, spin_entered_rx) = std::sync::mpsc::sync_channel(1);
-        let freeze_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
         // Receipt: the arrival is tracked at the endpoint while the accept is
-        // still unobserved by the application.
+        // still unobserved by the application. The client's first flight
+        // needs no freeze to be "in flight forever": its socket discards
+        // the server's flight, so this state cannot progress.
         let tracked = rust_miniss::timer::timeout(BOUND, tracked_rx)
             .await
             .expect("accept tracked receipt bounded")
@@ -422,19 +507,6 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
             tracked,
             "the probe needs the accept tracked at the endpoint before the close"
         );
-        rust_miniss::timer::timeout(BOUND, engaged_rx)
-            .await
-            .expect("accept point engaged bounded")
-            .expect("accept point engaged");
-        client_runtime
-            .start_on(0, {
-                let freeze_released = Arc::clone(&freeze_released);
-                move || probe::busy_spin_until_released(spin_entered_tx, freeze_released, BOUND)
-            })
-            .expect("admit client freeze");
-        spin_entered_rx
-            .recv_timeout(BOUND)
-            .expect("client shard frozen");
 
         // Close the endpoint with the accept still in flight.
         drop(guard);
@@ -455,11 +527,9 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
              bound, never to a silent Drained"
         );
 
-        // Release the accept and the client freeze only after the outcome
-        // was observed, then tear the probe down in order: client
-        // endpoint, accept point, then the frozen client shard.
+        // Release the accept only after the outcome was observed, then tear
+        // the probe down in order: accept point, client connecting, client.
         let _ = release_tx.send(());
-        freeze_released.store(true, std::sync::atomic::Ordering::Release);
         rust_miniss::timer::timeout(BOUND, done_rx)
             .await
             .expect("accept point released bounded")
@@ -468,11 +538,6 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
         drop(client);
     });
 
-    // Process hygiene: the frozen client runtime is shut down and joined
-    // before the quiescence oracle measures, so its fds and threads are gone.
-    let _ = client_runtime.shutdown_with_timeout(Duration::from_secs(3));
-    let _ = client_runtime.join();
-    drop(client_runtime);
     guard_runtime.finish_quiescent("a3 accept-in-flight drop");
 }
 

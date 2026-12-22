@@ -168,11 +168,36 @@ impl Drop for AdmissionGuard {
 /// or a panic — has to leave the worker visible as exited.  Same shape and same
 /// reason as [`AdmissionGuard`]: cleanup that must run even when the happy path
 /// does not.
-struct CoreExitGuard(Arc<AtomicBool>);
+struct CoreExitGuard {
+    exited: Arc<AtomicBool>,
+    waiter: Arc<ExitWaiter>,
+}
 
 impl Drop for CoreExitGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.exited.store(true, Ordering::Release);
+        self.waiter.notify();
+    }
+}
+
+/// Control-plane wake for "every worker has exited".
+///
+/// [`MultiCoreRuntime::wait_for_shutdown`] blocks here instead of polling the
+/// `core_exited` flags, and [`CoreExitGuard`] notifies it as each worker thread
+/// leaves. Control plane only: no worker's hot path touches this lock or
+/// condvar, so it is not the `Arc<Mutex<T>>` shape AGENTS.md MUST NOT #1
+/// forbids. The predicate (an exit flag) is published *before* the notify, and
+/// the waiter re-checks it while holding the mutex, so a wakeup cannot be lost.
+#[derive(Default)]
+struct ExitWaiter {
+    state: parking_lot::Mutex<()>,
+    condvar: parking_lot::Condvar,
+}
+
+impl ExitWaiter {
+    fn notify(&self) {
+        let _guard = self.state.lock();
+        self.condvar.notify_all();
     }
 }
 
@@ -2527,6 +2552,8 @@ pub struct MultiCoreRuntime {
     core_metrics_slots: Vec<Arc<CachePadded<CoreMetricsSlot>>>,
     /// One owner-published termination report per worker.
     termination_reports: Vec<Arc<std::sync::OnceLock<CoreTerminationSnapshot>>>,
+    /// Control-plane wake for "every worker exited"; see [`ExitWaiter`].
+    exit_waiter: Arc<ExitWaiter>,
     /// Runtime state
     state: AtomicU8,
     shutdown_phase: AtomicU8,
@@ -2690,6 +2717,9 @@ impl MultiCoreRuntime {
         // Closes over the spawn paths only; metrics publication is worker-owned
         // and needs no admission ticket.
         let admission = Arc::new(AtomicUsize::new(0));
+        // Wakes `wait_for_shutdown` when the last worker exits.
+        let exit_waiter = Arc::new(ExitWaiter::default());
+        let exit_waiter_for_core = exit_waiter.clone();
 
         // Create cores and start threads
         for (core_id, affinity_cpu) in cpu_plan.iter().copied().enumerate() {
@@ -2716,13 +2746,18 @@ impl MultiCoreRuntime {
             ready_receivers.push((core_id, ready_receiver));
             task_counters.push(AtomicU64::new(1));
 
+            let exit_waiter_for_core = exit_waiter_for_core.clone();
             // Spawn thread for this core
             let handle = thread::Builder::new()
                 .name(format!("miniss-core-{core_id}"))
                 .spawn(move || {
                     // Publish this worker's exit however it leaves, so the
-                    // bounded waits in `join`/`Drop` observe it.
-                    let _exit = CoreExitGuard(core_exited_flag.clone());
+                    // bounded waits in `join`/`Drop` observe it and
+                    // `wait_for_shutdown` wakes.
+                    let _exit = CoreExitGuard {
+                        exited: core_exited_flag.clone(),
+                        waiter: exit_waiter_for_core.clone(),
+                    };
                     install_core_handle(CoreHandle {
                         sender: sender.clone(),
                         retirement: retirement.clone(),
@@ -2862,6 +2897,7 @@ impl MultiCoreRuntime {
             core_ready_hints,
             termination_reports,
             core_metrics_slots,
+            exit_waiter,
             state: AtomicU8::new(RuntimeState::Initializing as u8),
             shutdown_phase: AtomicU8::new(ShutdownPhase::Running as u8),
             admission,
@@ -3177,18 +3213,61 @@ impl MultiCoreRuntime {
             .saturating_add(self.core_senders[core_id].len())
     }
 
-    /// Install a signal handler that sends shutdown to all cores on SIGINT/SIGTERM.
-    /// The handler runs in a dedicated thread and sends CoreMessage::Shutdown
-    /// to every core's message inbox.  The second signal forces an immediate exit.
-    pub fn install_signal_handler(&self) {
+    /// Install a process-wide SIGINT/SIGTERM/SIGHUP handler that **drains first,
+    /// then stops the workers**.
+    ///
+    /// This is the production `main` shape of a service: the `drain` hook runs on
+    /// a dedicated control-plane thread while every worker is still polling —
+    /// that is where a `MinissServerHandle::shutdown_with_timeout` (gRPC or HTTP)
+    /// lets in-flight requests finish — and only after it returns (or its window
+    /// expires) are the workers told to stop. A second signal exits the process
+    /// immediately, including while the drain hook is running.
+    ///
+    /// The hook is bounded by `drain_timeout`: a wedged drain is logged and the
+    /// shutdown proceeds, so a bad deploy hook can never turn `SIGTERM` into a
+    /// process that ignores it until `SIGKILL`. Each hook is responsible for the
+    /// bounds of the work it starts (the server handle has its own drain window).
+    ///
+    /// Returns after the signal dispositions are installed, so a caller may send
+    /// a signal immediately after it returns. The handler is process-wide and
+    /// single-runtime; installing again replaces it. After the sequence completes,
+    /// the previous dispositions are restored.
+    ///
+    /// Pair it with [`Self::wait_for_shutdown`] (block until the workers exited)
+    /// and [`Self::join_with_timeout`] (collect their results); there is nothing
+    /// else a service `main` needs to do to stay up.
+    ///
+    /// # Semantics mapping (AGENTS.md MUST #10)
+    ///
+    /// | promise | miniss semantics | blocking / wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | a real signal reaches the runtime | process-wide `sigaction` writes the number into a wake pipe; the kernel picks the thread, unlike the retired `sigwait` form that only blocked the signal in its own thread | the waiter thread blocks in `read(2)`; signal context does one async-signal-safe `write` | `signal_shutdown::sigterm_drains_before_workers_stop` |
+    /// | the drain hook runs before any worker stops | hook on its own thread, worker flags and `Shutdown` messages only after it returns or the window expires | the waiter blocks up to `drain_timeout`, then proceeds | `signal_shutdown::sigterm_drains_before_workers_stop` |
+    /// | a drain hook cannot wedge termination | overrun logs a warning and the workers are stopped anyway | returns after the window, never waits on the hook itself | `signal_shutdown::sigterm_drains_before_workers_stop_and_bounds_the_drain` (phase 2) |
+    /// | a shard task that never finishes cannot swallow `SIGTERM` | the stop step is this runtime's own `begin_shutdown_with_timeout`: graceful window, then the owner-local forced teardown | bounded by two `SHUTDOWN_JOIN_TIMEOUT` windows after the drain, never unbounded | same escape hatch as `join`; `chaos_harness_tcp` pins the escalation itself |
+    /// | a second signal forces exit | `process::exit(1)` from the waiter, also while draining | immediate during the drain; once the bounded stop has begun, that stop's escalation governs | source-level (one signal per test process; see `docs/review/ux-findings.md` UX-5) |
+    pub fn install_graceful_signal_handler<F>(
+        self: &Arc<Self>,
+        drain_timeout: Duration,
+        drain: F,
+    ) -> std::io::Result<()>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
         use crate::signal::SignalHandler;
         let shutdown = Arc::new(AtomicBool::new(false));
-        let handler = SignalHandler::with_cpu_handles(
-            shutdown,
-            self.core_senders.clone(),
-            self.core_shutdowns.clone(),
-        );
-        handler.start();
+        let runtime = Arc::clone(self);
+        let stop = move || match runtime.begin_shutdown_with_timeout(SHUTDOWN_JOIN_TIMEOUT) {
+            Ok(outcome) => tracing::info!(?outcome, "signal shutdown: runtime stopped"),
+            Err(error) => tracing::error!(
+                ?error,
+                "signal shutdown: workers did not stop even after the bounded escalation"
+            ),
+        };
+        SignalHandler::new(shutdown)
+            .with_stop(stop)
+            .with_drain(drain_timeout, drain)
+            .start()
     }
 
     /// Initiate graceful shutdown
@@ -3466,6 +3545,68 @@ impl MultiCoreRuntime {
             "cores {stuck:?} did not exit within {timeout:?}, twice: the graceful drain \
              and the escalated forced teardown both expired (see runtime-safety finding #40)"
         )))
+    }
+
+    /// Block the control-plane thread until every worker has exited.
+    ///
+    /// This is the "stay up until shutdown" primitive a service `main` needs:
+    /// it returns after an explicit [`Self::shutdown`]/[`Self::shutdown_with_timeout`]
+    /// *or* after the signal handler's drain-then-stop sequence, and it invents
+    /// no deadline — waiting for the trigger is the caller's lifecycle, so an
+    /// un-signalled server simply keeps serving. Collect worker results with
+    /// [`Self::join_with_timeout`] afterwards.
+    ///
+    /// Waker-free and poll-free: each worker notifies a control-plane condvar as
+    /// it leaves (no shared state is touched by the data plane).
+    ///
+    /// # Semantics mapping (AGENTS.md MUST #10)
+    ///
+    /// | promise | miniss semantics | blocking / wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | returns once every worker exited | every `core_exited` flag set by the owner's exit guard | blocks the control-plane thread; no deadline | `signal_shutdown::sigterm_drains_before_workers_stop` |
+    /// | no trigger, no return | the call waits for the shutdown the caller's lifecycle supplies | unbounded by design; use [`Self::wait_for_shutdown_with_timeout`] when a bound is required | source-level (a timeout on the process lifetime would be the bug) |
+    pub fn wait_for_shutdown(&self) {
+        self.assert_control_plane("MultiCoreRuntime::wait_for_shutdown");
+        let mut guard = self.exit_waiter.state.lock();
+        while !self.all_cores_exited() {
+            self.exit_waiter.condvar.wait(&mut guard);
+        }
+    }
+
+    /// Bounded form of [`Self::wait_for_shutdown`]: `true` only when every
+    /// worker had exited before the window elapsed.
+    pub fn wait_for_shutdown_with_timeout(&self, timeout: Duration) -> bool {
+        self.assert_control_plane("MultiCoreRuntime::wait_for_shutdown_with_timeout");
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.exit_waiter.state.lock();
+        loop {
+            if self.all_cores_exited() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            self.exit_waiter.condvar.wait_for(&mut guard, remaining);
+        }
+    }
+
+    /// True when every worker has published its exit.
+    fn all_cores_exited(&self) -> bool {
+        self.core_exited
+            .iter()
+            .all(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// A blocked shard cannot observe its own exit, so control-plane waits are
+    /// rejected there explicitly instead of deadlocking.
+    fn assert_control_plane(&self, what: &str) {
+        if crate::cpu::current_core_id().is_some() {
+            panic!(
+                "{what} called from a worker shard thread; a blocked shard cannot observe its own \
+                 exit. Call it from the control plane instead."
+            );
+        }
     }
 
     /// Wait for all cores to complete

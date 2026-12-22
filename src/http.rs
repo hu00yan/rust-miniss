@@ -3,16 +3,24 @@
 //! This module provides high-level HTTP abstractions built on top of the async TCP functionality.
 //! It supports basic HTTP/1.1 request parsing and response generation.
 
+use crate::grpc::{assert_not_on_worker_shard, drain_started_cores, DoneGuard, DEFAULT_DRAIN_TIMEOUT};
+use crate::hyper_rt::MinissHyperTimer;
+use crate::multicore::MultiCoreRuntime;
 use crate::net::AsyncTcpStream;
 use futures::io::AsyncWrite;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::Service as HyperService;
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::io::IoSlice;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::str;
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_HTTP_HEADER_SIZE: usize = 64 * 1024;
 /// Maximum accepted request body size (8 MiB).
@@ -688,6 +696,402 @@ impl HttpHandler for StaticHandler {
                 .with_header("content-type", content_type.as_ref())
                 .with_body(content.as_bytes())
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HttpServer facade
+// ---------------------------------------------------------------------------
+
+/// Handle to a running [`HttpServer`], enabling graceful shutdown.
+///
+/// Dropping the handle signals shutdown (non-blocking). To wait for the drain
+/// to complete, use [`HttpServerHandle::shutdown_with_timeout`] (blocking,
+/// control plane) or await [`HttpServerHandle::wait_stopped`] (async).
+///
+/// The shape mirrors [`crate::grpc::MinissServerHandle`], so an HTTP service
+/// and a gRPC service have the same lifecycle vocabulary.
+pub struct HttpServerHandle {
+    addr: SocketAddr,
+    stop_tx: tokio::sync::broadcast::Sender<()>,
+    /// Completion ownership covers accept loops and every connection task.
+    /// The watch closes only after all of their futures have dropped.
+    done_rx: tokio::sync::watch::Receiver<()>,
+}
+
+impl HttpServerHandle {
+    /// Returns the concrete local address the server is listening on.
+    ///
+    /// If the configured address used port 0, the ephemeral port is resolved
+    /// once at startup and every shard binds that same concrete port; this
+    /// method then returns the resolved address, never `:0`.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Signals all worker cores to stop accepting new connections and to drain
+    /// in-flight connections within the configured `drain_timeout`.
+    ///
+    /// Non-blocking: a connection finishes its in-flight response and then its
+    /// connection task exits; a connection that overruns the window is closed.
+    /// Use [`Self::shutdown_with_timeout`] (blocking) or await
+    /// [`Self::wait_stopped`] (async) to wait for the drain.
+    pub fn shutdown(&self) {
+        let _ = self.stop_tx.send(());
+    }
+
+    /// Signals shutdown and then blocks until every accept loop and connection
+    /// task has exited, or `timeout` elapses. Returns `true` only when the
+    /// server drained before the deadline. Idempotent.
+    ///
+    /// Blocks the calling thread for at most `timeout`; must not be called
+    /// from a worker shard thread (its own connection task could not make
+    /// progress, so the wait could never observe it exit). Async callers
+    /// should prefer `shutdown()` followed by awaiting [`Self::wait_stopped`]
+    /// under [`crate::timer::timeout`].
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+    /// | --- | --- | --- | --- |
+    /// | Graceful server shutdown | Stop accepting, `http1::Connection::graceful_shutdown()` on each connection, bounded connection grace, completion watch closes after every task drops | Blocking control-plane wait bounded by `timeout`; workers keep polling meanwhile | `test_net::integration_http::http_server_serves_and_drains_inflight_requests` |
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
+        assert_not_on_worker_shard("HttpServerHandle::shutdown_with_timeout");
+        self.shutdown();
+        drain_started_cores(&self.done_rx, timeout)
+    }
+
+    /// Resolves once every accept loop and connection task has exited — after
+    /// a runtime shutdown (e.g. `install_graceful_signal_handler`), after
+    /// [`Self::shutdown`], or once every accept loop terminated on its own.
+    ///
+    /// Waker-driven and non-blocking: safe to await from any thread, including
+    /// a worker shard.
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+    /// | --- | --- | --- | --- |
+    /// | Server completion | Watch closes only after all server futures dropped | Waker-driven; no blocking wait | `test_net::integration_http::http_server_serves_and_drains_inflight_requests` (completion via `shutdown_with_timeout`; mechanism pinned by `hyper_rt::tests::scoped_child_holds_completion_until_cancelled`) |
+    pub async fn wait_stopped(&self) {
+        let mut done = self.done_rx.clone();
+        while done.changed().await.is_ok() {}
+    }
+}
+
+impl Drop for HttpServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// High-level builder for a thread-per-core HTTP/1.1 server on Hyper 1.x.
+///
+/// The runtime owns the listener lifecycle — one `SO_REUSEPORT` listener per
+/// worker core, the bounded startup handshake, port-0 resolution, graceful
+/// drain and shutdown — while the user owns **only** the service:
+///
+/// ```no_run
+/// use std::cell::RefCell;
+/// use std::convert::Infallible;
+/// use std::net::SocketAddr;
+/// use std::rc::Rc;
+/// use std::time::Duration;
+/// use bytes::Bytes;
+/// use http_body_util::Full;
+/// use hyper::body::Incoming;
+/// use hyper::service::service_fn;
+/// use hyper::{Request, Response};
+/// use rust_miniss::{HttpServer, MultiCoreRuntime};
+///
+/// # let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+/// let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+/// let server = HttpServer::new(runtime.clone(), addr)
+///     .drain_timeout(Duration::from_secs(5))
+///     .serve(|| {
+///         // Runs once per shard, on that shard's thread: no Send, no lock.
+///         let hits = Rc::new(RefCell::new(0u64));
+///         service_fn(move |_req: Request<Incoming>| {
+///             let hits = hits.clone();
+///             async move {
+///                 *hits.borrow_mut() += 1;
+///                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+///             }
+///         })
+///     })
+///     .unwrap();
+/// let bound = server.local_addr();
+/// # let _ = bound;
+/// server.shutdown_with_timeout(Duration::from_secs(5));
+/// ```
+///
+/// The `factory` produces one cloneable service per shard; each accepted
+/// connection serves with a clone, and connection tasks stay on the accepting
+/// shard (`spawn_local`). The service does **not** need to be `Send`: a
+/// closure holding an `Rc<RefCell<_>>`, a `rust_miniss::sync` primitive or
+/// any other shard-local state is accepted as-is. Hyper's connection timer is
+/// wired to [`MinissHyperTimer`], so `http1::Builder`'s header-read timeout
+/// runs on the shard's timer wheel instead of a Tokio reactor.
+///
+/// Routing, JSON, middleware and static-file policy are deliberately left to
+/// the user (or a framework built on Hyper); this type only ends the
+/// "copy the accept loop and drain bookkeeping into every service" phase.
+pub struct HttpServer {
+    runtime: Arc<MultiCoreRuntime>,
+    addr: SocketAddr,
+    drain_timeout: Duration,
+}
+
+impl HttpServer {
+    /// Creates a new HTTP/1.1 server builder bound to the given runtime and
+    /// listen address.
+    pub fn new(runtime: Arc<MultiCoreRuntime>, addr: SocketAddr) -> Self {
+        Self {
+            runtime,
+            addr,
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+        }
+    }
+
+    /// Configures the maximum drain window for in-flight connections during
+    /// shutdown (default 5 s).
+    pub fn drain_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
+    }
+
+    /// Starts one `SO_REUSEPORT` accept loop per worker core.
+    ///
+    /// `factory` is called once per core on that core's worker thread, so every
+    /// shard gets an independent service stack (the whole point of
+    /// thread-per-core: shard-local state needs no synchronization). It must
+    /// be `Send + Sync` because the recipe is shipped to each shard; the
+    /// service it builds is **not** required to be `Send`.
+    ///
+    /// Blocks the caller for the bounded startup handshake (per-core accept
+    /// loop delivery plus the binding + readiness ACK from each core, 5 s
+    /// overall deadline). Must not be called from a worker shard thread. If a
+    /// later shard fails to spawn or bind, every already-started shard is
+    /// signalled to stop and drained within the drain window before the error
+    /// is returned; no listener task is leaked.
+    ///
+    /// A configured port of 0 is resolved once on the calling thread and every
+    /// shard binds that concrete port; [`HttpServerHandle::local_addr`] returns
+    /// the resolved address.
+    ///
+    /// # Semantics mapping (AGENTS.md MUST #10)
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+    /// | --- | --- | --- | --- |
+    /// | One listener for the process | One `SO_REUSEPORT` listener per core, kernel-dispatched connection affinity (MUST #7) | Startup blocks the control plane for the bounded handshake; connections are served asynchronously | `test_net::integration_http::http_server_serves_and_drains_inflight_requests` (factory runs once per shard; port 0 resolved once) |
+    /// | A shared `Send + Sync` service | A per-shard factory built on the worker thread; service may hold `!Send` state | none — same connection path | compile-time: `http_server_serves_and_drains_inflight_requests` uses an `Rc<Cell<_>>` service |
+    /// | Hyper server graceful shutdown | Bounded drain hook via [`HttpServerHandle`] | Control-plane wait bounded by the caller's timeout; workers keep polling for the whole drain | same test (in-flight slow request completes before `shutdown_with_timeout` returns) |
+    pub fn serve<F, S, B>(&self, factory: F) -> io::Result<HttpServerHandle>
+    where
+        F: Fn() -> S + Send + Sync + 'static,
+        S: HyperService<hyper::Request<Incoming>, Response = hyper::Response<B>>
+            + Clone
+            + 'static,
+        S::Future: 'static,
+        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        B: hyper::body::Body + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        assert_not_on_worker_shard(
+            "HttpServer::serve (startup handshake blocks the calling thread)",
+        );
+        let cores = self.runtime.cpu_count();
+        if cores == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "runtime has 0 cores",
+            ));
+        }
+
+        // Resolve port 0 exactly once so every shard joins the same concrete
+        // port (same rule as MinissGrpcServer::serve).
+        let (bind_addr, mut prebound) = if self.addr.port() == 0 {
+            let listener = crate::net::AsyncTcpListener::bind_reuse_port(self.addr)?;
+            let resolved = listener.local_addr()?;
+            (resolved, Some(listener))
+        } else {
+            (self.addr, None)
+        };
+
+        let (stop_tx, _) = tokio::sync::broadcast::channel(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(());
+        let factory = Arc::new(factory);
+        let drain_timeout = self.drain_timeout;
+
+        for core_id in 0..cores {
+            let worker_runtime = self.runtime.clone();
+            let ready_tx_core = ready_tx.clone();
+            let done = DoneGuard(done_tx.clone());
+            let mut stop_rx = stop_tx.subscribe();
+            let core_factory = factory.clone();
+            let stop_tx_core = stop_tx.clone();
+            let listener = if core_id == 0 { prebound.take() } else { None };
+
+            let spawn_res = self.runtime.start_on(core_id, move || async move {
+                let _done = done;
+                let mut listener = match listener {
+                    Some(listener) => listener,
+                    None => match crate::net::AsyncTcpListener::bind_reuse_port(bind_addr) {
+                        Ok(listener) => listener,
+                        Err(err) => {
+                            let _ = ready_tx_core.send(Err(err));
+                            return;
+                        }
+                    },
+                };
+
+                let service = core_factory();
+                let _ = ready_tx_core.send(Ok(core_id));
+
+                let mut builder = http1::Builder::new();
+                builder.keep_alive(true);
+                builder.timer(MinissHyperTimer);
+
+                loop {
+                    // Subscribe before accept: a broadcast receiver only sees
+                    // sends made after creation, so a stop sent during this
+                    // iteration is still observed by this iteration's
+                    // connection (same rule as the gRPC accept loop).
+                    let mut stop_rx_conn = stop_tx_core.subscribe();
+                    let backoff = {
+                        let accept_res = tokio::select! {
+                            _ = stop_rx.recv() => break,
+                            res = listener.accept() => res,
+                        };
+
+                        match accept_res {
+                            Ok((stream, _)) => {
+                                let conn_done = DoneGuard(_done.0.clone());
+                                let service = service.clone();
+                                let mut conn = builder.serve_connection(stream, service);
+                                let spawn_res = worker_runtime.spawn_local(async move {
+                                    let _done = conn_done;
+                                    futures::pin_mut!(conn);
+                                    tokio::select! {
+                                        _ = &mut conn => {}
+                                        _ = stop_rx_conn.recv() => {
+                                            conn.as_mut().graceful_shutdown();
+                                            tokio::select! {
+                                                _ = &mut conn => {}
+                                                _ = crate::timer::sleep(drain_timeout) => {
+                                                    tracing::warn!(
+                                                        core_id,
+                                                        "HTTP connection drain window exceeded; closing connection"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+
+                                if let Err(e) = spawn_res {
+                                    tracing::warn!(
+                                        core_id,
+                                        error = %e,
+                                        "failed to spawn HTTP connection task on worker shard; shedding connection"
+                                    );
+                                }
+                                false
+                            }
+                            Err(err) => {
+                                let is_resource = err.raw_os_error().is_some_and(|code| {
+                                    code == libc::EMFILE
+                                        || code == libc::ENFILE
+                                        || code == libc::ENOBUFS
+                                        || code == libc::ENOMEM
+                                });
+                                let is_transient = is_resource
+                                    || matches!(
+                                        err.kind(),
+                                        io::ErrorKind::ConnectionRefused
+                                            | io::ErrorKind::ConnectionReset
+                                            | io::ErrorKind::ConnectionAborted
+                                            | io::ErrorKind::Interrupted
+                                    );
+                                if is_transient {
+                                    tracing::warn!(
+                                        core_id,
+                                        error = %err,
+                                        "transient error in HTTP listener accept loop"
+                                    );
+                                    is_resource
+                                } else {
+                                    tracing::error!(
+                                        core_id,
+                                        error = %err,
+                                        "fatal error in HTTP listener accept loop; terminating worker accept loop"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    if backoff {
+                        crate::timer::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+
+                let _ = stop_tx_core.send(());
+            });
+
+            match spawn_res {
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = stop_tx.send(());
+                    drop(ready_tx);
+                    drop(done_tx);
+                    drain_started_cores(&done_rx, drain_timeout);
+                    return Err(io::Error::other(format!(
+                        "failed to spawn worker {core_id}: {err}"
+                    )));
+                }
+            }
+        }
+        drop(ready_tx);
+
+        // Bound the whole startup handshake so one wedged core cannot hang
+        // `serve`.
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ready_error = None;
+        for _ in 0..cores {
+            let remaining = ready_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                ready_error = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for worker startup",
+                ));
+                break;
+            }
+            match ready_rx.recv_timeout(remaining) {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    ready_error = Some(err);
+                    break;
+                }
+                Err(err) => {
+                    ready_error = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("worker startup timed out: {err}"),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = ready_error {
+            let _ = stop_tx.send(());
+            drop(done_tx);
+            drain_started_cores(&done_rx, drain_timeout);
+            return Err(err);
+        }
+
+        Ok(HttpServerHandle {
+            addr: bind_addr,
+            stop_tx,
+            done_rx,
+        })
     }
 }
 

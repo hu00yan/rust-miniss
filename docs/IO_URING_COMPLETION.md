@@ -65,6 +65,7 @@ that promise on both backends.
 | `IORING_OP_PIPE` | `AsyncFile::pipe() -> (reader, writer)` (both ends nonblocking from birth). | `OpenAt` twin with a pending-op-owned two-fd array (boxed before the SQE on the ring; `pipe2` on the epoll thread-pool job). `O_NONBLOCK|O_CLOEXEC` forced. macOS `Unsupported`. | `test_async_file_pipe_round_trip` |
 | (none) | `AsyncFile::list_xattr(buf_len)` — raw NUL-separated name list; `0` is the size probe. | Same terminal shape as `GetXattr`; the ring refuses at submit (`Unsupported`, no listxattr opcode on this kernel generation), the epoll bridge runs real `flistxattr` on the thread pool. | `test_async_file_list_xattr_enumerates_names` |
 | `IORING_OP_TIMEOUT` | `fs::kernel_timeout(duration)` — kernel relative timeout resolving with the `ETIME` error (fd-less; boxed `Timespec` rides the pending op). | io_uring `IORING_OP_TIMEOUT` (no count; expiry is the error arm so callers match `raw_os_error() == ETIME`); epoll bridge sleeps on the file thread pool and reports the identical `ETIME` shape; macOS `Unsupported`. `LINK_TIMEOUT`/`TIMEOUT_REMOVE` get no public op: the timed-cancel promise is already the existing `cancel(token)` + `timer::timeout` contract on both backends (measured probe + pin), and the packed user_data `TIMEOUT_REMOVE` names is slab-internal (PollRemove precedent). | `test_async_file_kernel_timeout_fires_and_linked_read_cancels` |
+| `IORING_OP_FIXED_FD_INSTALL` | `AsyncFile::install_fd(no_cloexec) -> OwnedFd` (fresh process descriptor from the registered slot; requires the opt-in fixed-file table **and** Linux 6.8+) | io_uring `IORING_OP_FIXED_FD_INSTALL`; epoll/macOS `Unsupported` (a plain `dup` off the shard thread is the documented substitute) | `test_async_file_install_fd_refuses_without_registered_table`, `fixed_fd_install_delivers_a_readable_fresh_descriptor` |
 
 `SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
 
@@ -111,11 +112,12 @@ flaky timing symptom.
   synchronously, io_uring via AsyncCancel with terminal reclaim — and
   the packed user_data PollRemove needs is backend-internal; a public
   op would duplicate the existing promise, so no new surface),
-  `FILES_UPDATE` (fixed-file install is already dynamic),
-  `FIXED_FD_INSTALL`, `PROVIDE_BUFFERS`/`REMOVE_BUFFERS` (legacy ring
-  spelling; superseded by the buf-ring registration path),
-  `URING_CMD` (device
-  commands; needs a real device to be meaningful).
+  `FILES_UPDATE` (fixed-file install is already dynamic, so no separate
+  op is needed), `PROVIDE_BUFFERS`/`REMOVE_BUFFERS` (legacy ring spelling;
+  superseded by the buf-ring registration path), `URING_CMD` (device
+  commands; needs a real device to be meaningful). `FIXED_FD_INSTALL`
+  moved out of this list: the op and its public `AsyncFile::install_fd`
+  surface are in the implemented table above.
 - **P2 network perf:** `SENDMSG_ZC` and `READ_MULTISHOT` are already
   covered, not missing (audited 2026-12-13): `Op::SendZc` is plumbed
   end-to-end (probe-gated 6.0+, `kernel_supports_send_zc`) and the
@@ -134,12 +136,17 @@ virtual NIC cannot evidence them). Status: **design-only**. No throughput
 or latency claim may be made for these from this VM; revisit on metal with
 a same-host baseline. `SQPOLL` is already knobbed and testable.
 
-## Setup flags not yet wired
+## Setup flags (wired, opt-in geometry)
 
-`IORING_SETUP_CQSIZE` (separate CQ sizing), `IORING_SETUP_SQE128` (128-byte
-SQEs): both need kernel-feature probes plus same-host A/B before any default
-change (`just bench-smoke` is a ±40%-class instrument and cannot support a
-±5% claim alone — 10 s interleaved runs are the bar).
+`IORING_SETUP_CQSIZE` (`UringOptions::cq_entries` + the
+`MINISS_URING_CQ_ENTRIES` knob) and `IORING_SETUP_SQE128`
+(`UringOptions::sqe128` + `MINISS_URING_SQE128`) are wired and pinned by
+`cqsize_request_is_reported_by_ring_params_and_default_is_kernel_derived`,
+`cq_entries_env_parser_defaults_unset_and_refuses_garbage`, and
+`sqe128_ring_reports_wide_geometry_and_serves_operations`. Both stay
+opt-in geometry: no default changes without same-host A/B (`just
+bench-smoke` is a ±40%-class instrument and cannot support a ±5% claim
+alone — 10 s interleaved runs are the bar).
 
 ## Performance plan (to surpass, with evidence discipline)
 
@@ -151,3 +158,27 @@ change (`just bench-smoke` is a ±40%-class instrument and cannot support a
 3. File-path wins first `WRITEV`/`STATX` (fewer syscalls per op) once P1
    lands; measure with the existing bench harness plus a file-op microbench
    in the VM before claiming anything.
+
+## Deterministic and formal suites (2026-12-14)
+
+The Linux ring stays exercised by its VM-only unit pins; the new suites
+cover the portable, state-machine half so they run on every target:
+
+- **Tier 1 differential** (`src/io/fixed_file.rs`,
+  `fixed_file_table_matches_slot_oracle`): 64 random
+  install/acquire/release/rollback/evict sequences drive the production
+  `FixedFileTable` and an independent slot oracle in lockstep; after every
+  action occupancy, in-flight count, idle count, high-water mark, and each
+  slot's `(fd, refs)` must agree. This is production-linked (no parallel
+  implementation of the backend) and stays inside the Tier-1 budget
+  (0.04 s filtered).
+- **Tier 3 exhaustive** (`tests/stateright_models.rs`,
+  `ResourceTableModel`): the same contract explored exhaustively with
+  mutations for stale-generation release (R2), eviction of a referenced
+  slot (R1), and install over an occupied slot (R3); each mutation is
+  caught by name. Run with `just model-check` (feature
+  `stateright-models`), never in `just fast`.
+- **Not added:** a portable reimplementation of the io_uring ring or
+  provided-buffer ring. That would be an independent model masquerading as
+  production evidence (the `just loom` rule); the ring's own multishot /
+  staged-listener / dual-lease pins stay the authoritative Linux evidence.

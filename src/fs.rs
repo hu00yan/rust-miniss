@@ -1380,6 +1380,37 @@ impl AsyncFile {
         .await
     }
 
+    /// Install this file's registered slot as a fresh process descriptor
+    /// (`IORING_OP_FIXED_FD_INSTALL`, Linux 6.8+).
+    ///
+    /// This is the ring-only high-level half of the fixed-file pair: the
+    /// caller receives an ordinary descriptor naming the same open file
+    /// without a userspace `dup`, while the shard-local table keeps owning
+    /// the registered slot. `no_cloexec` asks the kernel to install the
+    /// descriptor with `FD_CLOEXEC` cleared (`IORING_FIXED_FD_NO_CLOEXEC`).
+    ///
+    /// Semantics mapping (AGENTS.md MUST #10):
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pinning test |
+    /// |---|---|---|---|
+    /// | `dup(2)` returns a new descriptor for the same open file | `Ok(fd)` only after the terminal completion; the returned `OwnedFd` is the completion's single owner; `no_cloexec` mirrors the io_uring flag | io_uring: one `IORING_OP_FIXED_FD_INSTALL` through the ring, admitted only with `MINISS_URING_FIXED_FILES=on` and Linux 6.8+ (refused at submit as `Unsupported` otherwise, token-less); mio/epoll and macOS: `ErrorKind::Unsupported` — the documented substitute is a plain `dup` off the shard thread | `test_async_file_install_fd_refuses_without_registered_table`, `fixed_fd_install_delivers_a_readable_fresh_descriptor` |
+    ///
+    /// Architecture audit: shard-local pending op only; the new descriptor
+    /// is born inside the completion value and moved straight into the
+    /// returned `OwnedFd`. No shared state, locks, atomics, runtime
+    /// creation, blocking calls on the shard thread, or cross-core traffic.
+    pub async fn install_fd(&self, no_cloexec: bool) -> io::Result<OwnedFd> {
+        let op = Op::FixedFdInstall {
+            fd: self.descriptor.as_raw_fd(),
+            no_cloexec,
+        };
+        self.run(op, |completion| match completion {
+            CompletionKind::FixedFdInstall { fd } => Some(fd),
+            _ => None,
+        })
+        .await
+    }
+
     /// Transfer bytes from this file to `target` in-kernel (`splice(2)`):
     /// up to `len` bytes starting at `off_in` on this file land at
     /// `off_out` on `target`; `-1` on either side names the stream

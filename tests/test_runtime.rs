@@ -27,3 +27,6 @@ mod metrics_aggregation;
 
 #[path = "integration_signal.rs"]
 mod integration_signal;
+
+#[path = "signal_shutdown.rs"]
+mod signal_shutdown;

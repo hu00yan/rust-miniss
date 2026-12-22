@@ -923,7 +923,7 @@ impl MinissServerHandle {
     }
 
     /// Resolves once every accept, connection and Hyper child task has exited — after a runtime
-    /// shutdown (e.g. `install_signal_handler`), after [`Self::shutdown`], or
+    /// shutdown (e.g. `install_graceful_signal_handler`), after [`Self::shutdown`], or
     /// once every accept loop has terminated on its own.
     ///
     /// Waker-driven and non-blocking: safe to await from any thread, including
@@ -944,7 +944,7 @@ impl MinissServerHandle {
 /// Blocking control-plane waits must not run on a worker shard: the shard
 /// event loop is the only driver of that shard's accept task, so blocking it
 /// can prevent the very exit the caller is waiting for.
-fn assert_not_on_worker_shard(what: &str) {
+pub(crate) fn assert_not_on_worker_shard(what: &str) {
     if crate::cpu::current_core_id().is_some() {
         panic!("{what} called from a worker shard thread; it blocks the shard event loop and can deadlock. Call it from the control plane instead.");
     }
@@ -1491,8 +1491,8 @@ impl Router {
     /// Serves incoming gRPC requests until the server stops, then returns.
     ///
     /// Resolves to `Ok(())` once every worker accept loop has exited — after
-    /// a shutdown signal reaches the runtime (e.g. `install_signal_handler`
-    /// followed by runtime shutdown), or once every accept loop has terminated
+    /// a shutdown signal reaches the runtime (e.g. `install_graceful_signal_handler`)
+    /// or a control-plane shutdown, or once every accept loop has terminated
     /// on its own (e.g. a fatal accept error on every shard). This previously
     /// never resolved on its own: the shutdown signal future it awaited was
     /// backed by a oneshot whose sender lived for the whole call.
@@ -1543,7 +1543,11 @@ impl Router {
 }
 
 /// Signals watchers that the owning worker task has fully exited.
-struct DoneGuard(tokio::sync::watch::Sender<()>);
+///
+/// Shared by the server facades (`MinissGrpcServer`, `HttpServer`): each
+/// accept loop and connection task holds one so the completion watch closes
+/// exactly when every server future dropped.
+pub(crate) struct DoneGuard(pub(crate) tokio::sync::watch::Sender<()>);
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
@@ -1560,7 +1564,7 @@ impl Drop for DoneGuard {
 /// so the watch closes exactly when all server tasks have exited. Waiting for close —
 /// instead of counting worker signals — also stays correct when the wait runs
 /// more than once or starts after the workers already exited.
-fn drain_started_cores(done_rx: &tokio::sync::watch::Receiver<()>, timeout: Duration) -> bool {
+pub(crate) fn drain_started_cores(done_rx: &tokio::sync::watch::Receiver<()>, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         // `Err(Closed)` is permanent: all senders dropped = all workers exited.

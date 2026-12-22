@@ -28,16 +28,28 @@
 //!
 //! # Signal Handling
 //!
+//! A service runs until `SIGINT`/`SIGTERM`/`SIGHUP`, **drains first**, and only
+//! then stops its workers. The drain hook runs while every worker is still
+//! serving, which is where a server handle finishes in-flight requests.
+//!
 //! ```rust,no_run
+//! use std::time::Duration;
 //! use rust_miniss::MultiCoreRuntime;
 //!
 //! let runtime = MultiCoreRuntime::new(Some(4)).unwrap();
-//! runtime.install_signal_handler();
+//! runtime
+//!     .install_graceful_signal_handler(Duration::from_secs(10), || {
+//!         // Drain in-flight work here, e.g.
+//!         // `server_handle.shutdown_with_timeout(Duration::from_secs(5));`
+//!     })
+//!     .unwrap();
 //!
-//! // Runtime will shut down gracefully on SIGINT/SIGTERM
-//! runtime.block_on(async {
-//!     // Your application logic here
-//! });
+//! // Stay up until the signal sequence finished (or another thread shut the
+//! // runtime down), then collect the worker results.
+//! runtime.wait_for_shutdown();
+//! runtime
+//!     .join_with_timeout(Duration::from_secs(5))
+//!     .unwrap();
 //! ```
 
 #![deny(warnings)]

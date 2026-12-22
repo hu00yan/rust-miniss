@@ -13,6 +13,7 @@ Read this in order if you are new; jump to a section if you are porting:
 | [1. TCP echo](#1-tcp-echo-tokio_echors) | `examples/tokio_echo.rs` | accept loops, `spawn_local`, native `tokio::io` |
 | [2. Chat](#2-chat-tokio_chatrs) | `examples/tokio_chat.rs` | fan-out, `Rc<RefCell<_>>`, bounded queues, `select!` |
 | [3. gRPC](#3-grpc-grpc_echo_tutorialrs) | `examples/grpc_echo_tutorial.rs` | `MinissGrpcServer` + `MinissGrpcTransport`, server **and** client |
+| [Production shape](#production-shape-sigterm--drain--exit) | `src/signal.rs` | `SIGTERM` → drain in-flight RPCs → stop → exit |
 | [4. Hello world](#4-hello-world-hello_worldrs) | `examples/hello_world.rs` | the smallest correct program, shared state without locks |
 | [Write an HTTP service](#write-an-http-service) | `examples/http_hyper_echo.rs` | Hyper 1.x on miniss I/O |
 | [Shared state without locks](#shared-state-without-locks) | `src/sync.rs` | the three-step selection order |
@@ -201,6 +202,46 @@ Tonic-shaped alternative that accepts the same `add_service` /
 Client side: `MinissGrpcTransport::connect` **on a shard**, then ordinary
 `tonic::client::Grpc`. Because the transport is `!Send`, keep the call site in
 the same task tree that created it.
+
+## Production shape: SIGTERM → drain → exit
+
+A deployable service needs one thing the tutorial examples do not: on
+`SIGTERM` it must stop accepting, finish the requests already in flight, and
+then exit — the sequence Kubernetes relies on. That is a runtime lifecycle,
+not an application detail, so the runtime owns it:
+
+```rust
+let runtime = MultiCoreRuntime::new(Some(cores))?;
+let server = MinissGrpcServer::new(runtime.clone(), addr)
+    .drain_timeout(Duration::from_secs(5))
+    .serve(|| tonic::service::Routes::new(MyService::new(MyShardState::new())))?;
+println!("listening on {}", server.local_addr());
+
+// SIGINT/SIGTERM/SIGHUP: the hook runs with every worker still serving.
+runtime.install_graceful_signal_handler(Duration::from_secs(10), move || {
+    server.shutdown_with_timeout(Duration::from_secs(5));
+})?;
+
+runtime.wait_for_shutdown();                                 // stay up until then
+runtime.join_with_timeout(Duration::from_secs(5))?;          // collect workers
+```
+
+Three properties make this the shape to copy:
+
+- **Drain before stop.** The hook runs on its own control-plane thread while the
+  shards are still polling, so `MinissServerHandle::shutdown_with_timeout`
+  actually drains. Stopping the workers first would make the same call a no-op.
+- **Every wait is bounded.** The hook has `drain_timeout`; the server has its own
+  drain window; a hook that overruns is logged and the workers are stopped
+  anyway, through the runtime's usual graceful-window-then-forced-teardown
+  sequence. A second signal exits immediately.
+- **`wait_for_shutdown` invents no deadline.** Staying up is the process
+  lifetime; waiting for a trigger is exactly what `main` should do. Do **not**
+  use `runtime.join()` there: `join` is bounded and escalates, so it would tear
+  a healthy server down once its window elapsed.
+
+Because the handler is process-wide, one runtime per process is the supported
+shape. The signal dispositions are restored after the sequence completes.
 
 ## Shared state without locks
 

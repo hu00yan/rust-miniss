@@ -853,3 +853,277 @@ fn mutation_forgotten_inner_on_timeout_is_caught_by_t2() {
     );
     checker.assert_any_discovery("T2-timeout-releases-inner");
 }
+
+// ---------------------------------------------------------------------------
+// Model 4: bounded fixed-file slot table (`src/io/fixed_file.rs`)
+// ---------------------------------------------------------------------------
+//
+// The production table is the shard-local registered-file cache behind
+// `IOSQE_FIXED_FILE`: generation-stamped handles, refcounted slots, a
+// bounded capacity, idle-only eviction, and no slot retired or re-pointed
+// while an SQE still references it. The flags are the protocol decisions
+// under mutation:
+// - `stale_release_inert`: a release carrying a superseded generation is a
+//   no-op. Off = it decrements the current occupant (identity swallowed).
+// - `evict_only_idle`: eviction refuses a referenced slot. Off = a live
+//   slot is retired out from under its in-flight operation.
+// - `bounded_install`: install only into a free slot. Off = a new fd may
+//   overwrite an occupied slot (the kernel index is re-pointed).
+//
+// Semantics mapping (MUST #10):
+//   source semantics (`IORING_REGISTER_FILES_UPDATE` + `IOSQE_FIXED_FILE`):
+//   an index names whatever file the kernel table currently holds; reusing
+//   an index while an SQE is in flight aliases the wrong file.
+//   miniss semantics: `FixedFileTable::{insert,acquire_existing,release,
+//   rollback_insert,evict_idle,evict_fd}` — bounded cache with generation
+//   stamps; eviction only for refs == 0; install reuses a freed index under
+//   a bumped generation.
+//   blocking/wait difference: none; every step is synchronous and
+//   shard-local (the differential Tier-1 model drives the real table).
+//   pinning tests: `resource_table_designed_protocol_stays_inside_bounds`
+//   plus the three mutation tests below; production differential is
+//   `fixed_file_table_matches_slot_oracle` in `src/io/fixed_file.rs`.
+
+#[derive(Clone, Copy, Debug)]
+struct ResourceTableModel {
+    stale_release_inert: bool,
+    evict_only_idle: bool,
+    bounded_install: bool,
+}
+
+const DESIGNED_RESOURCE: ResourceTableModel = ResourceTableModel {
+    stale_release_inert: true,
+    evict_only_idle: true,
+    bounded_install: true,
+};
+
+const RESOURCE_SLOTS: usize = 2;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct SlotState {
+    installed: bool,
+    generation: u8,
+    refs: u8,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct ResourceState {
+    slots: [SlotState; RESOURCE_SLOTS],
+    next_generation: u8,
+    /// A slot with live references was retired.
+    retired_referenced: bool,
+    /// An install re-pointed an occupied slot.
+    repointed_live: bool,
+    /// A release carrying the wrong generation touched the occupant.
+    wrong_identity_release: bool,
+    /// A release underflowed (accepted against zero references).
+    release_underflow: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum ResourceAction {
+    Install(u8),
+    Acquire(u8),
+    Release { slot: u8, generation: u8 },
+    EvictIdle,
+    EvictSlot(u8),
+}
+
+impl Model for ResourceTableModel {
+    type State = ResourceState;
+    type Action = ResourceAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![ResourceState {
+            slots: [SlotState {
+                installed: false,
+                generation: 0,
+                refs: 0,
+            }; RESOURCE_SLOTS],
+            next_generation: 1,
+            retired_referenced: false,
+            repointed_live: false,
+            wrong_identity_release: false,
+            release_underflow: false,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        for slot in 0..RESOURCE_SLOTS as u8 {
+            let index = slot as usize;
+            actions.push(ResourceAction::Install(slot));
+            actions.push(ResourceAction::EvictSlot(slot));
+            if state.slots[index].installed {
+                actions.push(ResourceAction::Acquire(slot));
+                let generation = state.slots[index].generation;
+                actions.push(ResourceAction::Release { slot, generation });
+                if generation > 1 {
+                    actions.push(ResourceAction::Release {
+                        slot,
+                        generation: generation - 1,
+                    });
+                }
+            }
+        }
+        actions.push(ResourceAction::EvictIdle);
+    }
+
+    fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut s = last.clone();
+        match action {
+            ResourceAction::Install(slot) => {
+                let index = slot as usize;
+                if index >= RESOURCE_SLOTS {
+                    return None;
+                }
+                if s.slots[index].installed {
+                    if self.bounded_install {
+                        return None;
+                    }
+                    if s.slots[index].refs > 0 {
+                        s.repointed_live = true;
+                    }
+                }
+                let generation = s.next_generation;
+                s.next_generation = s.next_generation.wrapping_add(1).max(1);
+                s.slots[index] = SlotState {
+                    installed: true,
+                    generation,
+                    refs: 1,
+                };
+            }
+            ResourceAction::Acquire(slot) => {
+                let index = slot as usize;
+                if index >= RESOURCE_SLOTS || !s.slots[index].installed {
+                    return None;
+                }
+                if s.slots[index].refs == u8::MAX {
+                    return None;
+                }
+                s.slots[index].refs += 1;
+            }
+            ResourceAction::Release { slot, generation } => {
+                let index = slot as usize;
+                if index >= RESOURCE_SLOTS {
+                    return None;
+                }
+                let matches = s.slots[index].installed && s.slots[index].generation == generation;
+                if matches {
+                    if s.slots[index].refs == 0 {
+                        return None;
+                    }
+                    s.slots[index].refs -= 1;
+                } else if !self.stale_release_inert {
+                    if s.slots[index].refs == 0 {
+                        s.release_underflow = true;
+                    } else {
+                        s.wrong_identity_release = true;
+                        s.slots[index].refs -= 1;
+                    }
+                }
+            }
+            ResourceAction::EvictIdle => {
+                if let Some(index) = s
+                    .slots
+                    .iter()
+                    .position(|slot| slot.installed && slot.refs == 0)
+                {
+                    s.slots[index].installed = false;
+                }
+            }
+            ResourceAction::EvictSlot(slot) => {
+                let index = slot as usize;
+                if index >= RESOURCE_SLOTS || !s.slots[index].installed {
+                    return None;
+                }
+                let referenced = s.slots[index].refs > 0;
+                if referenced && self.evict_only_idle {
+                    return None;
+                }
+                if referenced {
+                    s.retired_referenced = true;
+                }
+                s.slots[index].installed = false;
+                s.slots[index].refs = 0;
+            }
+        }
+        Some(s)
+    }
+
+    fn within_boundary(&self, state: &Self::State) -> bool {
+        state.next_generation <= 4 && state.slots.iter().all(|slot| slot.refs <= 3)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            // R1: a referenced slot is never retired.
+            Property::<Self>::always("R1-referenced-slot-never-retired", |_, s| {
+                !s.retired_referenced
+            }),
+            // R2: a release never underflows and never touches a replacement.
+            Property::<Self>::always("R2-release-identity-is-stable", |_, s| {
+                !s.release_underflow && !s.wrong_identity_release
+            }),
+            // R3: an install never re-points an occupied slot.
+            Property::<Self>::always("R3-install-never-repoints", |_, s| !s.repointed_live),
+            // Liveness sanity: a fully drained table is reachable (the
+            // checker cannot pass by never reaching quiescence).
+            Property::<Self>::sometimes("R4-quiescence-reachable", |_, s| {
+                s.slots.iter().all(|slot| !slot.installed) && !s.retired_referenced
+            }),
+        ]
+    }
+}
+
+#[test]
+fn resource_table_designed_protocol_stays_inside_bounds() {
+    let checker = DESIGNED_RESOURCE.checker().spawn_bfs().join();
+    eprintln!(
+        "ResourceTableModel designed: {} unique states, max depth {}",
+        checker.unique_state_count(),
+        checker.max_depth()
+    );
+    checker.assert_properties();
+}
+
+#[test]
+fn mutation_stale_release_is_caught_by_r2() {
+    let mutated = ResourceTableModel {
+        stale_release_inert: false,
+        ..DESIGNED_RESOURCE
+    };
+    let checker = mutated.checker().spawn_bfs().join();
+    eprintln!(
+        "ResourceTableModel stale_release_inert=false: {} unique states",
+        checker.unique_state_count()
+    );
+    checker.assert_any_discovery("R2-release-identity-is-stable");
+}
+
+#[test]
+fn mutation_evict_referenced_slot_is_caught_by_r1() {
+    let mutated = ResourceTableModel {
+        evict_only_idle: false,
+        ..DESIGNED_RESOURCE
+    };
+    let checker = mutated.checker().spawn_bfs().join();
+    eprintln!(
+        "ResourceTableModel evict_only_idle=false: {} unique states",
+        checker.unique_state_count()
+    );
+    checker.assert_any_discovery("R1-referenced-slot-never-retired");
+}
+
+#[test]
+fn mutation_install_over_an_occupied_slot_is_caught_by_r3() {
+    let mutated = ResourceTableModel {
+        bounded_install: false,
+        ..DESIGNED_RESOURCE
+    };
+    let checker = mutated.checker().spawn_bfs().join();
+    eprintln!(
+        "ResourceTableModel bounded_install=false: {} unique states",
+        checker.unique_state_count()
+    );
+    checker.assert_any_discovery("R3-install-never-repoints");
+}

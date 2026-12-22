@@ -1595,17 +1595,6 @@ impl IoToken {
         })
     }
 
-    /// Creates a new `IoToken` from a caller-owned counter.
-    ///
-    /// Backends use this to keep token generation shard-local and avoid a
-    /// thread-local lookup on every submit.
-    #[allow(dead_code)]
-    pub(crate) fn next_from(counter: &Cell<u64>) -> Self {
-        let id = counter.get();
-        counter.set(id.wrapping_add(1).max(1));
-        Self { id }
-    }
-
     /// Returns the underlying `u64` ID of the token.
     pub fn id(&self) -> u64 {
         self.id
@@ -1627,7 +1616,6 @@ impl IoToken {
 
     /// Returns the generation encoded in the high 32 bits of this token.
     #[inline(always)]
-    #[allow(dead_code)]
     pub(crate) fn generation(&self) -> u32 {
         (self.id >> 32) as u32
     }

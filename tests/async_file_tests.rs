@@ -2045,3 +2045,38 @@ fn test_tcp_send_msg_zc_delivers_payload() {
         }
     });
 }
+
+/// `AsyncFile::install_fd` is the public half of `IORING_OP_FIXED_FD_INSTALL`.
+/// The capability is opt-in twice (`MINISS_URING_FIXED_FILES=on` **and**
+/// kernel 6.8+), so the default configuration — and every readiness
+/// backend — must refuse before submission instead of fabricating a
+/// userspace `dup`. The success path is pinned at the ring by
+/// `src/io/uring.rs::fixed_fd_install_delivers_a_readable_fresh_descriptor`.
+#[test]
+fn test_async_file_install_fd_refuses_without_registered_table() {
+    let runtime = Runtime::new();
+    runtime.block_on(async {
+        let mut temp = NamedTempFile::new().expect("temp file");
+        temp.write_all(b"install-fd").expect("seed");
+        let file = AsyncFile::open(temp.path()).expect("open");
+
+        // An opt-in environment is free to exercise the success arm on a
+        // supported kernel; in that configuration this default-environment
+        // pin does not apply (the ring unit test owns that arm). The gap is
+        // explicit, not a silent skip: the default gate never sets the knob.
+        if std::env::consts::OS == "linux"
+            && matches!(
+                std::env::var("MINISS_URING_FIXED_FILES").ok().as_deref(),
+                Some("on" | "1")
+            )
+        {
+            return;
+        }
+
+        let error = file
+            .install_fd(false)
+            .await
+            .expect_err("install_fd must refuse without the opt-in table");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    });
+}

@@ -346,3 +346,40 @@ Performance (VM same-host, instrument honesty):
   remains the only path to a ±5% claim.
 - No bench servers left running (verified `pgrep http_echo` clean);
   `.scratch/` artifacts are gitignored task-owned temp output.
+
+## 2026-12-14: compiler-swap candidates (Forge) — evaluation notes
+
+[Forge](https://github.com/0xtlt/forge) is not a new frontend: it is a
+`rustc` codegen backend (`-Zcodegen-backend`) plus a `RUSTC_WRAPPER` CLI, so
+parsing, type checking and borrow checking are still rustc's, and it still
+links through the normal linker. It replaces LLVM codegen with a Rust
+backend, keeps per-crate LLVM fallback, and adds a content-addressed shared
+store (`~/.forge/store`) shared across checkouts/worktrees. “Type `forge`
+wherever you'd type `cargo`.”
+
+```bash
+forge test --lib                          # same tests, Forge codegen
+forge test --test test_io -- test_async_file_install_fd_refuses_without_registered_table
+forge run --example hello_world
+```
+
+Two rules for this repo:
+
+1. **Do not commit a `.cargo/config.toml` or a `just` recipe for it.** A
+   toolchain that is absent on another machine must not make `just fast`
+   fail later, and the existing `target/` is already an mbx cache symlink on
+   this box (the 30 s cold vs 2.69 s warm measurement above). Keep the swap
+   personal, like Relax.
+2. **Gates and any performance evidence stay on stock rustc.** A different
+   codegen backend changes the object code, so a runtime benchmark measured
+   through Forge cannot be compared with the existing baseline, and
+   `just gate`/`bench-smoke` must keep one compiler. Use Forge for the edit
+   loop only; re-run the affected checks on stock rustc before handoff.
+
+Expected shape of the win: Forge removes LLVM codegen and deduplicates
+compiled crates, so the gain is largest on clean/second-worktree builds and
+release codegen, and smallest on the incremental test loop where rustc's
+frontend dominates. Measure before claiming: same command, same checkout,
+warm cache, `forge` vs `cargo`, and record both wall and CPU. If the numbers
+are within noise of the `cargo` 4.6 s edit loop, keep cargo — the 2026-12-13
+finding stands that this machine's “slow compile” is mostly cache state.
