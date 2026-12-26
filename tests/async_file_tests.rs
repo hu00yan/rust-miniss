@@ -539,21 +539,27 @@ fn test_async_file_metadata_matches_write_model() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let path = temp_dir.path().join("metadata-model.txt");
         let file = AsyncFile::create(&path).expect("create");
-        let mut rng = Lcg(0x5eed_2026_1214);
-        let mut model_size: u64 = 0;
-        let mut model_inode: Option<u64> = None;
-        for step in 0..32u64 {
-            let offset = rng.next() % 48;
-            let len = (rng.next() % 9) as usize;
-            let byte = ((step * 13 + 7) % 251) as u8;
-            let data = vec![byte; len];
-            let written = file.write_at(offset, &data).await.expect("model write");
-            assert_eq!(written, len, "step {step} write count");
-            if len > 0 {
-                model_size = model_size.max(offset + len as u64);
-            }
-            #[cfg(target_os = "linux")]
-            {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (Lcg(0).next(), &path);
+            let err = file.metadata().await.expect_err("statx requires Linux");
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut rng = Lcg(0x5eed_2026_1214);
+            let mut model_size: u64 = 0;
+            let mut model_inode: Option<u64> = None;
+            for step in 0..32u64 {
+                let offset = rng.next() % 48;
+                let len = (rng.next() % 9) as usize;
+                let byte = ((step * 13 + 7) % 251) as u8;
+                let data = vec![byte; len];
+                let written = file.write_at(offset, &data).await.expect("model write");
+                assert_eq!(written, len, "step {step} write count");
+                if len > 0 {
+                    model_size = model_size.max(offset + len as u64);
+                }
                 let snap = file.metadata().await.expect("model metadata");
                 assert_eq!(snap.size(), model_size, "step {step} size");
                 assert!(
@@ -569,12 +575,6 @@ fn test_async_file_metadata_matches_write_model() {
                     model_size,
                     "step {step} ref size"
                 );
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let err = file.metadata().await.expect_err("statx requires Linux");
-                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-                break;
             }
         }
     });
@@ -962,26 +962,34 @@ fn test_async_file_two_path_ops_match_name_model() {
             self.0 >> 33
         }
     }
-    use std::collections::BTreeMap;
-    use std::os::unix::fs::MetadataExt;
     let runtime = Runtime::new();
     runtime.block_on(async {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let root = temp_dir.path().to_path_buf();
-        // Model: name -> group id (names sharing a group are hard links
-        // to one inode). Groups are allocated monotonically.
-        let mut model: BTreeMap<String, u64> = BTreeMap::new();
-        let mut next_group: u64 = 1;
-        let mut rng = Lcg(0x5eed_2026_1217);
-        let exists = |model: &BTreeMap<String, u64>, name: &str| model.contains_key(name);
-        for step in 0..40u64 {
-            let a = format!("n{}", rng.next() % 6);
-            let b = format!("n{}", rng.next() % 6);
-            let pa = root.join(&a);
-            let pb = root.join(&b);
-            let op = rng.next() % 4;
-            #[cfg(target_os = "linux")]
-            {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = Lcg(0).next();
+            let err = rust_miniss::fs::rename_at(&root.join("n0"), &root.join("n1"))
+                .await
+                .expect_err("two-path ops require Linux");
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::collections::BTreeMap;
+            use std::os::unix::fs::MetadataExt;
+            // Model: name -> group id (names sharing a group are hard links
+            // to one inode). Groups are allocated monotonically.
+            let mut model: BTreeMap<String, u64> = BTreeMap::new();
+            let mut next_group: u64 = 1;
+            let mut rng = Lcg(0x5eed_2026_1217);
+            let exists = |model: &BTreeMap<String, u64>, name: &str| model.contains_key(name);
+            for step in 0..40u64 {
+                let a = format!("n{}", rng.next() % 6);
+                let b = format!("n{}", rng.next() % 6);
+                let pa = root.join(&a);
+                let pb = root.join(&b);
+                let op = rng.next() % 4;
                 match op {
                     0 if !exists(&model, &a) => {
                         std::fs::write(&pa, b"x").expect("seed");
@@ -1033,14 +1041,6 @@ fn test_async_file_two_path_ops_match_name_model() {
                         );
                     }
                 }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let err = rust_miniss::fs::rename_at(&pa, &pb)
-                    .await
-                    .expect_err("two-path ops require Linux");
-                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-                break;
             }
         }
     });
@@ -1131,18 +1131,29 @@ fn test_async_file_open_at_matches_reference_model() {
             self.0 >> 33
         }
     }
-    use std::collections::BTreeMap;
     let runtime = Runtime::new();
     runtime.block_on(async {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let root = temp_dir.path().to_path_buf();
-        let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut rng = Lcg(0x5eed_2026_1218);
-        for step in 0..24u64 {
-            let name = format!("f{}", rng.next() % 4);
-            let path = root.join(&name);
-            #[cfg(target_os = "linux")]
-            {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = Lcg(0).next();
+            let err = rust_miniss::fs::AsyncFile::open_at(
+                root.join("f0"),
+                rust_miniss::fs::OPEN_READ_ONLY,
+            )
+            .await
+            .expect_err("open_at requires Linux");
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::collections::BTreeMap;
+            let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            let mut rng = Lcg(0x5eed_2026_1218);
+            for step in 0..24u64 {
+                let name = format!("f{}", rng.next() % 4);
+                let path = root.join(&name);
                 let file = rust_miniss::fs::AsyncFile::open_at(
                     &path,
                     rust_miniss::fs::OPEN_CREATE | rust_miniss::fs::OPEN_READ_WRITE,
@@ -1179,15 +1190,6 @@ fn test_async_file_open_at_matches_reference_model() {
                     *image,
                     "step {step} disk"
                 );
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let err =
-                    rust_miniss::fs::AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_ONLY)
-                        .await
-                        .expect_err("open_at requires Linux");
-                assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-                break;
             }
         }
     });
@@ -1542,6 +1544,200 @@ fn test_async_file_futex_waitv_reports_woken_index() {
     });
 }
 
+/// Regression pin for the readiness backend's parking pool: the ops that can
+/// block indefinitely (`futex_wait`/`futex_waitv`, `waitid`) must not consume
+/// the threads that serve short file-I/O jobs. Every parking thread is kept blocked on its own
+/// futex word; a subsequent file write+read on the same shard must still
+/// complete inside a short bound. A backend that parks those waits on the
+/// shared file-I/O pool queues the write behind them and misses the bound
+/// (the io_uring ring never parks a thread, so the pin is trivially green
+/// there; the epoll leg is the one it guards).
+#[test]
+fn test_epoll_parking_ops_do_not_starve_file_io() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        let runtime = Runtime::new();
+        runtime.block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let path = temp_dir.path().join("parking.txt");
+            let std_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("create");
+            let file = AsyncFile::from_std(std_file).expect("wrap");
+            file.write_at(0, b"seed").await.expect("seed write");
+
+            // More blocked waiters than the file-I/O pool has threads on any
+            // host (that pool is max(2, cpus / 4)).
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2);
+            let waiters = std::cmp::max(16, cpus * 4);
+            let words: Vec<Box<AtomicU32>> =
+                (0..waiters).map(|_| Box::new(AtomicU32::new(0))).collect();
+            let addrs: Vec<usize> = words
+                .iter()
+                .map(|word| &**word as *const AtomicU32 as usize)
+                .collect();
+            let flags = rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE;
+            let waits = futures::future::join_all(addrs.iter().map(|&addr| async move {
+                rust_miniss::fs::futex_wait(addr as *const u32, 0, 0xffff_ffffu64, flags).await
+            }));
+            futures::pin_mut!(waits);
+
+            let probe = async {
+                // Give the waiters time to occupy the parking threads.
+                rust_miniss::timer::sleep(Duration::from_millis(100)).await;
+                file.write_at(4, b"more").await?;
+                let (n, buf) = file.read_at(0, 8).await?;
+                Ok::<_, std::io::Error>((n, buf.as_ref()[..n].to_vec()))
+            };
+            futures::pin_mut!(probe);
+            let outcome = rust_miniss::timer::timeout(Duration::from_secs(2), async {
+                match futures::future::select(probe, waits).await {
+                    futures::future::Either::Left((result, _waits)) => result,
+                    futures::future::Either::Right((_, probe)) => probe.await,
+                }
+            })
+            .await;
+
+            // Wake every blocked waiter, whether the probe won or the bound
+            // elapsed, so the backend's worker threads (and its Drop join)
+            // never stay parked on the futex words.
+            for word in &words {
+                word.store(1, Ordering::SeqCst);
+                // SAFETY: `*word` is a live, aligned heap `AtomicU32` owned by
+                // this test that stays allocated until the loop ends; the
+                // null timeout/registration arguments are the documented
+                // no-timeout FUTEX_WAKE form, and the match-any bitset pairs
+                // with the waiters' `0xffff_ffff` bitset.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_futex,
+                        &**word as *const AtomicU32 as *mut u32,
+                        libc::FUTEX_WAKE_BITSET | libc::FUTEX_PRIVATE_FLAG,
+                        i32::MAX,
+                        std::ptr::null_mut::<libc::timespec>(),
+                        std::ptr::null_mut::<u32>(),
+                        libc::FUTEX_BITSET_MATCH_ANY,
+                    );
+                }
+            }
+
+            let (n, data) = outcome
+                .expect("file I/O starved behind blocked parking ops: probe missed its 2 s bound")
+                .expect("file I/O through the readiness backend");
+            assert_eq!(n, 8, "write+read round-trip length");
+            assert_eq!(data, b"seedmore", "file contents after the probe write");
+        });
+    }
+}
+
+/// Regression pin for the epoll `kernel_timeout` bridge: a timeout is a
+/// backend deadline entry, not a sleeping worker thread. Every parking thread
+/// is kept blocked on its own futex word, and `kernel_timeout(50ms)` must still
+/// resolve with `ETIME` inside a 1 s bound — a backend that parks the timeout
+/// on the thread pool cannot run it until a waiter returns and misses the
+/// bound. (The io_uring ring completes it as a TIMEOUT CQE, so the pin is
+/// trivially green on that leg.)
+#[test]
+fn test_async_file_kernel_timeout_does_not_need_a_parking_thread() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::{Duration, Instant};
+
+        let runtime = Runtime::new();
+        runtime.block_on(async {
+            // More blocked futex waits than the parking pool has threads on
+            // any host (the pool is max(2, cpus)).
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2);
+            let waiters = std::cmp::max(16, cpus * 4);
+            let words: Vec<Box<AtomicU32>> =
+                (0..waiters).map(|_| Box::new(AtomicU32::new(0))).collect();
+            let addrs: Vec<usize> = words
+                .iter()
+                .map(|word| &**word as *const AtomicU32 as usize)
+                .collect();
+            let flags = rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE;
+            let waits = futures::future::join_all(addrs.iter().map(|&addr| async move {
+                rust_miniss::fs::futex_wait(addr as *const u32, 0, 0xffff_ffffu64, flags).await
+            }));
+            futures::pin_mut!(waits);
+
+            let probe = async {
+                // Give the waiters time to occupy every parking thread.
+                rust_miniss::timer::sleep(Duration::from_millis(100)).await;
+                let started = Instant::now();
+                let outcome = rust_miniss::timer::timeout(
+                    Duration::from_secs(1),
+                    rust_miniss::fs::kernel_timeout(Duration::from_millis(50)),
+                )
+                .await;
+                Ok::<_, std::io::Error>((outcome, started.elapsed()))
+            };
+            futures::pin_mut!(probe);
+            let outcome = rust_miniss::timer::timeout(Duration::from_secs(2), async {
+                match futures::future::select(probe, waits).await {
+                    futures::future::Either::Left((result, _waits)) => result,
+                    futures::future::Either::Right((_, probe)) => probe.await,
+                }
+            })
+            .await;
+
+            // Wake every blocked waiter whether the probe finished or not, so
+            // the backend's worker threads and its Drop join never stay parked.
+            for word in &words {
+                word.store(1, Ordering::SeqCst);
+                // SAFETY: `*word` is a live, aligned heap `AtomicU32` owned by
+                // this test that stays allocated until the loop ends; the null
+                // timeout/registration arguments are the documented no-timeout
+                // FUTEX_WAKE form, and the match-any bitset pairs with the
+                // waiters' `0xffff_ffff` bitset.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_futex,
+                        &**word as *const AtomicU32 as *mut u32,
+                        libc::FUTEX_WAKE_BITSET | libc::FUTEX_PRIVATE_FLAG,
+                        i32::MAX,
+                        std::ptr::null_mut::<libc::timespec>(),
+                        std::ptr::null_mut::<u32>(),
+                        libc::FUTEX_BITSET_MATCH_ANY,
+                    );
+                }
+            }
+
+            let (outcome, elapsed) = outcome
+                .expect("kernel timeout probe exceeded its outer bound")
+                .expect("kernel timeout probe itself failed");
+            let inner = outcome
+                .expect("kernel_timeout must complete even while every parking thread is blocked");
+            let err = inner.expect_err("kernel_timeout must complete with an error");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ETIME),
+                "kernel timeout surfaces the kernel ETIME errno unchanged"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(40),
+                "kernel timeout fired impossibly early: {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "kernel timeout starved behind blocked parking threads: {elapsed:?}"
+            );
+        });
+    }
+}
+
 #[test]
 fn test_async_file_xattr_roundtrip() {
     let runtime = Runtime::new();
@@ -1596,15 +1792,13 @@ fn test_async_file_xattr_roundtrip() {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<()>> + 'a {
-                async {
-                    let file = AsyncFile::open_at(
-                        std::path::Path::new("/nonexistent"),
-                        rust_miniss::fs::OPEN_READ_WRITE,
-                    )
-                    .await?;
-                    file.set_xattr("user.test.key", b"v", 0).await
-                }
+            async fn _pin_shape() -> std::io::Result<()> {
+                let file = AsyncFile::open_at(
+                    std::path::Path::new("/nonexistent"),
+                    rust_miniss::fs::OPEN_READ_WRITE,
+                )
+                .await?;
+                file.set_xattr("user.test.key", b"v", 0).await
             }
             let _ = _pin_shape;
         }
@@ -1642,21 +1836,22 @@ fn test_async_file_open_at2_resolve_guards() {
             let file = AsyncFile::open_at2(dir.join("link.txt"), plain)
                 .await
                 .expect("plain openat2 follows the symlink");
-            let (n, buf) = file.read_at(0, 16).await.expect("read through openat2 file");
+            let (n, buf) = file
+                .read_at(0, 16)
+                .await
+                .expect("read through openat2 file");
             assert_eq!(&buf[..n], b"payload");
             let _ = std::fs::remove_dir_all(&dir);
         }
         #[cfg(not(target_os = "linux"))]
         {
-            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<AsyncFile>> + 'a {
-                async {
-                    let how = rust_miniss::fs::OpenHow {
-                        flags: 0,
-                        mode: 0,
-                        resolve: rust_miniss::fs::RESOLVE_NO_SYMLINKS,
-                    };
-                    AsyncFile::open_at2(std::path::Path::new("/nonexistent"), how).await
-                }
+            async fn _pin_shape() -> std::io::Result<AsyncFile> {
+                let how = rust_miniss::fs::OpenHow {
+                    flags: 0,
+                    mode: 0,
+                    resolve: rust_miniss::fs::RESOLVE_NO_SYMLINKS,
+                };
+                AsyncFile::open_at2(std::path::Path::new("/nonexistent"), how).await
             }
             let _ = _pin_shape;
         }
@@ -1708,10 +1903,8 @@ fn test_async_file_pipe_round_trip() {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            fn _pin_shape<'a>(
-            ) -> impl std::future::Future<Output = std::io::Result<(AsyncFile, AsyncFile)>> + 'a
-            {
-                async { AsyncFile::pipe().await }
+            async fn _pin_shape() -> std::io::Result<(AsyncFile, AsyncFile)> {
+                AsyncFile::pipe().await
             }
             let _ = _pin_shape;
         }
@@ -1766,16 +1959,13 @@ fn test_async_file_list_xattr_enumerates_names() {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<Vec<u8>>> + 'a
-            {
-                async {
-                    let file = AsyncFile::open_at(
-                        std::path::Path::new("/nonexistent"),
-                        rust_miniss::fs::OPEN_READ_WRITE,
-                    )
-                    .await?;
-                    file.list_xattr(64).await
-                }
+            async fn _pin_shape() -> std::io::Result<Vec<u8>> {
+                let file = AsyncFile::open_at(
+                    std::path::Path::new("/nonexistent"),
+                    rust_miniss::fs::OPEN_READ_WRITE,
+                )
+                .await?;
+                file.list_xattr(64).await
             }
             let _ = _pin_shape;
         }
@@ -1855,13 +2045,10 @@ fn test_async_file_path_xattr_round_trip() {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<Vec<u8>>> + 'a
-            {
-                async {
-                    let path = std::path::Path::new("/nonexistent");
-                    rust_miniss::fs::set_xattr_at(path, "user.gamma", b"abc", 0).await?;
-                    rust_miniss::fs::get_xattr_at(path, "user.gamma", 64).await
-                }
+            async fn _pin_shape() -> std::io::Result<Vec<u8>> {
+                let path = std::path::Path::new("/nonexistent");
+                rust_miniss::fs::set_xattr_at(path, "user.gamma", b"abc", 0).await?;
+                rust_miniss::fs::get_xattr_at(path, "user.gamma", 64).await
             }
             let _ = _pin_shape;
         }
@@ -1976,8 +2163,8 @@ fn test_async_file_kernel_timeout_fires_and_linked_read_cancels() {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<()>> + 'a {
-                async { rust_miniss::fs::kernel_timeout(std::time::Duration::from_millis(1)).await }
+            async fn _pin_shape() -> std::io::Result<()> {
+                rust_miniss::fs::kernel_timeout(std::time::Duration::from_millis(1)).await
             }
             let _ = _pin_shape;
         }
@@ -2035,11 +2222,10 @@ fn test_tcp_send_msg_zc_delivers_payload() {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            fn _pin_shape<'a>(
-                s: &'a rust_miniss::net::AsyncTcpStream,
-            ) -> impl std::future::Future<Output = std::io::Result<(usize, Vec<u8>)>> + 'a
-            {
-                async move { s.send_msg_zerocopy(Vec::<u8>::new(), None).await }
+            async fn _pin_shape(
+                s: &rust_miniss::net::AsyncTcpStream,
+            ) -> std::io::Result<(usize, Vec<u8>)> {
+                s.send_msg_zerocopy(Vec::<u8>::new(), None).await
             }
             let _ = _pin_shape;
         }

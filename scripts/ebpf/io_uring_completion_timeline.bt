@@ -1,0 +1,64 @@
+#!/usr/bin/env bpftrace
+// Single-thread io_uring completion-path timeline.
+// Answers: in what order does the kernel submit SQEs, arm poll, queue task
+// work (normal task_work vs DEFER_TASKRUN local work), run it, and post CQEs
+// (aux CQEs for multishot data vs terminal completions)? Settled the
+// 2026-12-25 DEFER_TASKRUN x multishot-recv question: the kernel delivered
+// both CQEs; the old tests lost the first one because `queued_results` pops
+// and the loop discarded each round's partial result.
+//
+// Usage: sudo bpftrace io_uring_completion_timeline.bt <comm>
+//   <comm> is the target thread's comm (Linux truncates it to 15 chars, e.g.
+//   a Rust libtest thread shows its test name truncated: "io::uring::mult").
+//   Run the workload while this script is attached; each event prints a
+//   microsecond timestamp and the function entry/return value.
+//
+// Notes:
+// - io_recv_finish is inlined on kernel 7.2.12-orbstack (not probeable); the
+//   recv path is observed through io_recvmsg/io_recv/io_issue_sqe instead.
+// - Pair with a bounded workload (one test, one ring): attach the script,
+//   start the workload, then read the line-per-event log in time order.
+
+BEGIN {
+    @target = str($1);
+    printf("TRACE-START comm=%s\n", @target);
+}
+
+tracepoint:syscalls:sys_enter_io_uring_enter /comm == @target/ {
+    printf("%8lld ENTER ts=%d mc=%d fl=%x\n", nsecs / 1000, args->to_submit, args->min_complete, args->flags);
+}
+tracepoint:syscalls:sys_exit_io_uring_enter /comm == @target/ {
+    printf("%8lld ENTER_RET ret=%d\n", nsecs / 1000, args->ret);
+}
+kprobe:io_submit_sqes /comm == @target/ { printf("%8lld io_submit_sqes\n", nsecs / 1000); }
+kretprobe:io_submit_sqes /comm == @target/ { printf("%8lld io_submit_sqes_ret=%d\n", nsecs / 1000, retval); }
+kprobe:io_issue_sqe /comm == @target/ { printf("%8lld issue_sqe req=%p\n", nsecs / 1000, arg0); }
+kretprobe:io_issue_sqe /comm == @target/ { printf("%8lld issue_sqe_ret=%d\n", nsecs / 1000, retval); }
+kprobe:io_recv /comm == @target/ { printf("%8lld io_recv\n", nsecs / 1000); }
+kretprobe:io_recv /comm == @target/ { printf("%8lld io_recv_ret=%d\n", nsecs / 1000, retval); }
+kprobe:io_recvmsg /comm == @target/ { printf("%8lld recvmsg\n", nsecs / 1000); }
+kretprobe:io_recvmsg /comm == @target/ { printf("%8lld recvmsg_ret=%d\n", nsecs / 1000, retval); }
+kprobe:io_arm_poll_handler /comm == @target/ { printf("%8lld arm_poll req=%p\n", nsecs / 1000, arg0); }
+kretprobe:io_arm_poll_handler /comm == @target/ { printf("%8lld arm_poll_ret=%d\n", nsecs / 1000, retval); }
+kprobe:io_poll_wake /comm == @target/ { printf("%8lld poll_wake\n", nsecs / 1000); }
+kprobe:io_poll_task_func /comm == @target/ { printf("%8lld poll_task_func\n", nsecs / 1000); }
+kprobe:io_poll_issue /comm == @target/ { printf("%8lld poll_issue\n", nsecs / 1000); }
+kprobe:io_req_task_queue /comm == @target/ { printf("%8lld task_queue\n", nsecs / 1000); }
+kprobe:io_req_local_work_add /comm == @target/ { printf("%8lld local_work_add\n", nsecs / 1000); }
+kprobe:io_req_normal_work_add /comm == @target/ { printf("%8lld normal_work_add\n", nsecs / 1000); }
+kprobe:io_req_task_work_add_remote /comm == @target/ { printf("%8lld remote_work_add\n", nsecs / 1000); }
+kprobe:io_req_task_submit /comm == @target/ { printf("%8lld task_submit\n", nsecs / 1000); }
+kprobe:io_req_task_complete /comm == @target/ { printf("%8lld task_complete\n", nsecs / 1000); }
+kprobe:io_run_local_work_locked /comm == @target/ { printf("%8lld run_local_locked min=%d\n", nsecs / 1000, arg1); }
+kprobe:io_run_local_work /comm == @target/ { printf("%8lld run_local min=%d\n", nsecs / 1000, arg1); }
+kretprobe:io_run_local_work /comm == @target/ { printf("%8lld run_local_ret=%d\n", nsecs / 1000, retval); }
+kprobe:__io_run_local_work /comm == @target/ { printf("%8lld __run_local\n", nsecs / 1000); }
+kprobe:io_cqring_wait /comm == @target/ { printf("%8lld cqring_wait min=%d\n", nsecs / 1000, arg1); }
+kretprobe:io_cqring_wait /comm == @target/ { printf("%8lld cqring_wait_ret=%d\n", nsecs / 1000, retval); }
+kprobe:io_fill_cqe_aux /comm == @target/ { printf("%8lld fill_cqe_aux\n", nsecs / 1000); }
+kretprobe:io_fill_cqe_aux /comm == @target/ { printf("%8lld fill_cqe_aux_ret=%d\n", nsecs / 1000, retval); }
+kprobe:io_req_post_cqe /comm == @target/ { printf("%8lld post_cqe\n", nsecs / 1000); }
+kretprobe:io_req_post_cqe /comm == @target/ { printf("%8lld post_cqe_ret=%d\n", nsecs / 1000, retval); }
+kprobe:io_queue_async /comm == @target/ { printf("%8lld queue_async\n", nsecs / 1000); }
+kprobe:io_queue_deferred /comm == @target/ { printf("%8lld queue_deferred\n", nsecs / 1000); }
+kprobe:__io_submit_flush_completions /comm == @target/ { printf("%8lld flush_completions\n", nsecs / 1000); }

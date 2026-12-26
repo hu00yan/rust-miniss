@@ -176,19 +176,23 @@ impl UringFeature {
         }
     }
 
-    /// The `auto` default: only COOP_TASKRUN defaults on (2026-07-12
-    /// decision row), everything else defaults off. Defaults MUST NOT
-    /// change here — the knobs add freedom, not new defaults.
+    /// The `auto` default: the `DEFER_TASKRUN` + `SINGLE_ISSUER` pairing is
+    /// on (promoted 2026-12-25 from the same-host VM interleaved A/B:
+    /// +12.7% throughput and lower p50, every paired round ahead of every
+    /// default round — docs/DECISION_LOG.md 2026-12-25), and everything else
+    /// defaults off: `COOP_TASKRUN` (the exclusive alternative taskrun mode),
+    /// the shard-local resource-registration features (multishot recv +
+    /// provided buffer ring, fixed files, fixed buffers), SQPOLL.
     ///
-    /// The shard-local resource-registration features (multishot recv +
-    /// provided buffer ring, fixed files, fixed buffers) are implemented and
-    /// **opt-in**: their `auto` default stays off until a same-host A/B shows
-    /// they only improve (no regression), per the owner's 2026-11-06
-    /// directive. Promoting one is a one-line change here plus the recorded
-    /// evidence — the auto-degradation path that keeps "auto never fails
-    /// setup" true is already in place.
+    /// Promoting another feature is a one-line change here plus the recorded
+    /// evidence; the auto-degradation ladder that keeps "auto never fails
+    /// setup" true is already in place (`UringBackend::new_with_features`
+    /// retries a plain ring when only auto-requested taskrun flags failed).
     pub fn default_on(self) -> bool {
-        matches!(self, UringFeature::CoopTaskrun)
+        matches!(
+            self,
+            UringFeature::DeferTaskrun | UringFeature::SingleIssuer
+        )
     }
 
     /// Slot into the resolver's seven-wide effective-flag array.
@@ -680,12 +684,14 @@ pub fn legacy_buf_ring_from_env() -> bool {
 ///    predates fails loudly. An unreadable release probe skips the gate —
 ///    the kernel's own setup call becomes the arbiter and its error
 ///    propagates (also loud). `auto` never gates.
-/// 2. `auto` expansion to the documented defaults (COOP_TASKRUN on,
-///    everything else off).
+/// 2. `auto` expansion to the documented defaults (DEFER_TASKRUN +
+///    SINGLE_ISSUER on, everything else off).
 /// 3. One pass over [`CONSTRAINT_TABLE`] in declaration order: explicit
 ///    `on` + explicit `on` across a rejected pair is a conflict error;
-///    an `auto` side yields to an explicit side and the drop is recorded;
-///    `auto` is promoted across a hard prerequisite.
+///    an `auto` side yields to an explicit side and the drop is recorded
+///    (for a hard prerequisite too: an auto-enabled dependant yields to an
+///    explicit `off` on what it requires); `auto` is promoted across a hard
+///    prerequisite.
 /// 4. Non-constraint notes: SINGLE_ISSUER under SQPOLL is recorded as
 ///    redundant (the kernel enforces nothing there).
 /// 5. The multishot pair: `MULTISHOT_RECV` resolved on promotes the
@@ -773,6 +779,7 @@ pub fn resolve_uring_flags(request: &FeatureRequest) -> Result<ResolvedFlags, Fe
                 if !effective[a_slot] || effective[b_slot] {
                     continue;
                 }
+                let a_knob = requested_feature_knob(&knobs, rule.a);
                 let b_knob = requested_feature_knob(&knobs, rule.b);
                 if b_knob == FeatureKnob::Auto {
                     effective[b_slot] = true;
@@ -781,6 +788,20 @@ pub fn resolve_uring_flags(request: &FeatureRequest) -> Result<ResolvedFlags, Fe
                         feature: rule.b,
                         to: true,
                         action: ResolutionAction::Promoted,
+                        detail: rule.constraint.to_string(),
+                    });
+                } else if a_knob == FeatureKnob::Auto {
+                    // The dependant is the auto default and the user
+                    // explicitly refused its prerequisite: the auto default
+                    // yields, exactly as an auto side yields across an
+                    // exclusive pair, so an explicit `off` is honoured instead
+                    // of failing startup on a default the user never asked for.
+                    effective[a_slot] = false;
+                    drop_default_record(&mut resolutions, rule.a);
+                    resolutions.push(Resolution {
+                        feature: rule.a,
+                        to: false,
+                        action: ResolutionAction::Dropped,
                         detail: rule.constraint.to_string(),
                     });
                 } else {
@@ -1077,12 +1098,13 @@ mod tests {
     #[test]
     fn tri_state_matrix_is_systematic_3n() {
         // The full 3^7 = 2187 tri-state matrix. The oracle mirrors the
-        // documented semantics: auto expands to the defaults (COOP on, every
-        // other knob — including the opt-in resource-registration features —
-        // off); a kernel-rejected pair with both sides explicit is
-        // an error; the auto side of a violated pair yields (recorded);
-        // DEFER promotes SINGLE_ISSUER unless SINGLE_ISSUER is explicitly
-        // off; explicit multishot promotes the buffer ring. The release
+        // documented semantics: auto expands to the defaults (DEFER_TASKRUN
+        // + SINGLE_ISSUER on, every other knob — COOP_TASKRUN and the opt-in
+        // resource-registration features — off); a kernel-rejected pair with
+        // both sides explicit is an error; the auto side of a violated pair
+        // yields (recorded); DEFER promotes SINGLE_ISSUER from auto, and an
+        // explicit SINGLE_ISSUER=off drops an auto DEFER; explicit multishot
+        // promotes the buffer ring. The release
         // probe is None here, so version gates are out of scope for this
         // sweep (covered by the targeted gate tests below).
         for code in 0u32..2187 {
@@ -1097,7 +1119,7 @@ mod tests {
                 legacy_buf_ring: false,
                 kernel_release: None,
             };
-            let defaults = [true, false, false, false, false, false, false];
+            let defaults = [false, true, true, false, false, false, false];
             let knobs = [
                 request.coop_taskrun,
                 request.defer_taskrun,
@@ -1132,6 +1154,8 @@ mod tests {
             if verdict.is_none() && eff[1] && !eff[2] {
                 if knobs[2] == FeatureKnob::Auto {
                     eff[2] = true;
+                } else if knobs[1] == FeatureKnob::Auto {
+                    eff[1] = false;
                 } else {
                     verdict = Some([UringFeature::DeferTaskrun, UringFeature::SingleIssuer]);
                 }
@@ -1188,25 +1212,27 @@ mod tests {
 
     #[test]
     fn auto_yields_to_explicit_across_conflicts_and_records_it() {
-        // The owner-mandated shapes: COOP=auto + DEFER=on drops COOP with
-        // the resolution recorded; COOP=on + DEFER=on is a conflict error.
+        // An auto side yields to an explicit side across an exclusive pair:
+        // DEFER_TASKRUN is the auto default, so explicit COOP_TASKRUN=on
+        // drops DEFER with the resolution recorded; SINGLE_ISSUER keeps its
+        // own auto default. Explicit COOP + explicit DEFER is a conflict.
         let dropped = resolve_uring_flags(&FeatureRequest {
-            coop_taskrun: FeatureKnob::Auto,
-            defer_taskrun: FeatureKnob::On,
+            coop_taskrun: FeatureKnob::On,
+            defer_taskrun: FeatureKnob::Auto,
             ..all_auto()
         })
-        .expect("auto COOP yields to explicit DEFER");
-        assert!(!dropped.coop_taskrun);
-        assert!(dropped.defer_taskrun);
+        .expect("auto DEFER yields to explicit COOP");
+        assert!(dropped.coop_taskrun);
+        assert!(!dropped.defer_taskrun);
         assert!(
             dropped.single_issuer,
-            "DEFER promotes SINGLE_ISSUER from auto"
+            "SINGLE_ISSUER keeps its own auto default"
         );
         let drop_record = dropped
             .resolutions
             .iter()
-            .find(|resolution| resolution.feature == UringFeature::CoopTaskrun)
-            .expect("COOP drop is recorded");
+            .find(|resolution| resolution.feature == UringFeature::DeferTaskrun)
+            .expect("DEFER drop is recorded");
         assert_eq!(drop_record.action, ResolutionAction::Dropped);
         assert!(drop_record.detail.contains("alternative taskrun modes"));
         assert!(
@@ -1215,16 +1241,10 @@ mod tests {
                 .iter()
                 .any(
                     |resolution| resolution.action == ResolutionAction::Defaulted
-                        && resolution.feature == UringFeature::CoopTaskrun
+                        && resolution.feature == UringFeature::DeferTaskrun
                 ),
             "the drop replaces the default record"
         );
-        let promotion = dropped
-            .resolutions
-            .iter()
-            .find(|resolution| resolution.feature == UringFeature::SingleIssuer)
-            .expect("SINGLE_ISSUER promotion is recorded");
-        assert_eq!(promotion.action, ResolutionAction::Promoted);
 
         let conflict = resolve_uring_flags(&FeatureRequest {
             coop_taskrun: FeatureKnob::On,
@@ -1236,29 +1256,57 @@ mod tests {
             conflict_pair(&conflict),
             Some([UringFeature::DeferTaskrun, UringFeature::CoopTaskrun])
         );
+
+        // The same yield on the prerequisite axis: the auto-enabled
+        // DEFER_TASKRUN depends on SINGLE_ISSUER, so an explicit
+        // SINGLE_ISSUER=off drops the auto default instead of failing
+        // startup; explicit DEFER=on + explicit SINGLE_ISSUER=off stays the
+        // loud conflict pinned by `conflict_error_names_flags_constraint_and_versions`.
+        let prerequisite_dropped = resolve_uring_flags(&FeatureRequest {
+            defer_taskrun: FeatureKnob::Auto,
+            single_issuer: FeatureKnob::Off,
+            ..all_auto()
+        })
+        .expect("auto DEFER yields to explicit SINGLE_ISSUER=off");
+        assert!(!prerequisite_dropped.defer_taskrun);
+        assert!(!prerequisite_dropped.single_issuer);
+        assert!(prerequisite_dropped
+            .resolutions
+            .iter()
+            .any(
+                |resolution| resolution.feature == UringFeature::DeferTaskrun
+                    && resolution.action == ResolutionAction::Dropped
+            ));
     }
 
     #[test]
-    fn sqpoll_with_default_coop_resolves_instead_of_silently_degrading() {
+    fn sqpoll_with_default_defer_resolves_instead_of_silently_degrading() {
         // The pre-knob path sent COOP+SQPOLL, hit the kernel's -EINVAL and
-        // silently degraded to a plain ring. The resolver drops auto COOP
-        // before construction so SQPOLL actually engages.
+        // silently degraded to a plain ring. The resolver drops the auto
+        // DEFER_TASKRUN default before construction so SQPOLL actually
+        // engages; DEFER's prerequisite SINGLE_ISSUER is a verified
+        // non-constraint with SQPOLL, so it stays on.
         let resolved = resolve_uring_flags(&FeatureRequest {
-            coop_taskrun: FeatureKnob::Auto,
+            defer_taskrun: FeatureKnob::Auto,
             sqpoll: FeatureKnob::On,
             ..all_auto()
         })
-        .expect("auto COOP yields to explicit SQPOLL");
-        assert!(!resolved.coop_taskrun);
+        .expect("auto DEFER yields to explicit SQPOLL");
+        assert!(!resolved.defer_taskrun);
         assert!(resolved.sqpoll);
-        assert!(resolved
+        assert!(!resolved.coop_taskrun);
+        let drop_record = resolved
             .resolutions
             .iter()
-            .any(|resolution| resolution.feature == UringFeature::CoopTaskrun
-                && resolution.action == ResolutionAction::Dropped
-                && resolution
-                    .detail
-                    .contains("cannot be combined with IORING_SETUP_COOP_TASKRUN")));
+            .find(|resolution| resolution.feature == UringFeature::DeferTaskrun)
+            .expect("the auto DEFER drop is recorded");
+        assert_eq!(drop_record.action, ResolutionAction::Dropped);
+        assert!(
+            drop_record
+                .detail
+                .contains("cannot be combined with IORING_SETUP_DEFER_TASKRUN"),
+            "{drop_record:?}"
+        );
     }
 
     #[test]
@@ -1528,18 +1576,20 @@ mod tests {
     }
 
     #[test]
-    fn auto_defaults_are_coop_only_until_an_ab_promotes_the_rest() {
-        // No knobs set: COOP_TASKRUN (2026-07-12) auto -> on; every other
-        // knob — including the implemented-but-opt-in resource-registration
-        // features (multishot recv + provided buffer ring, fixed files,
-        // fixed buffers) — auto -> off until a same-host A/B proves they only
-        // improve (owner directive 2026-11-06). Every auto default is
-        // recorded, and the default set carries no pair promotion.
+    fn auto_defaults_promote_the_defer_taskrun_pair() {
+        // No knobs set: the DEFER_TASKRUN + SINGLE_ISSUER pairing is auto ->
+        // on (promoted 2026-12-25 from the same-host VM interleaved A/B:
+        // +12.7% throughput, lower p50, every paired round ahead); every
+        // other knob — COOP_TASKRUN (the exclusive alternative), SQPOLL, and
+        // the opt-in resource-registration features (multishot recv + buffer
+        // ring, fixed files, fixed buffers) — auto -> off. Every auto default
+        // is recorded, and the default set carries no pair promotion (both
+        // members default on independently).
         let resolved =
             resolve_uring_flags(&FeatureRequest::all_auto(false)).expect("defaults never conflict");
-        assert!(resolved.coop_taskrun);
-        assert!(!resolved.defer_taskrun);
-        assert!(!resolved.single_issuer);
+        assert!(!resolved.coop_taskrun);
+        assert!(resolved.defer_taskrun);
+        assert!(resolved.single_issuer);
         assert!(!resolved.sqpoll);
         assert!(!resolved.multishot_recv);
         assert!(!resolved.buf_ring);

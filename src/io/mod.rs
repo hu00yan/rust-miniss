@@ -1880,6 +1880,47 @@ impl From<IoError> for std::io::Error {
 #[cfg(any(io_backend = "epoll", all(unix, not(target_os = "linux"))))]
 pub mod mio_poll;
 
+/// Per-shard io-backend counters for the completion mechanisms added on this
+/// branch (AGENTS.md MUST #3, MUST #6): shard-local thread-local `Cell`s,
+/// written only on the owning shard and folded into `CoreMetricsSnapshot` at
+/// the existing publication boundary. No shared state, locks, atomics, or
+/// cross-core traffic.
+pub(crate) mod stats {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct IoShardStats {
+        /// `Op::KernelTimeout` deadlines that expired and delivered their
+        /// `ETIME` completion on this shard (epoll deadline queue and io_uring
+        /// `IORING_OP_TIMEOUT` CQEs alike).
+        pub(crate) kernel_timeouts_fired: u64,
+    }
+
+    thread_local! {
+        static SHARD_IO_STATS: Cell<IoShardStats> = const {
+            Cell::new(IoShardStats {
+                kernel_timeouts_fired: 0,
+            })
+        };
+    }
+
+    /// Records one expired kernel timeout. Owner shard thread only.
+    pub(crate) fn record_kernel_timeout_fired() {
+        SHARD_IO_STATS.with(|cell| {
+            let mut stats = cell.get();
+            stats.kernel_timeouts_fired = stats.kernel_timeouts_fired.saturating_add(1);
+            cell.set(stats);
+        });
+    }
+
+    /// Control-plane read for the shard's `CollectMetrics` handler (worker
+    /// threads only; each runtime's workers are fresh, so counters never leak
+    /// across runtimes).
+    pub(crate) fn snapshot() -> IoShardStats {
+        SHARD_IO_STATS.with(|cell| cell.get())
+    }
+}
+
 #[cfg(all(target_os = "linux", io_backend = "io_uring"))]
 pub mod uring;
 

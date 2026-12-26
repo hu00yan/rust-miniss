@@ -562,9 +562,7 @@ pub fn grpc_http2_builder(
     configured_grpc_builder(MinissHyperExecutor::new(runtime))
 }
 
-fn configured_grpc_builder(
-    executor: MinissHyperExecutor,
-) -> hyper::server::conn::http2::Builder<MinissHyperExecutor> {
+pub(crate) fn configured_grpc_builder<E>(executor: E) -> hyper::server::conn::http2::Builder<E> {
     let mut builder = hyper::server::conn::http2::Builder::new(executor);
     builder.timer(MinissHyperTimer);
     builder.max_concurrent_streams(256);
@@ -1564,7 +1562,10 @@ impl Drop for DoneGuard {
 /// so the watch closes exactly when all server tasks have exited. Waiting for close —
 /// instead of counting worker signals — also stays correct when the wait runs
 /// more than once or starts after the workers already exited.
-pub(crate) fn drain_started_cores(done_rx: &tokio::sync::watch::Receiver<()>, timeout: Duration) -> bool {
+pub(crate) fn drain_started_cores(
+    done_rx: &tokio::sync::watch::Receiver<()>,
+    timeout: Duration,
+) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         // `Err(Closed)` is permanent: all senders dropped = all workers exited.

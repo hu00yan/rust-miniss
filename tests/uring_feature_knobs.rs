@@ -48,9 +48,10 @@ fn env_knob_matrix_legacy_mapping_and_backend_inertness() {
     clear_knob_env();
 
     // No knobs set: every knob is auto, the legacy buffer-ring switch is
-    // off. COOP_TASKRUN auto -> on; every other knob — including the
-    // implemented-but-opt-in resource-registration features — auto -> off
-    // (promotion needs a same-host A/B, owner directive 2026-11-06).
+    // off. DEFER_TASKRUN + SINGLE_ISSUER are the auto defaults (promoted
+    // 2026-12-25 from the same-host A/B); COOP_TASKRUN and every other knob —
+    // including the implemented-but-opt-in resource-registration features —
+    // auto -> off.
     let request = FeatureRequest::from_env();
     assert_eq!(request.coop_taskrun, FeatureKnob::Auto);
     assert_eq!(request.defer_taskrun, FeatureKnob::Auto);
@@ -61,9 +62,9 @@ fn env_knob_matrix_legacy_mapping_and_backend_inertness() {
     assert_eq!(request.fixed_buffers, FeatureKnob::Auto);
     assert!(!request.legacy_buf_ring);
     let resolved = resolve_uring_flags(&request).expect("defaults never conflict");
-    assert!(resolved.coop_taskrun);
-    assert!(!resolved.defer_taskrun);
-    assert!(!resolved.single_issuer);
+    assert!(!resolved.coop_taskrun);
+    assert!(resolved.defer_taskrun);
+    assert!(resolved.single_issuer);
     assert!(!resolved.sqpoll);
     assert!(!resolved.multishot_recv);
     assert!(!resolved.buf_ring);

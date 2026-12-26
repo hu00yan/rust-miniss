@@ -256,12 +256,13 @@ fn aggregation_is_the_arithmetic_fold_of_every_shard() {
 
     // And every exported series merges exactly as its descriptor promises.
     // The fold loop below is generic over `series_descriptors()`; pin the
-    // coverage so the 5 QUIC bridge series (33 runtime series + 5 QUIC)
-    // cannot silently drop out of it again.
+    // coverage so the 5 QUIC bridge series, the 3 HTTP-server series and the
+    // kernel-timeout series (33 runtime series + 5 QUIC + 4 HTTP/io) cannot
+    // silently drop out of it again.
     assert_eq!(
         series_descriptors().len(),
-        38,
-        "the fold invariant must cover every exported series, QUIC included"
+        42,
+        "the fold invariant must cover every exported series, QUIC/HTTP/io included"
     );
     for descriptor in series_descriptors() {
         let exported = parsed
@@ -819,4 +820,173 @@ fn concurrent_scrapes_during_worker_activity_stay_consistent() {
         view.value("miniss_tasks_spawned_total", Some(1)),
         Some(TASKS_PER_SHARD as u64)
     );
+}
+
+/// Pin for the per-shard HTTP-server and io-backend counters that ride the
+/// existing SPMR publication slot (`crate::http::stats`, `crate::io::stats`):
+/// an `HttpServer` connection is counted on the shard that accepted it
+/// (accepted, drained, active back to 0 after the graceful drain), and on
+/// Linux a `kernel_timeout` expiry is counted on the shard whose backend
+/// delivered it. The scrape comes after a probe task per shard, so the turns
+/// that produced the traffic have provably reached their publication
+/// boundaries (the same happens-before the other tests in this file use) —
+/// no sleeps and no rate-limit luck.
+#[test]
+fn http_server_and_kernel_timeout_counters_reach_the_metrics_slot() {
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use rust_miniss::HttpServer;
+    use std::cell::Cell;
+    use std::convert::Infallible;
+    use std::io::{Read as _, Write as _};
+    use std::rc::Rc;
+
+    let _test_lock = runtime_test_lock();
+    init_tracing();
+    let _publish_min = set_publish_min_ms("0");
+
+    let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
+
+    #[cfg(target_os = "linux")]
+    {
+        // One kernel timeout expiry on shard 0 (a local `Runtime::new()` would
+        // count on the test thread; the counter is per worker shard).
+        let (kt_tx, kt_rx) = mpsc::channel();
+        runtime
+            .start_on(0, move || async move {
+                let err = rust_miniss::fs::kernel_timeout(Duration::from_millis(10))
+                    .await
+                    .expect_err("kernel timeout expires with ETIME");
+                assert_eq!(err.raw_os_error(), Some(libc::ETIME));
+                kt_tx.send(()).unwrap();
+            })
+            .unwrap();
+        kt_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("kernel timeout task did not complete");
+    }
+
+    let server = HttpServer::new(runtime.clone(), "127.0.0.1:0".parse().unwrap())
+        .drain_timeout(Duration::from_secs(5))
+        .serve(|| {
+            let hits = Rc::new(Cell::new(0u64));
+            service_fn(move |_req: Request<Incoming>| {
+                let hits = hits.clone();
+                async move {
+                    hits.set(hits.get() + 1);
+                    Ok::<_, Infallible>(Response::new(Full::new(bytes::Bytes::from_static(b"ok"))))
+                }
+            })
+        })
+        .expect("HttpServer::serve");
+    let addr = server.local_addr();
+
+    // Keep-alive client: read the response, then the server's graceful
+    // shutdown closes this idle connection and counts it as drained.
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .expect("connect to HttpServer");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: keep-alive\r\n\r\n")
+        .expect("write request");
+    let mut buf = [0u8; 256];
+    let mut total = Vec::new();
+    while !total.windows(2).any(|window| window == b"ok") {
+        let n = stream.read(&mut buf).expect("read response");
+        assert!(n > 0, "connection closed before the response arrived");
+        total.extend_from_slice(&buf[..n]);
+    }
+    let shutdown = std::thread::spawn(move || server.shutdown_with_timeout(Duration::from_secs(5)));
+    // The server's graceful shutdown closes the idle keep-alive connection.
+    let n = stream.read(&mut buf).expect("read EOF");
+    assert_eq!(
+        n, 0,
+        "graceful shutdown must close the idle keep-alive connection"
+    );
+    assert!(
+        shutdown.join().expect("shutdown thread"),
+        "the connection must finish inside the drain window"
+    );
+
+    // Turn-boundary proof: a probe task per shard enqueued after the drain;
+    // observing its receipt means every earlier turn (including the
+    // connection task's drop) published its counters.
+    let (probe_tx, probe_rx) = mpsc::channel();
+    for core_id in 0..2 {
+        let probe_tx = probe_tx.clone();
+        runtime
+            .start_on(core_id, move || async move {
+                probe_tx.send(()).unwrap();
+            })
+            .unwrap();
+    }
+    drop(probe_tx);
+    for _ in 0..2 {
+        probe_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("turn-boundary probe did not run");
+    }
+
+    let view = runtime.metrics_view().unwrap();
+    let accepted: u64 = view
+        .runtime
+        .cores
+        .iter()
+        .map(|shard| shard.http_connections_accepted)
+        .sum();
+    let drained_count: u64 = view
+        .runtime
+        .cores
+        .iter()
+        .map(|shard| shard.http_connections_drained)
+        .sum();
+    let active: u64 = view
+        .runtime
+        .cores
+        .iter()
+        .map(|shard| shard.http_connections_active as u64)
+        .sum();
+    assert_eq!(accepted, 1, "exactly one connection was accepted");
+    assert_eq!(drained_count, 1, "the connection drained gracefully");
+    assert_eq!(active, 0, "no connection task is still alive after drain");
+    assert_eq!(
+        view.value("miniss_http_connections_accepted_total", None),
+        Some(1),
+        "the accepted counter is exposed as a runtime-wide series"
+    );
+    assert_eq!(
+        view.value("miniss_http_connections_drained_total", None),
+        Some(1),
+        "the drained counter is exposed as a runtime-wide series"
+    );
+    assert_eq!(
+        view.value("miniss_http_connections_active", None),
+        Some(0),
+        "the active gauge is back to zero after drain"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let fired: u64 = view
+            .runtime
+            .cores
+            .iter()
+            .map(|shard| shard.io_kernel_timeouts_fired)
+            .sum();
+        assert_eq!(fired, 1, "one kernel timeout expiry was counted on shard 0");
+        assert_eq!(
+            view.value("miniss_io_kernel_timeouts_fired_total", None),
+            Some(1),
+            "the kernel timeout counter is exposed as a runtime-wide series"
+        );
+    }
+
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .unwrap();
+    runtime.join().unwrap();
 }

@@ -112,6 +112,91 @@ where
     }
 }
 
+/// A server-side TLS stream over any asynchronous transport `S`.
+///
+/// The accepting twin of [`TlsStream`]: a server completes the client's
+/// handshake with its [`rustls::ServerConfig`] and then reads and writes
+/// plaintext through the same `futures::io` traits. Used by
+/// [`crate::HttpServer::tls`] (crate feature `tls`).
+///
+/// Semantics mapping:
+///
+/// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+/// |---|---|---|---|
+/// | `TlsAcceptor::accept` assembles one TLS session over the socket | `TlsServerStream::accept_with_config` runs the handshake on the shard, then `AsyncRead`/`AsyncWrite` carry plaintext | the handshake future is async like the client leg; `HttpServer::tls` bounds it | `test_net::integration_http::hyper_compat::http_server_tls_serves_and_drains_inflight_requests` |
+///
+/// Architecture audit: shard-local stream wrapper only (no shared state,
+/// locks, atomics, runtime creation, blocking calls, or cross-core traffic).
+pub struct TlsServerStream<S = AsyncTcpStream> {
+    inner: Compat<tokio_rustls::server::TlsStream<Compat<S>>>,
+}
+
+impl<S> TlsServerStream<S>
+where
+    S: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin,
+{
+    /// Performs the server side of a TLS handshake over `stream` with `config`.
+    pub async fn accept_with_config(
+        stream: S,
+        config: Arc<rustls::ServerConfig>,
+    ) -> io::Result<Self> {
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let compat_stream = stream.compat();
+        let tls_stream = acceptor
+            .accept(compat_stream)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            inner: tls_stream.compat(),
+        })
+    }
+
+    /// Returns a reference to the inner transport stream and TLS session.
+    pub fn get_ref(&self) -> (&S, &rustls::ServerConnection) {
+        let (compat_s, session) = self.inner.get_ref().get_ref();
+        (compat_s.get_ref(), session)
+    }
+
+    /// Consumes the `TlsServerStream`, returning the inner transport stream.
+    pub fn into_inner(self) -> S {
+        self.inner.into_inner().into_inner().0.into_inner()
+    }
+}
+
+impl<S> futures::io::AsyncRead for TlsServerStream<S>
+where
+    S: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S> futures::io::AsyncWrite for TlsServerStream<S>
+where
+    S: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
+
 #[doc(hidden)]
 pub fn default_client_config(
     root_store: rustls::RootCertStore,

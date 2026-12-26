@@ -21,12 +21,22 @@ Opcodes (via `FileTarget` in `src/io/uring.rs`): `READ`, `WRITE`, `SEND`,
 ring), `RECVMSG`, `SENDMSG`, `ACCEPT_MULTISHOT` (flag on `ACCEPT`), `ACCEPT`,
 `SEND_ZC`, `READ_FIXED`, `WRITE_FIXED`, `NOP`, `ASYNC_CANCEL` (internal).
 
-Setup/resources (three-state knobs in `src/io/uring_features.rs`, defaults
-unchanged unless same-host A/B evidence promotes them per owner directive):
-`COOP_TASKRUN` (auto-on), `DEFER_TASKRUN`, `SINGLE_ISSUER`, `SQPOLL`,
-provided buffer ring, fixed files, fixed buffers. Probe-gated: multishot
-accept (5.19+), multishot recv (6.0+), send-zc (6.0+). Build floor: kernel
-6.12 selects io_uring, below falls back to epoll (`build.rs`).
+Setup/resources (three-state knobs in `src/io/uring_features.rs`):
+`DEFER_TASKRUN` + `SINGLE_ISSUER` are the `auto` defaults since 2026-12-25
+(promoted from the same-host VM interleaved A/B: +12.7% rps, p50 0.080 vs
+0.097 ms, every paired round ahead — `DECISION_LOG.md` 2026-12-25 row);
+`COOP_TASKRUN` (their exclusive alternative), `SQPOLL`, provided buffer
+ring, fixed files, fixed buffers stay `auto`-off and opt-in.
+`MULTISHOT_RECV` measured neutral (+0.3% rps) and stays opt-in. Probe-gated:
+multishot accept (5.19+), multishot recv (6.0+), send-zc (6.0+). Build floor:
+kernel 6.12 selects io_uring, below falls back to epoll (`build.rs`). An
+explicit `MINISS_URING_SINGLE_ISSUER=off` drops the auto `DEFER_TASKRUN`
+default (auto yields to explicit); an explicit on+off conflict still errors
+loudly. Under `DEFER_TASKRUN` the batch flush enters with GETEVENTS
+(`min_complete = 0`): deferred work (poll-cancel completions, multishot
+retries) runs at the flush boundary even when a busy shard never parks
+(finding 2026-12-25, fixed; pinned by
+`defer_taskrun_flush_runs_deferred_local_work_without_park`).
 
 Deliberately not revived: TCP queued `WriteVectored` (deleted 2026-10-17,
 zero callers; see `docs/DECISION_LOG.md`). The kernel `Timeout` opcode
@@ -56,15 +66,15 @@ that promise on both backends.
 | `IORING_OP_SOCKET` + `IORING_OP_BIND` + `IORING_OP_LISTEN` (staged) | `AsyncTcpListener::bind_async` / `bind_reuse_port_async` (one fd-less `Op::SocketBindListener`; descriptor born in the completion). `SOCK_NONBLOCK` forced at socket creation; sockopt configuration between the Socket and Bind stages mirrors `bind_tcp_listener` (same order, same buffer sizes). The three kernel stages share one slab slot: non-terminal CQEs push the next SQE under the same packed identity, the terminal CQE delivers exactly one completion; any mid-stage failure closes the half-built descriptor (no leak path). | io_uring three staged SQEs (`how`-style fields verified in io-uring 0.7.15: `Socket` takes domain/type/protocol with result = new fd; `Bind`/`Listen` are `UseFixed`); epoll thread pool `socket2` build mirroring `bind_tcp_listener`; macOS via mio too (socket/bind/listen are universal Unix) | `native_tcp_listener_bind_async_serves_echo` |
 | `IORING_OP_SPLICE` | `AsyncFile::splice_to(off_in, target, off_out, len, flags)` with `i64` offsets (`-1` = stream position / NULL offset). Dual-lease: primary lease for `fd_in`; backend dup's `fd_out` into a parallel extra-lease table under the same slot, both released together at the terminal CQE (ledger-counted both ways). | io_uring `IORING_OP_SPLICE` (fd_in fixed-file aware; fd_out names the dup'ed descriptor as plain `Fd`); epoll thread pool `splice(2)`; macOS `Unsupported`. Pin targets file->pipe: this kernel rejects file->file splice `EINVAL` and pipe ends require the NULL-offset form (measured VM probe). | `test_async_file_splice_to_copies_range` |
 | `IORING_OP_TEE` | `AsyncFile::tee_to(target, len, flags)` — same dual-lease shape as SPLICE (primary for `fd_in`, backend-dup'ed second for `fd_out`), no offsets (both ends are pipes), source NOT consumed. | io_uring `IORING_OP_TEE` (fd_in fixed-file aware); epoll thread pool `tee(2)`; macOS `Unsupported`. Pin is pipe->pipe: VM probe measured file->pipe `tee` as `EINVAL`, pipe->pipe tee leaves the source readable. | `test_async_file_tee_to_copies_without_consuming` |
-| `IORING_OP_WAITID` | `fs::wait_pidfd(pidfd, options)` returning owned `WaitIdInfo{signo, code, status, pid}` (pidfd wrapped as `AsyncFile`). | io_uring `IORING_OP_WAITID` with backend-owned boxed `siginfo_t` in the pending op; SQE `id` names the lease dup'ed pidfd number (never a fixed-file index — WAITID's id is not a file slot). epoll thread pool `waitid(P_PIDFD,...)`; macOS `Unsupported`. Pin first polls the pidfd readable because `AsyncFile::from_std` sets `O_NONBLOCK`, which `waitid` honours with `EAGAIN` before the child exits. | `test_async_file_wait_pidfd_reports_exit_status` |
-| `IORING_OP_FUTEX_WAIT` / `IORING_OP_FUTEX_WAKE` | `fs::futex_wait(addr, val, mask, futex_flags)` / `fs::futex_wake(...) -> io::Result<usize>` (caller-owned shared word, no fd, no lease; futex2 flags `FUTEX_SIZE_*`/`FUTEX_PRIVATE` exported). | io_uring futex2 ops (fd-less; `sqe.fd` carries futex_flags, mask in `addr3`). epoll bridges to v1 `FUTEX_WAIT_BITSET`/`WAKE_BITSET` on the thread pool (U32 only; other sizes `Unsupported`). Value mismatch errors immediately on both legs (epoll `EAGAIN`; io_uring precheck `EINVAL` — pin asserts error, not kind). | `test_async_file_futex_wait_wake_roundtrip` |
-| `IORING_OP_FUTEX_WAITV` | `fs::futex_waitv(&[FutexWaitVEntry]) -> io::Result<usize>` (caller-owned shared words; entries copied into backend-owned storage at submit). | io_uring vectored op with a boxed pending-op array named by the SQE `addr`; epoll transcodes to `libc::futex_waitv` and issues `SYS_futex_waitv` on the thread pool (no timeout operand). | `test_async_file_futex_waitv_reports_woken_index` |
+| `IORING_OP_WAITID` | `fs::wait_pidfd(pidfd, options)` returning owned `WaitIdInfo{signo, code, status, pid}` (pidfd wrapped as `AsyncFile`). | io_uring `IORING_OP_WAITID` with backend-owned boxed `siginfo_t` in the pending op; SQE `id` names the lease dup'ed pidfd number (never a fixed-file index — WAITID's id is not a file slot). epoll parking pool `waitid(P_PIDFD,...)`; macOS `Unsupported`. Pin first polls the pidfd readable because `AsyncFile::from_std` sets `O_NONBLOCK`, which `waitid` honours with `EAGAIN` before the child exits. | `test_async_file_wait_pidfd_reports_exit_status` |
+| `IORING_OP_FUTEX_WAIT` / `IORING_OP_FUTEX_WAKE` | `fs::futex_wait(addr, val, mask, futex_flags)` / `fs::futex_wake(...) -> io::Result<usize>` (caller-owned shared word, no fd, no lease; futex2 flags `FUTEX_SIZE_*`/`FUTEX_PRIVATE` exported). | io_uring futex2 ops (fd-less; `sqe.fd` carries futex_flags, mask in `addr3`). epoll bridges to v1 `FUTEX_WAIT_BITSET`/`WAKE_BITSET` on the parking pool (U32 only; other sizes `Unsupported`). Value mismatch errors immediately on both legs (epoll `EAGAIN`; io_uring precheck `EINVAL` — pin asserts error, not kind). | `test_async_file_futex_wait_wake_roundtrip` |
+| `IORING_OP_FUTEX_WAITV` | `fs::futex_waitv(&[FutexWaitVEntry]) -> io::Result<usize>` (caller-owned shared words; entries copied into backend-owned storage at submit). | io_uring vectored op with a boxed pending-op array named by the SQE `addr`; epoll transcodes to `libc::futex_waitv` and issues `SYS_futex_waitv` on the parking pool (no timeout operand). | `test_async_file_futex_waitv_reports_woken_index` |
 | `IORING_OP_FSETXATTR` / `IORING_OP_FGETXATTR` | `AsyncFile::set_xattr(name, value, flags)` / `get_xattr(name, buf_len) -> Vec<u8>` / `remove_xattr(name)` (fd rides the primary lease; `buf_len == 0` is the size probe returning a required-length vector). | io_uring fd-form ops with backend-owned name/value copies in the pending op (Get buffer boxed before SQE construction). No removexattr opcode exists on this kernel generation, so the ring backend refuses `RemoveXattr` at submit with `Unsupported`; epoll performs `fremovexattr` on the thread pool. macOS `Unsupported` for all three. | `test_async_file_xattr_roundtrip` |
 | `IORING_OP_SETXATTR` / `IORING_OP_GETXATTR` | `fs::set_xattr_at(path, name, value, flags)` / `fs::get_xattr_at(path, name, buf_len)` (path twins of the fd forms; follow symlinks like the syscalls; `buf_len == 0` size probe). | fd-less pending-op-owned path/name/value (boxed buffer for get before the SQE); same terminals `SetXattr`/`GetXattr` as the fd forms. epoll thread pool `setxattr`/`getxattr`; macOS `Unsupported`. | `test_async_file_path_xattr_round_trip` |
 | `IORING_OP_OPENAT2` | `AsyncFile::open_at2(path, OpenHow{flags, mode, resolve})` (public `RESOLVE_*` constants mirror the kernel bit names). | `OpenAt` twin with a backend-owned `how` copy in the pending op (boxed before the SQE on the ring; `libc::open_how` zeroed transcode on the epoll job). `O_NONBLOCK` force-added to `how.flags` like `open_at`. macOS `Unsupported`. | `test_async_file_open_at2_resolve_guards` |
 | `IORING_OP_PIPE` | `AsyncFile::pipe() -> (reader, writer)` (both ends nonblocking from birth). | `OpenAt` twin with a pending-op-owned two-fd array (boxed before the SQE on the ring; `pipe2` on the epoll thread-pool job). `O_NONBLOCK|O_CLOEXEC` forced. macOS `Unsupported`. | `test_async_file_pipe_round_trip` |
 | (none) | `AsyncFile::list_xattr(buf_len)` — raw NUL-separated name list; `0` is the size probe. | Same terminal shape as `GetXattr`; the ring refuses at submit (`Unsupported`, no listxattr opcode on this kernel generation), the epoll bridge runs real `flistxattr` on the thread pool. | `test_async_file_list_xattr_enumerates_names` |
-| `IORING_OP_TIMEOUT` | `fs::kernel_timeout(duration)` — kernel relative timeout resolving with the `ETIME` error (fd-less; boxed `Timespec` rides the pending op). | io_uring `IORING_OP_TIMEOUT` (no count; expiry is the error arm so callers match `raw_os_error() == ETIME`); epoll bridge sleeps on the file thread pool and reports the identical `ETIME` shape; macOS `Unsupported`. `LINK_TIMEOUT`/`TIMEOUT_REMOVE` get no public op: the timed-cancel promise is already the existing `cancel(token)` + `timer::timeout` contract on both backends (measured probe + pin), and the packed user_data `TIMEOUT_REMOVE` names is slab-internal (PollRemove precedent). | `test_async_file_kernel_timeout_fires_and_linked_read_cancels` |
+| `IORING_OP_TIMEOUT` | `fs::kernel_timeout(duration)` — kernel relative timeout resolving with the `ETIME` error (fd-less; boxed `Timespec` rides the pending op). | io_uring `IORING_OP_TIMEOUT` (no count; expiry is the error arm so callers match `raw_os_error() == ETIME`); epoll bridge records one shard-local deadline (no thread sleeps for the timeout; the shard's poll wait is shortened to the nearest deadline) and reports the identical `ETIME` shape; macOS `Unsupported`. `LINK_TIMEOUT`/`TIMEOUT_REMOVE` get no public op: the timed-cancel promise is already the existing `cancel(token)` + `timer::timeout` contract on both backends (measured probe + pin), and the packed user_data `TIMEOUT_REMOVE` names is slab-internal (PollRemove precedent). | `test_async_file_kernel_timeout_fires_and_linked_read_cancels` |
 | `IORING_OP_FIXED_FD_INSTALL` | `AsyncFile::install_fd(no_cloexec) -> OwnedFd` (fresh process descriptor from the registered slot; requires the opt-in fixed-file table **and** Linux 6.8+) | io_uring `IORING_OP_FIXED_FD_INSTALL`; epoll/macOS `Unsupported` (a plain `dup` off the shard thread is the documented substitute) | `test_async_file_install_fd_refuses_without_registered_table`, `fixed_fd_install_delivers_a_readable_fresh_descriptor` |
 
 `SHUT_RD` semantics differ by platform (measured in the VM): Linux keeps already-buffered bytes readable after `shutdown(SHUT_RD)` and EOF follows drain; macOS discards the buffer and the next read is EOF. The `shutdown_read` pin asserts only the portable contract (EOF after drain/discard, no hang past the bound); the buffered-bytes assertion is Linux-gated.
@@ -151,10 +161,12 @@ alone — 10 s interleaved runs are the bar).
 ## Performance plan (to surpass, with evidence discipline)
 
 1. Same-host, same-boot interleaved A/B only; no cross-machine claims.
-2. Candidates in order: promote opt-in defaults (`DEFER_TASKRUN` +
-   `SINGLE_ISSUER` pairing, multishot accept/recv, fixed files/buffers)
-   only where A/B shows no regression; large-response `SEND_ZC` branch is
-   already plumbed in the TCP write path.
+2. Promote opt-in defaults only where A/B shows no regression. Done
+   2026-12-25: `DEFER_TASKRUN` + `SINGLE_ISSUER` promoted (+12.7% rps,
+   p50 0.080 vs 0.097 ms); `MULTISHOT_RECV` neutral (+0.3% rps) stayed
+   opt-in; multishot accept, fixed files/buffers still to measure. The
+   large-response `SEND_ZC` branch is already plumbed in the TCP write
+   path.
 3. File-path wins first `WRITEV`/`STATX` (fewer syscalls per op) once P1
    lands; measure with the existing bench harness plus a file-op microbench
    in the VM before claiming anything.

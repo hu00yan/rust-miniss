@@ -383,3 +383,39 @@ frontend dominates. Measure before claiming: same command, same checkout,
 warm cache, `forge` vs `cargo`, and record both wall and CPU. If the numbers
 are within noise of the `cargo` 4.6 s edit loop, keep cargo — the 2026-12-13
 finding stands that this machine's “slow compile” is mostly cache state.
+
+## 2026-12-25: Forge installed and configured (measured, this host)
+
+[Forge](https://github.com/0xtlt/forge) v0.2.3 (prebuilt `aarch64-apple-darwin`
+backend for rustc 1.99.1/1.100.1/nightly-2026-11-13) is installed in `~/.forge`
+and wired into the login shell: `~/.zshrc` puts `~/.forge/bin` on `PATH` and
+wraps `forge` so it builds into `~/.forge/targets/<dir>` instead of this repo's
+`target/` (that one is an mbx-managed symlink, and Forge compiles with rustc
+1.99.1 while plain `cargo` here is 1.98.1 — sharing one target dir makes every
+switch recompile the world: measured 41 s for one such switch).
+
+```bash
+forge test --lib                 # same tests, Forge codegen + shared store
+forge test --test test_io
+forge clippy --all-targets -- -D warnings
+forge doctor                     # install check; needs the network-free store
+```
+
+Measured on this box, same checkout (wall / user CPU):
+
+| Loop | Forge | plain `cargo` (mbx shim) |
+|---|---|---|
+| edit `src/` → `test --lib` green (warm target) | 2.1-2.3 s / 1.6 s | 0.7-0.9 s / 0.6 s |
+| **fresh** target dir → `test --lib --no-run` | **25.4 s** / 26.2 s | 37.8 s / 156 s |
+| after `FORGE_TURBO=true` (one-time rebuild 39.7 s) | 2.0-2.3 s | — |
+
+So on this machine Forge is not the faster *incremental* loop (mbx's crate cache
+already is), but it is 1.5× faster on a fresh/second target dir and it keeps a
+content-addressed store shared across checkouts. Rules unchanged from the
+2026-12-14 entry: gates and every performance claim stay on stock rustc
+(`just fast` / `just gate` / `bench-smoke`), and no `.cargo/config.toml` or
+`just` recipe for Forge is committed — another machine without `~/.forge` must
+not fail a recipe. Note that Forge compiles with rustc 1.99.1, which surfaced a
+real `deny(warnings)` failure the 1.98.1 host loop could not see
+(`unused_mut` at `src/http.rs:968`); that is a feature of the swap, not a
+nuisance: the newer stable is stricter.

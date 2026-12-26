@@ -28,6 +28,7 @@ just obs-ebpf io_uring_enter.bt 10   # 在 VM 内 sudo 跑指定脚本 10 秒（
 | `io_uring_enter.bt` | `io_uring_enter` 系统调用的延迟直方图 + 调用计数 | submit_and_wait/park 的真实内核等待时长（对照 P5 的 park 策略） |
 | `shard_wake_latency.bt` | `miniss-core-*` 线程的唤醒→上 CPU 延迟直方图 + 睡眠时长分布 | 通知/park/唤醒路径的真实行为（准入 ACK、timer 路由唤醒都走这里） |
 | `io_uring_opcode.bt` | 按 opcode 统计提交的 SQE（需内核 `io_uring:io_uring_submit_sqe` tracepoint） | I/O 操作分布；若 VM 内核未编入该 tracepoint，用 `just obs-ebpf` 的自检确认后跳过 |
+| `io_uring_completion_timeline.bt <comm>` | 单个线程的 io_uring 提交 / arm-poll / task-work（normal 与 DEFER_TASKRUN local work）/ CQE 投递时间线（微秒时间戳 + 返回值） | 完成投递到底走哪条内核路径、CQE 何时入队；定位 DEFER_TASKRUN × multishot recv 的"看似丢完成"（实际是测试侧 pop 丢弃，见 `docs/review/runtime-safety-findings.md` 2026-12-25 条） |
 
 ## 与 Rust 探针的分工
 

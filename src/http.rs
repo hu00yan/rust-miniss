@@ -3,11 +3,13 @@
 //! This module provides high-level HTTP abstractions built on top of the async TCP functionality.
 //! It supports basic HTTP/1.1 request parsing and response generation.
 
-use crate::grpc::{assert_not_on_worker_shard, drain_started_cores, DoneGuard, DEFAULT_DRAIN_TIMEOUT};
+use crate::grpc::{
+    assert_not_on_worker_shard, drain_started_cores, DoneGuard, DEFAULT_DRAIN_TIMEOUT,
+};
 use crate::hyper_rt::MinissHyperTimer;
 use crate::multicore::MultiCoreRuntime;
 use crate::net::AsyncTcpStream;
-use futures::io::AsyncWrite;
+use futures::io::{AsyncRead, AsyncWrite};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::Service as HyperService;
@@ -752,7 +754,7 @@ impl HttpServerHandle {
     ///
     /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
     /// | --- | --- | --- | --- |
-    /// | Graceful server shutdown | Stop accepting, `http1::Connection::graceful_shutdown()` on each connection, bounded connection grace, completion watch closes after every task drops | Blocking control-plane wait bounded by `timeout`; workers keep polling meanwhile | `test_net::integration_http::http_server_serves_and_drains_inflight_requests` |
+    /// | Graceful server shutdown | Stop accepting, `http1::Connection::graceful_shutdown()` on each connection, bounded connection grace, completion watch closes after every task drops | Blocking control-plane wait bounded by `timeout`; workers keep polling meanwhile | `test_net::integration_http::hyper_compat::http_server_serves_and_drains_inflight_requests` |
     pub fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
         assert_not_on_worker_shard("HttpServerHandle::shutdown_with_timeout");
         self.shutdown();
@@ -768,7 +770,7 @@ impl HttpServerHandle {
     ///
     /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
     /// | --- | --- | --- | --- |
-    /// | Server completion | Watch closes only after all server futures dropped | Waker-driven; no blocking wait | `test_net::integration_http::http_server_serves_and_drains_inflight_requests` (completion via `shutdown_with_timeout`; mechanism pinned by `hyper_rt::tests::scoped_child_holds_completion_until_cancelled`) |
+    /// | Server completion | Watch closes only after all server futures dropped | Waker-driven; no blocking wait | `test_net::integration_http::hyper_compat::http_server_serves_and_drains_inflight_requests` (completion via `shutdown_with_timeout`; mechanism pinned by `hyper_rt::tests::scoped_child_holds_completion_until_cancelled`) |
     pub async fn wait_stopped(&self) {
         let mut done = self.done_rx.clone();
         while done.changed().await.is_ok() {}
@@ -781,7 +783,348 @@ impl Drop for HttpServerHandle {
     }
 }
 
-/// High-level builder for a thread-per-core HTTP/1.1 server on Hyper 1.x.
+/// Per-shard HTTP server counters (AGENTS.md MUST #3, MUST #6): shard-local
+/// thread-locals written by the accept loop / connection tasks running on the
+/// shard and folded into `CoreMetricsSnapshot` at the existing publication
+/// boundary. No shared state, locks, atomics, or cross-core traffic.
+pub(crate) mod stats {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct HttpShardStats {
+        /// Connection tasks started on this shard's listener(s).
+        pub(crate) connections_accepted: u64,
+        /// Connections whose graceful shutdown completed inside the drain
+        /// window (they drained rather than being cut off).
+        pub(crate) connections_drained: u64,
+        /// Gauge: connection tasks currently alive on this shard.
+        pub(crate) connections_active: usize,
+    }
+
+    thread_local! {
+        static SHARD_HTTP_STATS: Cell<HttpShardStats> = const {
+            Cell::new(HttpShardStats {
+                connections_accepted: 0,
+                connections_drained: 0,
+                connections_active: 0,
+            })
+        };
+    }
+
+    fn update(change: impl FnOnce(&mut HttpShardStats)) {
+        SHARD_HTTP_STATS.with(|cell| {
+            let mut stats = cell.get();
+            change(&mut stats);
+            cell.set(stats);
+        });
+    }
+
+    /// Records one connection task start (accepted + active). Owner shard only.
+    pub(crate) fn connection_started() {
+        update(|stats| {
+            stats.connections_accepted = stats.connections_accepted.saturating_add(1);
+            stats.connections_active = stats.connections_active.saturating_add(1);
+        });
+    }
+
+    /// Records one graceful drain completion. Owner shard only.
+    pub(crate) fn connection_drained() {
+        update(|stats| {
+            stats.connections_drained = stats.connections_drained.saturating_add(1);
+        });
+    }
+
+    /// Records one connection task end (active back down). Owner shard only.
+    pub(crate) fn connection_finished() {
+        update(|stats| {
+            stats.connections_active = stats.connections_active.saturating_sub(1);
+        });
+    }
+
+    /// Counts one connection task for its whole lifetime (executor task →
+    /// drop): creation records accepted + active, drop records finished.
+    pub(crate) struct ConnectionGuard;
+
+    impl ConnectionGuard {
+        pub(crate) fn new() -> Self {
+            connection_started();
+            ConnectionGuard
+        }
+    }
+
+    impl Drop for ConnectionGuard {
+        fn drop(&mut self) {
+            connection_finished();
+        }
+    }
+
+    /// Control-plane read for the shard's `CollectMetrics` handler (worker
+    /// threads only; each runtime's workers are fresh, so counters never leak
+    /// across runtimes).
+    pub(crate) fn snapshot() -> HttpShardStats {
+        SHARD_HTTP_STATS.with(|cell| cell.get())
+    }
+}
+
+/// Bound on the server-side TLS handshake (`HttpServer::tls`): a peer that
+/// opens a connection and never completes the handshake is closed after this
+/// window instead of holding the connection until shutdown.
+#[cfg(feature = "tls")]
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One accepted connection's transport: plain TCP, or a server-side TLS
+/// stream when the `tls` feature is on and the server was built with
+/// [`HttpServer::tls`]. One concrete type so the accept loop hands HTTP/1.1
+/// and HTTP/2 connections to Hyper without duplicating the loop per transport.
+enum HttpIo {
+    Plain(Box<AsyncTcpStream>),
+    #[cfg(feature = "tls")]
+    Tls(Box<crate::tls::TlsServerStream<AsyncTcpStream>>),
+}
+
+impl futures::io::AsyncRead for HttpIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            HttpIo::Plain(stream) => AsyncRead::poll_read(Pin::new(stream.as_mut()), cx, buf),
+            #[cfg(feature = "tls")]
+            HttpIo::Tls(stream) => AsyncRead::poll_read(Pin::new(stream.as_mut()), cx, buf),
+        }
+    }
+}
+
+impl futures::io::AsyncWrite for HttpIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            HttpIo::Plain(stream) => AsyncWrite::poll_write(Pin::new(stream.as_mut()), cx, buf),
+            #[cfg(feature = "tls")]
+            HttpIo::Tls(stream) => AsyncWrite::poll_write(Pin::new(stream.as_mut()), cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            HttpIo::Plain(stream) => AsyncWrite::poll_flush(Pin::new(stream.as_mut()), cx),
+            #[cfg(feature = "tls")]
+            HttpIo::Tls(stream) => AsyncWrite::poll_flush(Pin::new(stream.as_mut()), cx),
+        }
+    }
+
+    fn poll_close(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            HttpIo::Plain(stream) => AsyncWrite::poll_close(Pin::new(stream.as_mut()), cx),
+            #[cfg(feature = "tls")]
+            HttpIo::Tls(stream) => AsyncWrite::poll_close(Pin::new(stream.as_mut()), cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            HttpIo::Plain(stream) => {
+                AsyncWrite::poll_write_vectored(Pin::new(stream.as_mut()), cx, bufs)
+            }
+            #[cfg(feature = "tls")]
+            HttpIo::Tls(stream) => {
+                AsyncWrite::poll_write_vectored(Pin::new(stream.as_mut()), cx, bufs)
+            }
+        }
+    }
+}
+
+impl hyper::rt::Read for HttpIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        // SAFETY: `ReadBufCursor` exposes the unwritten tail of Hyper's buffer
+        // as a writable chunk for the duration of this call.
+        let raw = unsafe { buf.as_mut() };
+        // SAFETY: same region; `raw.len()` is its exact capacity.
+        let target =
+            unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), raw.len()) };
+        let outcome = match self.get_mut() {
+            HttpIo::Plain(stream) => AsyncRead::poll_read(Pin::new(stream.as_mut()), cx, target),
+            #[cfg(feature = "tls")]
+            HttpIo::Tls(stream) => AsyncRead::poll_read(Pin::new(stream.as_mut()), cx, target),
+        };
+        match outcome {
+            std::task::Poll::Ready(Ok(n)) => {
+                // SAFETY: the read initialized exactly `n` bytes of the tail.
+                unsafe {
+                    buf.advance(n);
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl hyper::rt::Write for HttpIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(self, cx, buf)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(self, cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        AsyncWrite::poll_close(self, cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        // Plain TCP keeps the vectored write path Hyper already used; TLS
+        // writes one record at a time through its own `poll_write`.
+        matches!(self, HttpIo::Plain(_))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        AsyncWrite::poll_write_vectored(self, cx, bufs)
+    }
+}
+
+/// Serves one accepted HTTP/1.1 connection until it ends or is drained.
+async fn serve_http1_connection<S, B>(
+    io: HttpIo,
+    service: S,
+    mut stop_rx: tokio::sync::broadcast::Receiver<()>,
+    drain_timeout: Duration,
+) where
+    S: HyperService<hyper::Request<Incoming>, Response = hyper::Response<B>> + Clone + 'static,
+    S::Future: 'static,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(true);
+    builder.timer(MinissHyperTimer);
+    let mut conn = Box::pin(builder.serve_connection(io, service));
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        _ = stop_rx.recv() => {
+            conn.as_mut().graceful_shutdown();
+            tokio::select! {
+                _ = conn.as_mut() => {
+                    stats::connection_drained();
+                }
+                _ = crate::timer::sleep(drain_timeout) => {
+                    tracing::warn!(
+                        "HTTP connection drain window exceeded; closing connection"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Serves one accepted HTTP/2 (h2c prior-knowledge) connection until it ends
+/// or is drained. The builder and executor mirror the gRPC server: Hyper's
+/// child tasks are scoped to this connection (they hold the completion watch
+/// open until they drop and are cancelled when the connection task exits),
+/// and the client's mandatory preface is gated by a bounded handshake
+/// deadline (findings #70).
+#[allow(clippy::too_many_arguments)]
+async fn serve_h2c_connection<S, B>(
+    io: HttpIo,
+    service: S,
+    runtime: Arc<MultiCoreRuntime>,
+    done: tokio::sync::watch::Sender<()>,
+    mut stop_rx: tokio::sync::broadcast::Receiver<()>,
+    drain_timeout: Duration,
+) where
+    S: HyperService<hyper::Request<Incoming>, Response = hyper::Response<B>> + Clone + 'static,
+    S::Future: 'static,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(());
+    // `MinissLocalHyperExecutor::scoped`: Hyper's HTTP/2 child tasks carry
+    // the service future, which the `HttpServer` contract allows to be
+    // `!Send` (shard-local state), so the executor must admit `!Send` tasks
+    // onto the owning shard; the scope keeps the completion watch open until
+    // those child futures drop, exactly like the gRPC server.
+    let executor = crate::hyper_rt::MinissLocalHyperExecutor::scoped(runtime, done, cancel_rx);
+    let builder = crate::grpc::configured_grpc_builder(executor);
+    // Observe the client's mandatory first frame so an unfinished handshake
+    // can be bounded (findings #70).
+    let (io, handshake) =
+        crate::hyper_rt::gate_http2_handshake(io, crate::hyper_rt::HandshakeRole::Server);
+    let mut conn = Box::pin(builder.serve_connection(io, service));
+    let cancel = cancel_tx;
+    tokio::select! {
+        result = conn.as_mut() => {
+            if let Err(error) = result {
+                tracing::debug!(error = %error, "HTTP/2 connection ended with error");
+            }
+        }
+        _ = stop_rx.recv() => {
+            conn.as_mut().graceful_shutdown();
+            tokio::select! {
+                _ = conn.as_mut() => {
+                    stats::connection_drained();
+                }
+                _ = crate::timer::sleep(drain_timeout) => {
+                    tracing::warn!(
+                        "HTTP/2 connection drain window exceeded; closing connection"
+                    );
+                }
+            }
+        }
+        _ = crate::hyper_rt::handshake_deadline_expired(
+            &handshake,
+            crate::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
+        ) => {
+            tracing::warn!(
+                deadline = ?crate::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
+                "HTTP/2 handshake did not complete within the handshake deadline; closing the connection (findings #70)"
+            );
+        }
+    }
+    drop(cancel);
+}
+
+/// High-level builder for a thread-per-core HTTP server on Hyper 1.x:
+/// HTTP/1.1 by default, HTTP/2 cleartext with prior knowledge via
+/// [`Self::http2`], and TLS termination via [`Self::tls`] (feature `tls`).
 ///
 /// The runtime owns the listener lifecycle — one `SO_REUSEPORT` listener per
 /// worker core, the bounded startup handshake, port-0 resolution, graceful
@@ -836,6 +1179,9 @@ pub struct HttpServer {
     runtime: Arc<MultiCoreRuntime>,
     addr: SocketAddr,
     drain_timeout: Duration,
+    h2c: bool,
+    #[cfg(feature = "tls")]
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl HttpServer {
@@ -846,6 +1192,9 @@ impl HttpServer {
             runtime,
             addr,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            h2c: false,
+            #[cfg(feature = "tls")]
+            tls: None,
         }
     }
 
@@ -853,6 +1202,40 @@ impl HttpServer {
     /// shutdown (default 5 s).
     pub fn drain_timeout(mut self, timeout: Duration) -> Self {
         self.drain_timeout = timeout;
+        self
+    }
+
+    /// Serve HTTP/2 in cleartext with prior knowledge (h2c) instead of
+    /// HTTP/1.1. Every accepted connection is handed to Hyper's
+    /// `http2::Builder` with the same configuration the gRPC server uses
+    /// (256 concurrent streams, 1 MiB windows, keep-alive pings) and a scoped
+    /// [`MinissHyperExecutor`]; the client's mandatory preface is bounded by
+    /// the HTTP/2 handshake deadline (findings #70).
+    ///
+    /// # Semantics mapping (AGENTS.md MUST #10)
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+    /// | --- | --- | --- | --- |
+    /// | HTTP/2 server with prior knowledge (`h2c`) | Each accepted connection runs one `http2::Connection` on the accepting shard; Hyper child tasks are scoped to the connection | none — connections are served asynchronously; drain is the same bounded graceful shutdown as HTTP/1.1 | `test_net::integration_http::hyper_compat::http_server_http2_serves_and_drains_inflight_requests` |
+    pub fn http2(mut self) -> Self {
+        self.h2c = true;
+        self
+    }
+
+    /// Serve TLS (HTTPS): every accepted connection completes a server-side
+    /// TLS handshake with `config` before Hyper sees the plaintext stream.
+    /// The handshake runs inside the connection task (never on the accept
+    /// loop) and is bounded by a 5 s window, so a stalled peer cannot hold
+    /// the listener or the descriptor past it.
+    ///
+    /// # Semantics mapping (AGENTS.md MUST #10)
+    ///
+    /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
+    /// | --- | --- | --- | --- |
+    /// | Terminating TLS in front of an HTTP server | `TlsServerStream` handshake over the accepted `AsyncTcpStream`, then the same HTTP/1.1 (or `http2()`) connection path | handshake is async on the accepting shard and bounded by 5 s; never blocks the accept loop | `test_net::integration_http::hyper_compat::http_server_tls_serves_and_drains_inflight_requests` (feature `tls`) |
+    #[cfg(feature = "tls")]
+    pub fn tls(mut self, config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls = Some(config);
         self
     }
 
@@ -879,15 +1262,13 @@ impl HttpServer {
     ///
     /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
     /// | --- | --- | --- | --- |
-    /// | One listener for the process | One `SO_REUSEPORT` listener per core, kernel-dispatched connection affinity (MUST #7) | Startup blocks the control plane for the bounded handshake; connections are served asynchronously | `test_net::integration_http::http_server_serves_and_drains_inflight_requests` (factory runs once per shard; port 0 resolved once) |
+    /// | One listener for the process | One `SO_REUSEPORT` listener per core, kernel-dispatched connection affinity (MUST #7) | Startup blocks the control plane for the bounded handshake; connections are served asynchronously | `test_net::integration_http::hyper_compat::http_server_serves_and_drains_inflight_requests` (factory runs once per shard; port 0 resolved once) |
     /// | A shared `Send + Sync` service | A per-shard factory built on the worker thread; service may hold `!Send` state | none — same connection path | compile-time: `http_server_serves_and_drains_inflight_requests` uses an `Rc<Cell<_>>` service |
     /// | Hyper server graceful shutdown | Bounded drain hook via [`HttpServerHandle`] | Control-plane wait bounded by the caller's timeout; workers keep polling for the whole drain | same test (in-flight slow request completes before `shutdown_with_timeout` returns) |
     pub fn serve<F, S, B>(&self, factory: F) -> io::Result<HttpServerHandle>
     where
         F: Fn() -> S + Send + Sync + 'static,
-        S: HyperService<hyper::Request<Incoming>, Response = hyper::Response<B>>
-            + Clone
-            + 'static,
+        S: HyperService<hyper::Request<Incoming>, Response = hyper::Response<B>> + Clone + 'static,
         S::Future: 'static,
         S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
         B: hyper::body::Body + 'static,
@@ -919,6 +1300,9 @@ impl HttpServer {
         let (done_tx, done_rx) = tokio::sync::watch::channel(());
         let factory = Arc::new(factory);
         let drain_timeout = self.drain_timeout;
+        let h2c = self.h2c;
+        #[cfg(feature = "tls")]
+        let tls_config = self.tls.clone();
 
         for core_id in 0..cores {
             let worker_runtime = self.runtime.clone();
@@ -928,6 +1312,8 @@ impl HttpServer {
             let core_factory = factory.clone();
             let stop_tx_core = stop_tx.clone();
             let listener = if core_id == 0 { prebound.take() } else { None };
+            #[cfg(feature = "tls")]
+            let tls_config_core = tls_config.clone();
 
             let spawn_res = self.runtime.start_on(core_id, move || async move {
                 let _done = done;
@@ -945,16 +1331,12 @@ impl HttpServer {
                 let service = core_factory();
                 let _ = ready_tx_core.send(Ok(core_id));
 
-                let mut builder = http1::Builder::new();
-                builder.keep_alive(true);
-                builder.timer(MinissHyperTimer);
-
                 loop {
                     // Subscribe before accept: a broadcast receiver only sees
                     // sends made after creation, so a stop sent during this
                     // iteration is still observed by this iteration's
                     // connection (same rule as the gRPC accept loop).
-                    let mut stop_rx_conn = stop_tx_core.subscribe();
+                    let stop_rx_conn = stop_tx_core.subscribe();
                     let backoff = {
                         let accept_res = tokio::select! {
                             _ = stop_rx.recv() => break,
@@ -965,24 +1347,70 @@ impl HttpServer {
                             Ok((stream, _)) => {
                                 let conn_done = DoneGuard(_done.0.clone());
                                 let service = service.clone();
-                                let mut conn = builder.serve_connection(stream, service);
+                                let runtime_for_conn = worker_runtime.clone();
+                                let done_for_h2 = h2c.then(|| _done.0.clone());
+                                #[cfg(feature = "tls")]
+                                let tls_for_conn = tls_config_core.clone();
                                 let spawn_res = worker_runtime.spawn_local(async move {
                                     let _done = conn_done;
-                                    futures::pin_mut!(conn);
-                                    tokio::select! {
-                                        _ = &mut conn => {}
-                                        _ = stop_rx_conn.recv() => {
-                                            conn.as_mut().graceful_shutdown();
-                                            tokio::select! {
-                                                _ = &mut conn => {}
-                                                _ = crate::timer::sleep(drain_timeout) => {
+                                    // Per-shard counter: accepted + active now,
+                                    // active decremented when this task drops.
+                                    let _conn_stats = stats::ConnectionGuard::new();
+                                    // Server-side TLS handshake (feature `tls`),
+                                    // bounded so a stalled peer cannot hold the
+                                    // connection descriptor past the window.
+                                    #[cfg(feature = "tls")]
+                                    let io = match tls_for_conn {
+                                        Some(config) => {
+                                            match crate::timer::timeout(
+                                                TLS_HANDSHAKE_TIMEOUT,
+                                                crate::tls::TlsServerStream::accept_with_config(
+                                                    stream, config,
+                                                ),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(tls)) => HttpIo::Tls(Box::new(tls)),
+                                                Ok(Err(error)) => {
+                                                    tracing::debug!(
+                                                        core_id,
+                                                        error = %error,
+                                                        "TLS handshake failed; closing connection"
+                                                    );
+                                                    return;
+                                                }
+                                                Err(_) => {
                                                     tracing::warn!(
                                                         core_id,
-                                                        "HTTP connection drain window exceeded; closing connection"
+                                                        "TLS handshake exceeded its bound; closing connection"
                                                     );
+                                                    return;
                                                 }
                                             }
                                         }
+                                        None => HttpIo::Plain(Box::new(stream)),
+                                    };
+                                    #[cfg(not(feature = "tls"))]
+                                    let io = HttpIo::Plain(Box::new(stream));
+                                    if let Some(done) = done_for_h2 {
+                                        serve_h2c_connection(
+                                            io,
+                                            service,
+                                            runtime_for_conn,
+                                            done,
+                                            stop_rx_conn,
+                                            drain_timeout,
+                                        )
+                                        .await;
+                                    } else {
+                                        let _ = &runtime_for_conn;
+                                        serve_http1_connection(
+                                            io,
+                                            service,
+                                            stop_rx_conn,
+                                            drain_timeout,
+                                        )
+                                        .await;
                                     }
                                 });
 

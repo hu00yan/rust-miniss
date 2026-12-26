@@ -2356,8 +2356,9 @@ impl UringBackend {
     /// Construct a backend with explicit feature switches (no environment
     /// reads).
     ///
-    /// The feature knobs resolve at their `auto` defaults — `COOP_TASKRUN`
-    /// on (with the plain-builder fallback), everything else off — plus the
+    /// The feature knobs resolve at their `auto` defaults — `DEFER_TASKRUN` +
+    /// `SINGLE_ISSUER` on (with the plain-builder fallback), everything else
+    /// off — plus the
     /// explicit `options` switches: `options.buf_ring` mmaps + registers one
     /// provided buffer ring (group id 1, `options.buf_ring_count` buffers of
     /// `options.buf_ring_size` bytes), registration failure — the typical
@@ -2368,6 +2369,17 @@ impl UringBackend {
     /// `crate::io::uring_features` for the knob semantics.
     pub fn new_with_options(entries: u32, options: UringOptions) -> io::Result<Self> {
         Self::new_with_features(entries, options, FeatureRequest::from_options(&options))
+    }
+
+    /// Whether a ring-setup failure may retry a plain builder: only when
+    /// every taskrun knob came from `auto` (its default or a promotion), so an
+    /// explicit request — `on` for a flag the kernel cannot honour — never
+    /// degrades silently. With DEFER_TASKRUN + SINGLE_ISSUER as the auto
+    /// defaults this ladder is what keeps "auto never fails setup" true.
+    fn taskrun_fallback_allowed(request: &FeatureRequest) -> bool {
+        request.coop_taskrun != FeatureKnob::On
+            && request.defer_taskrun != FeatureKnob::On
+            && request.single_issuer != FeatureKnob::On
     }
 
     /// The one construction path: explicit options + an explicit feature
@@ -2436,11 +2448,9 @@ impl UringBackend {
             } else {
                 match builder.build(entries) {
                     Ok(ring) => Ok((RingHandle::Wide(ring), false)),
-                    Err(error)
-                        if resolved.coop_taskrun && request.coop_taskrun == FeatureKnob::Auto =>
-                    {
+                    Err(error) if Self::taskrun_fallback_allowed(&request) => {
                         tracing::warn!(
-                            "io_uring COOP_TASKRUN unavailable (auto), using plain ring: {error}"
+                            "io_uring taskrun flags unavailable (auto), using plain ring: {error}"
                         );
                         // The retry rebuilds the wide builder without the
                         // resolved flags; SQE128 is type-derived and cannot
@@ -2480,15 +2490,12 @@ impl UringBackend {
             } else {
                 match builder.build(entries) {
                     Ok(ring) => (ring, false),
-                    // Auto fallback ladder (the COOP_TASKRUN default-on
-                    // precedent): retry a plain builder only when the taskrun
-                    // flags came from `auto`. An explicit request never degrades
-                    // silently.
-                    Err(error)
-                        if resolved.coop_taskrun && request.coop_taskrun == FeatureKnob::Auto =>
-                    {
+                    // Auto fallback ladder: retry a plain builder only when
+                    // the taskrun flags came from `auto`. An explicit request
+                    // never degrades silently.
+                    Err(error) if Self::taskrun_fallback_allowed(&request) => {
                         tracing::warn!(
-                            "io_uring COOP_TASKRUN unavailable (auto), using plain ring: {error}"
+                            "io_uring taskrun flags unavailable (auto), using plain ring: {error}"
                         );
                         // The retry rebuilds a fresh builder without the resolved
                         // flags; it must still carry an explicit CQSIZE request
@@ -2715,7 +2722,8 @@ impl UringBackend {
     /// Submit all pending SQEs unconditionally.
     /// Used by flush() for batch threshold, park() before sleep, and submit() SQ-full.
     fn do_flush(&self) -> io::Result<()> {
-        if self.pending_sqes.get() == 0 {
+        let submitted = self.pending_sqes.get();
+        if submitted == 0 {
             return Ok(());
         }
         // SAFETY: UringBackend is thread-affine; the owning runtime thread is
@@ -2726,7 +2734,33 @@ impl UringBackend {
             self.pending_sqes.set(0);
             return Ok(());
         }
-        ring.submit()
+        let result = if self.resolved_features().defer_taskrun {
+            // DEFER_TASKRUN runs deferred task work (poll-cancel completions,
+            // multishot retries, ...) only inside an `io_uring_enter` that
+            // carries GETEVENTS. A busy shard that never parks issues no wait
+            // enter, so a plain submit would strand those completions until
+            // the shard goes idle (pinned by
+            // `defer_taskrun_flush_runs_deferred_local_work_without_park` and
+            // `readiness_guard_cross_thread`). `min_complete = 0` makes the
+            // kernel submit the SQEs, run its local work, and return without
+            // waiting — the same single syscall, never blocking.
+            //
+            // SAFETY: `submitted` is the exact count of SQEs pushed into this
+            // ring and not yet submitted (the count `Ring::submit` reads from
+            // the SQ head/tail); `None` passes no extended-args pointer;
+            // GETEVENTS with `min_complete = 0` cannot block.
+            unsafe {
+                ring.submitter().enter::<libc::sigset_t>(
+                    submitted as u32,
+                    0,
+                    io_uring::EnterFlags::GETEVENTS.bits(),
+                    None,
+                )
+            }
+        } else {
+            ring.submit()
+        };
+        result
             // `io_uring::Submitter` already returns `std::io::Error` with
             // the kernel errno. Preserve it so callers and diagnostics can
             // distinguish EBADF/EINTR/EBUSY instead of seeing a wrapped
@@ -4916,6 +4950,11 @@ unsafe fn reconstruct_completion(
             }
         }
         PendingOp::KernelTimeout { .. } => {
+            // Per-shard counter: an expiry is the kernel's `-ETIME` result
+            // (`ECANCELED` and other errors are not expirations).
+            if result == -libc::ETIME {
+                crate::io::stats::record_kernel_timeout_fired();
+            }
             // Expiry is the success path of this op, so the kernel's
             // ETIME result surfaces as an error the caller can match on
             // (raw_os_error == ETIME), never as a fabricated Ok. A zero
@@ -5838,17 +5877,18 @@ mod tests {
 
     #[test]
     fn default_construction_resolves_the_documented_defaults() {
-        // Defaults MUST NOT change with the knobs: COOP_TASKRUN auto -> on,
-        // everything else auto -> off, and every auto default is recorded. The
+        // Defaults MUST NOT change with the knobs: DEFER_TASKRUN +
+        // SINGLE_ISSUER auto -> on (promoted 2026-12-25 from the same-host
+        // A/B), COOP_TASKRUN and everything else auto -> off. The
         // resource-registration features (multishot recv + provided buffer
-        // ring, fixed files, fixed buffers) stay opt-in per the owner's
-        // 2026-11-06 directive, so a default ring registers nothing.
+        // ring, fixed files, fixed buffers) stay opt-in, so a default ring
+        // registers nothing.
         let backend = UringBackend::new_with_options(8, UringOptions::default())
             .expect("io_uring backend must be available");
         let features = backend.resolved_features();
-        assert!(features.coop_taskrun);
-        assert!(!features.defer_taskrun);
-        assert!(!features.single_issuer);
+        assert!(!features.coop_taskrun);
+        assert!(features.defer_taskrun);
+        assert!(features.single_issuer);
         assert!(!features.sqpoll);
         assert!(!features.multishot_recv);
         assert!(!features.buf_ring);
@@ -5990,6 +6030,68 @@ mod tests {
         .expect("sqe128+cqsize backend must be available");
         assert!(sized.sqe128_enabled());
         assert_eq!(sized.ring_params().cq_entries(), 128);
+    }
+
+    /// Regression pin for DEFER_TASKRUN on a busy shard: the kernel only runs
+    /// deferred task work inside an `io_uring_enter` carrying GETEVENTS, and a
+    /// shard that never parks issues no wait enter. `do_flush` therefore
+    /// submits with GETEVENTS (`min_complete = 0`). This test never calls
+    /// `park`: it arms a pipe poll, cancels it, and then drives only
+    /// `flush_logged()` + `drain_completions()` — the cancelled poll's
+    /// terminal completion (and the ledger release) must arrive inside the
+    /// bound. With a plain `submit()` flush the completion stays in the
+    /// kernel's local-work list forever and the bound expires.
+    #[test]
+    fn defer_taskrun_flush_runs_deferred_local_work_without_park() {
+        use crate::io::uring_features::{FeatureKnob, FeatureRequest};
+        let request = FeatureRequest {
+            defer_taskrun: FeatureKnob::On,
+            single_issuer: FeatureKnob::On,
+            ..FeatureRequest::all_auto(false)
+        };
+        let backend =
+            UringBackend::new_with_features(8, UringOptions::default(), request).expect("backend");
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a live two-element array for pipe(2) output.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: pipe transferred ownership of both descriptors.
+        let _pipe = unsafe {
+            [
+                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+                std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+            ]
+        };
+        let token = backend
+            .submit(Op::PollAdd {
+                fd: fds[0],
+                events: libc::POLLIN as u32,
+                multishot: false,
+            })
+            .expect("poll arm admission");
+        backend.flush_logged();
+        assert!(
+            backend.cancel(token),
+            "the armed poll must be a live op the backend can cancel"
+        );
+        // Bounded by iteration count (the Tier-1 negative list bans wall-clock
+        // sleep in src unit tests). With the GETEVENTS flush the cancel's
+        // terminal completion is produced inside the flush syscall itself, so
+        // the first drain after it sees the completion; the loop only leaves a
+        // wide margin. Without GETEVENTS every later flush is a no-op
+        // userspace call (`pending_sqes == 0`) and the op never retires, so the
+        // bound expires deterministically.
+        for _ in 0..64 {
+            backend.flush_logged();
+            let _ = backend.drain_completions();
+            if backend.pending_operation_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            backend.pending_operation_count(),
+            0,
+            "DEFER_TASKRUN deferred completion never ran without a park"
+        );
     }
 
     #[test]
@@ -7165,14 +7267,22 @@ mod multishot_recv_tests {
         drop(writer);
         backend.flush_logged();
 
-        let results = loop {
+        // `queued_results` pops: accumulate across drain rounds. The data CQE
+        // is posted during the submit enter, while under DEFER_TASKRUN the
+        // terminal completion runs as deferred local work in the next
+        // GETEVENTS wait, so the two arrive in separate drain rounds.
+        let mut results = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while results.len() < 2 {
             let _ = backend.park(Duration::from_millis(20));
             let _ = backend.drain_completions();
-            let results = queued_results(&backend, token);
-            if results.len() >= 2 {
-                break results;
-            }
-        };
+            results.extend(queued_results(&backend, token));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "multishot arm delivered {} of 2 completions inside the bound",
+                results.len()
+            );
+        }
         assert_eq!(
             results.len(),
             2,
@@ -7259,9 +7369,77 @@ mod multishot_recv_tests {
         assert_eq!(backend.pending_operation_count(), 0);
     }
 
+    /// Regression pin for the DEFER_TASKRUN multishot-recv delivery shape
+    /// (eBPF-confirmed, 2026-12-25): under DEFER_TASKRUN the data CQE is
+    /// posted during the submit enter, and the terminal (EOF) CQE only runs
+    /// as deferred local work in the next GETEVENTS wait — so the two
+    /// completions arrive in *separate* drain rounds. A consumer loop must
+    /// accumulate results across rounds; this pin drives the arm with an
+    /// explicit DEFER_TASKRUN + SINGLE_ISSUER request and asserts both
+    /// completions (data, then empty EOF marker) are delivered inside a
+    /// bounded wait. The old loop shape that discarded each round's partial
+    /// result hung here (`queued_results` pops).
+    #[test]
+    fn defer_taskrun_multishot_recv_delivers_both_cqes_across_drain_rounds() {
+        use crate::io::uring_features::{FeatureKnob, FeatureRequest};
+        let request = FeatureRequest {
+            defer_taskrun: FeatureKnob::On,
+            single_issuer: FeatureKnob::On,
+            ..FeatureRequest::all_auto(true)
+        };
+        let backend = UringBackend::new_with_features(8, multishot_options(8, 4096), request)
+            .expect("backend");
+        let [reader, writer] = socketpair();
+        let token = backend
+            .submit(Op::RecvMultishot {
+                fd: reader.as_raw_fd(),
+                buf_group: MULTISHOT_BUF_GROUP,
+            })
+            .expect("multishot arm admission");
+        peer_write(&writer, b"final-bytes");
+        // SAFETY: `writer` is owned by this test; closing is the peer close.
+        drop(writer);
+        backend.flush_logged();
+        let mut results = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while results.len() < 2 && std::time::Instant::now() < deadline {
+            let _ = backend.park(Duration::from_millis(20));
+            let _ = backend.drain_completions();
+            results.extend(queued_results(&backend, token));
+        }
+        assert_eq!(
+            results.len(),
+            2,
+            "under DEFER_TASKRUN both the data CQE and the EOF marker must arrive"
+        );
+        match (&results[0], &results[1]) {
+            (
+                Ok(CompletionKind::RecvMultishot { data, .. }),
+                Ok(CompletionKind::RecvMultishot { data: terminal, .. }),
+            ) => {
+                assert_eq!(data.as_ref(), b"final-bytes");
+                assert!(
+                    terminal.is_empty(),
+                    "the second CQE is the empty EOF marker"
+                );
+            }
+            other => panic!("unexpected multishot results under DEFER_TASKRUN: {other:?}"),
+        }
+        assert_eq!(backend.pending_operation_count(), 0);
+        assert_eq!(backend.retained_descriptor_count(), 0);
+    }
+
     #[test]
     fn multishot_ring_exhaustion_terminates_arm_and_republishes_on_pop() {
-        // A four-buffer ring: write five chunks without consuming anything.
+        // A four-buffer ring of 64-byte buffers: write five 64-byte chunks
+        // without consuming anything. Each recv fills exactly one buffer
+        // (its iov is the selected buffer's size), so the five writes exhaust
+        // the ring no matter when the kernel runs its completions:
+        // COOP_TASKRUN runs task_work at each write syscall's exit (one recv
+        // per chunk), while DEFER_TASKRUN batches the reads into the next
+        // GETEVENTS wait (each recv still takes one 64-byte buffer's worth of
+        // the stream). Smaller writes would make the chunking — and this
+        // test's expectations — depend on that timing.
         let backend = UringBackend::new_with_options(8, multishot_options(4, 64)).expect("backend");
         let [reader, writer] = socketpair();
         let token = backend
@@ -7271,28 +7449,36 @@ mod multishot_recv_tests {
             })
             .expect("multishot arm admission");
         backend.flush_logged();
-        for chunk in ["aaaa", "bbbb", "cccc", "dddd", "eeee"] {
-            peer_write(&writer, chunk.as_bytes());
+        let chunks = [[b'a'; 64], [b'b'; 64], [b'c'; 64], [b'd'; 64], [b'e'; 64]];
+        for chunk in &chunks {
+            peer_write(&writer, chunk);
         }
         // SAFETY: `writer` is owned by this test.
         drop(writer);
 
-        let results = loop {
+        // Accumulate across drain rounds: `queued_results` pops, and a
+        // multishot arm's completions can land in separate rounds (see the
+        // peer-close test and the DEFER_TASKRUN pin).
+        let mut results = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while results.len() < 5 {
             let _ = backend.park(Duration::from_millis(20));
             let _ = backend.drain_completions();
-            let results = queued_results(&backend, token);
-            if results.len() >= 5 {
-                break results;
-            }
-        };
+            results.extend(queued_results(&backend, token));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "multishot arm delivered {} of 5 completions inside the bound",
+                results.len()
+            );
+        }
         // Four data CQEs (every buffer was selected once), then the
         // -ENOBUFS termination the kernel posts once the ring is empty
         // (io_uring/kbuf.c buffer selection fails with REQ_F_BL_EMPTY).
         assert_eq!(results.len(), 5, "results: {results:?}");
-        for (index, expected) in ["aaaa", "bbbb", "cccc", "dddd"].iter().enumerate() {
+        for (index, expected) in chunks[..4].iter().enumerate() {
             match &results[index] {
                 Ok(CompletionKind::RecvMultishot { data, .. }) => {
-                    assert_eq!(data.as_ref(), expected.as_bytes());
+                    assert_eq!(data.as_ref(), expected.as_slice());
                 }
                 other => panic!("expected data completion {index}, got {other:?}"),
             }

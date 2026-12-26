@@ -390,6 +390,34 @@ const SERIES: &[SeriesDescriptor] = &[
         Merge::Max,
         |s| s.quic_connections_active as u64,
     ),
+    series(
+        "miniss_http_connections_accepted_total",
+        "HTTP server connections accepted on the shard.",
+        MetricType::Counter,
+        Merge::Sum,
+        |s| s.http_connections_accepted,
+    ),
+    series(
+        "miniss_http_connections_drained_total",
+        "HTTP server connections that drained gracefully within the window.",
+        MetricType::Counter,
+        Merge::Sum,
+        |s| s.http_connections_drained,
+    ),
+    series(
+        "miniss_http_connections_active",
+        "HTTP server connection tasks live on the shard.",
+        MetricType::Gauge,
+        Merge::Max,
+        |s| s.http_connections_active as u64,
+    ),
+    series(
+        "miniss_io_kernel_timeouts_fired_total",
+        "Kernel timeout operations that expired on the shard.",
+        MetricType::Counter,
+        Merge::Sum,
+        |s| s.io_kernel_timeouts_fired,
+    ),
 ];
 
 /// Previous exposition names accepted only by [`MetricsView::value`] lookups.
@@ -625,6 +653,10 @@ mod tests {
             quic_handshakes_accepted: 36,
             quic_handshakes_refused: 37,
             quic_connections_active: 38,
+            http_connections_accepted: 39,
+            http_connections_drained: 40,
+            http_connections_active: 41,
+            io_kernel_timeouts_fired: 42,
         }
     }
 
@@ -673,6 +705,10 @@ mod tests {
             quic_handshakes_accepted,
             quic_handshakes_refused,
             quic_connections_active,
+            http_connections_accepted,
+            http_connections_drained,
+            http_connections_active,
+            io_kernel_timeouts_fired,
         } = snapshot;
         let by_declaration_order = [
             local_task_count as u64,
@@ -713,6 +749,10 @@ mod tests {
             quic_handshakes_accepted,
             quic_handshakes_refused,
             quic_connections_active as u64,
+            http_connections_accepted,
+            http_connections_drained,
+            http_connections_active as u64,
+            io_kernel_timeouts_fired,
         ];
 
         assert_eq!(

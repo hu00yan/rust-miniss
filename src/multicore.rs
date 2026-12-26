@@ -620,6 +620,15 @@ pub struct CoreMetricsSnapshot {
     pub quic_handshakes_accepted: u64,
     pub quic_handshakes_refused: u64,
     pub quic_connections_active: usize,
+    // HTTP server facade (crate::http::stats): per-shard connection counters.
+    // `accepted` / `drained` are monotonic per-shard counters; `active` is the
+    // live connection-task gauge at the publication boundary.
+    pub http_connections_accepted: u64,
+    pub http_connections_drained: u64,
+    pub http_connections_active: usize,
+    // io backend (crate::io::stats): `Op::KernelTimeout` expirations delivered
+    // on the shard (epoll deadline queue or io_uring TIMEOUT CQE).
+    pub io_kernel_timeouts_fired: u64,
 }
 
 /// How many times the scrape-side reader retries a seqlock read before falling
@@ -731,6 +740,13 @@ pub struct CoreMetricsSlot {
     quic_handshakes_accepted: AtomicU64,
     quic_handshakes_refused: AtomicU64,
     quic_connections_active: AtomicUsize,
+    // HTTP server + io backend counters: same single-writer seqlock protocol,
+    // folded from their shard-local thread-locals (`crate::http::stats`,
+    // `crate::io::stats`) at the same publication boundary.
+    http_connections_accepted: AtomicU64,
+    http_connections_drained: AtomicU64,
+    http_connections_active: AtomicUsize,
+    io_kernel_timeouts_fired: AtomicU64,
 }
 
 impl Default for CoreMetricsSlot {
@@ -775,6 +791,10 @@ impl Default for CoreMetricsSlot {
             quic_handshakes_accepted: AtomicU64::new(0),
             quic_handshakes_refused: AtomicU64::new(0),
             quic_connections_active: AtomicUsize::new(0),
+            http_connections_accepted: AtomicU64::new(0),
+            http_connections_drained: AtomicU64::new(0),
+            http_connections_active: AtomicUsize::new(0),
+            io_kernel_timeouts_fired: AtomicU64::new(0),
         }
     }
 }
@@ -868,6 +888,14 @@ impl CoreMetricsSlot {
             .store(snapshot.quic_handshakes_refused, Ordering::Relaxed);
         self.quic_connections_active
             .store(snapshot.quic_connections_active, Ordering::Relaxed);
+        self.http_connections_accepted
+            .store(snapshot.http_connections_accepted, Ordering::Relaxed);
+        self.http_connections_drained
+            .store(snapshot.http_connections_drained, Ordering::Relaxed);
+        self.http_connections_active
+            .store(snapshot.http_connections_active, Ordering::Relaxed);
+        self.io_kernel_timeouts_fired
+            .store(snapshot.io_kernel_timeouts_fired, Ordering::Relaxed);
         // Release: publishes every field store above to any reader that
         // acquires this even value.
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
@@ -926,6 +954,13 @@ impl CoreMetricsSlot {
                     self.quic_handshakes_accepted.load(Ordering::Relaxed);
                 let quic_handshakes_refused = self.quic_handshakes_refused.load(Ordering::Relaxed);
                 let quic_connections_active = self.quic_connections_active.load(Ordering::Relaxed);
+                let http_connections_accepted =
+                    self.http_connections_accepted.load(Ordering::Relaxed);
+                let http_connections_drained =
+                    self.http_connections_drained.load(Ordering::Relaxed);
+                let http_connections_active = self.http_connections_active.load(Ordering::Relaxed);
+                let io_kernel_timeouts_fired =
+                    self.io_kernel_timeouts_fired.load(Ordering::Relaxed);
                 // Acquire fence: keeps the field loads above ordered before the
                 // `seq` re-load below, so agreement on the even value proves no
                 // publication round overlapped them on any target architecture.
@@ -972,6 +1007,10 @@ impl CoreMetricsSlot {
                         quic_handshakes_accepted,
                         quic_handshakes_refused,
                         quic_connections_active,
+                        http_connections_accepted,
+                        http_connections_drained,
+                        http_connections_active,
+                        io_kernel_timeouts_fired,
                     };
                 }
             }
@@ -1023,6 +1062,12 @@ impl CoreMetricsSlot {
                     quic_handshakes_accepted: self.quic_handshakes_accepted.load(Ordering::Relaxed),
                     quic_handshakes_refused: self.quic_handshakes_refused.load(Ordering::Relaxed),
                     quic_connections_active: self.quic_connections_active.load(Ordering::Relaxed),
+                    http_connections_accepted: self
+                        .http_connections_accepted
+                        .load(Ordering::Relaxed),
+                    http_connections_drained: self.http_connections_drained.load(Ordering::Relaxed),
+                    http_connections_active: self.http_connections_active.load(Ordering::Relaxed),
+                    io_kernel_timeouts_fired: self.io_kernel_timeouts_fired.load(Ordering::Relaxed),
                 };
             }
         }
@@ -1294,6 +1339,10 @@ impl CpuCore {
         // publication, copied verbatim into the snapshot (and from there into
         // the single-writer slot).
         let quic = crate::quic::stats::snapshot();
+        // The HTTP server and io-backend shard-local counters are folded on the
+        // same publication boundary, from the same kind of thread-local.
+        let http = crate::http::stats::snapshot();
+        let io_stats = crate::io::stats::snapshot();
         CoreMetricsSnapshot {
             core_id: self.id,
             local_task_count: self.local_task_count,
@@ -1334,6 +1383,10 @@ impl CpuCore {
             quic_handshakes_accepted: quic.handshakes_accepted,
             quic_handshakes_refused: quic.handshakes_refused,
             quic_connections_active: quic.connections_active,
+            http_connections_accepted: http.connections_accepted,
+            http_connections_drained: http.connections_drained,
+            http_connections_active: http.connections_active,
+            io_kernel_timeouts_fired: io_stats.kernel_timeouts_fired,
         }
     }
 
@@ -3241,8 +3294,8 @@ impl MultiCoreRuntime {
     ///
     /// | promise | miniss semantics | blocking / wait difference | pinning test |
     /// |---|---|---|---|
-    /// | a real signal reaches the runtime | process-wide `sigaction` writes the number into a wake pipe; the kernel picks the thread, unlike the retired `sigwait` form that only blocked the signal in its own thread | the waiter thread blocks in `read(2)`; signal context does one async-signal-safe `write` | `signal_shutdown::sigterm_drains_before_workers_stop` |
-    /// | the drain hook runs before any worker stops | hook on its own thread, worker flags and `Shutdown` messages only after it returns or the window expires | the waiter blocks up to `drain_timeout`, then proceeds | `signal_shutdown::sigterm_drains_before_workers_stop` |
+    /// | a real signal reaches the runtime | process-wide `sigaction` writes the number into a wake pipe; the kernel picks the thread, unlike the retired `sigwait` form that only blocked the signal in its own thread | the waiter thread blocks in `read(2)`; signal context does one async-signal-safe `write` | `signal_shutdown::sigterm_drains_before_workers_stop_and_bounds_the_drain` |
+    /// | the drain hook runs before any worker stops | hook on its own thread, worker flags and `Shutdown` messages only after it returns or the window expires | the waiter blocks up to `drain_timeout`, then proceeds | `signal_shutdown::sigterm_drains_before_workers_stop_and_bounds_the_drain` |
     /// | a drain hook cannot wedge termination | overrun logs a warning and the workers are stopped anyway | returns after the window, never waits on the hook itself | `signal_shutdown::sigterm_drains_before_workers_stop_and_bounds_the_drain` (phase 2) |
     /// | a shard task that never finishes cannot swallow `SIGTERM` | the stop step is this runtime's own `begin_shutdown_with_timeout`: graceful window, then the owner-local forced teardown | bounded by two `SHUTDOWN_JOIN_TIMEOUT` windows after the drain, never unbounded | same escape hatch as `join`; `chaos_harness_tcp` pins the escalation itself |
     /// | a second signal forces exit | `process::exit(1)` from the waiter, also while draining | immediate during the drain; once the bounded stop has begun, that stop's escalation governs | source-level (one signal per test process; see `docs/review/ux-findings.md` UX-5) |
@@ -3563,7 +3616,7 @@ impl MultiCoreRuntime {
     ///
     /// | promise | miniss semantics | blocking / wait difference | pinning test |
     /// |---|---|---|---|
-    /// | returns once every worker exited | every `core_exited` flag set by the owner's exit guard | blocks the control-plane thread; no deadline | `signal_shutdown::sigterm_drains_before_workers_stop` |
+    /// | returns once every worker exited | every `core_exited` flag set by the owner's exit guard | blocks the control-plane thread; no deadline | `signal_shutdown::sigterm_drains_before_workers_stop_and_bounds_the_drain` |
     /// | no trigger, no return | the call waits for the shutdown the caller's lifecycle supplies | unbounded by design; use [`Self::wait_for_shutdown_with_timeout`] when a bound is required | source-level (a timeout on the process lifetime would be the bug) |
     pub fn wait_for_shutdown(&self) {
         self.assert_control_plane("MultiCoreRuntime::wait_for_shutdown");

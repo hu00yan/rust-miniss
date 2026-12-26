@@ -1,5 +1,5 @@
 #[cfg(feature = "tls")]
-mod tls_tests {
+mod tls_flows {
     use futures::io::{AsyncReadExt, AsyncWriteExt};
     use rcgen::generate_simple_self_signed;
     use rust_miniss::net::AsyncTcpStream;

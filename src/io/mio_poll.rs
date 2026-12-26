@@ -546,8 +546,8 @@ fn ftruncate_file(fd: RawFd, len: u64) -> io::Result<CompletionKind> {
 /// Runs on the file thread pool; both ends are pipe ends held by
 /// leases cloned into the job (primary + backend-acquired second).
 /// `waitid(P_PIDFD, ...)` on Linux; every other platform reports
-/// `Unsupported`. Runs on the file thread pool; the pidfd is held by
-/// the slot lease cloned into the job.
+/// `Unsupported`. Runs on the parking pool (it may block until the child
+/// exits); the pidfd is held by the slot lease cloned into the job.
 fn wait_pidfd_file(fd: RawFd, options: i32) -> io::Result<CompletionKind> {
     #[cfg(target_os = "linux")]
     {
@@ -705,7 +705,8 @@ fn fadvise_file(fd: RawFd, offset: u64, len: u64, advice: i32) -> io::Result<Com
 /// no lease: `addr`/`len` validity is the caller's proof for the whole
 /// await (see `fs::advise_memory`).
 /// Kernel `futex(2)` bridge for `Op::FutexWait`/`Op::FutexWake` on
-/// Linux. The public op speaks futex2 flags; the v1 syscall takes
+/// Linux (submitted on the parking pool: a wait can block indefinitely).
+/// The public op speaks futex2 flags; the v1 syscall takes
 /// `WAIT_BITSET`/`WAKE_BITSET` with the bitset as the last argument.
 /// Only the U32 size form bridges (v1 has no U64/U16/U8 futexes);
 /// other sizes report `Unsupported` rather than waiting wrongly.
@@ -833,26 +834,6 @@ fn madvise_range(addr: usize, len: usize, advice: i32) -> io::Result<CompletionK
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "madvise requires Linux",
-        ))
-    }
-}
-
-/// Kernel timeout bridge for the epoll backend: sleep on the file
-/// thread pool, then report the same `ETIME` error shape the io_uring
-/// `IORING_OP_TIMEOUT` CQE carries. Linux-only; other platforms refuse
-/// at submit with `Unsupported` (same gate as the other Linux file ops).
-fn kernel_timeout_bridge(duration: std::time::Duration) -> io::Result<CompletionKind> {
-    #[cfg(target_os = "linux")]
-    {
-        std::thread::sleep(duration);
-        Err(io::Error::from_raw_os_error(libc::ETIME))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = duration;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "kernel timeout requires Linux",
         ))
     }
 }
@@ -1233,6 +1214,19 @@ pub struct MioBackend {
     next_slot_index: std::cell::Cell<u32>,
     /// Thread pool for blocking file I/O operations
     thread_pool: Arc<ThreadPool>,
+    /// Thread pool for parking operations that may block indefinitely
+    /// (`futex_wait`/`futex_waitv`, `waitid`). Separate from `thread_pool` so a
+    /// long or unbounded wait never starves the short file-I/O jobs on the
+    /// same shard; sized to the core count because each parked op is one cheap
+    /// blocked thread. (`kernel_timeout` does not park a thread at all: it is
+    /// a deadline in `io_timers`.) Construction-time only (AGENTS.md MUST #2),
+    /// shard-local like `thread_pool`.
+    parking_pool: Arc<ThreadPool>,
+    /// Pending `Op::KernelTimeout` deadlines on Linux: `(deadline, slot,
+    /// token)` entries, shard-local and owner-thread only. No thread sleeps
+    /// for a timeout — the shard's own `park` wait is shortened to the nearest
+    /// deadline and expiry is delivered as a normal `ETIME` completion.
+    io_timers: UnsafeCell<Vec<(std::time::Instant, usize, IoToken)>>,
     /// Flush requests accepted but not yet handed to the file thread pool.
     /// Shard-local: only the owner thread reads or writes this list.
     flush_groups: UnsafeCell<Vec<FlushGroup>>,
@@ -1290,6 +1284,10 @@ impl MioBackend {
         // Create a small thread pool for blocking I/O operations
         let pool_size = std::cmp::max(2, num_cpus::get() / 4);
         let thread_pool = Arc::new(ThreadPool::new(pool_size));
+        // Parking ops that can block indefinitely get their own pool so they
+        // cannot starve file I/O (see the `parking_pool` field doc).
+        let parking_pool_size = std::cmp::max(2, num_cpus::get());
+        let parking_pool = Arc::new(ThreadPool::new(parking_pool_size));
         let (completed_tx, completed_rx) = sync_channel(COMPLETION_QUEUE_CAPACITY);
 
         const WAKEUP_TOKEN_VALUE: usize = usize::MAX - 1;
@@ -1313,6 +1311,8 @@ impl MioBackend {
             io_slot_generations: UnsafeCell::new(Vec::new()),
             next_slot_index: std::cell::Cell::new(1),
             thread_pool,
+            parking_pool,
+            io_timers: UnsafeCell::new(Vec::new()),
             flush_groups: UnsafeCell::new(Vec::new()),
             flush_requests: std::cell::Cell::new(0),
             flush_syscalls: std::cell::Cell::new(0),
@@ -1573,6 +1573,80 @@ impl MioBackend {
         ((generation as u64) << 32) | slot
     }
 
+    /// Earliest pending `Op::KernelTimeout` deadline on this shard, or `None`
+    /// when no timeout op is in flight. Owner thread only.
+    fn next_io_timer_deadline(&self) -> Option<std::time::Instant> {
+        // SAFETY: shard-local timer list; only the owner thread touches it.
+        unsafe { &*self.io_timers.get() }
+            .iter()
+            .map(|entry| entry.0)
+            .min()
+    }
+
+    /// Delivers every pending `Op::KernelTimeout` whose deadline elapsed as a
+    /// normal `ETIME` error completion (the same shape the io_uring TIMEOUT
+    /// CQE carries) and recycles its slot. Owner thread only; returns the
+    /// number delivered. This is what replaced the one-sleeping-thread-per-
+    /// timeout bridge on Linux: no worker thread is held for the duration of
+    /// a timeout, so timeouts scale with the deadline list, not with threads.
+    fn deliver_expired_io_timers(&self) -> usize {
+        // SAFETY: shard-local timer list; only the owner thread touches it.
+        let timers = unsafe { &mut *self.io_timers.get() };
+        if timers.is_empty() {
+            return 0;
+        }
+        let now = std::time::Instant::now();
+        let mut delivered = 0;
+        let mut index = 0;
+        while index < timers.len() {
+            if timers[index].0 > now {
+                index += 1;
+                continue;
+            }
+            let (_, slot, io_token) = timers.swap_remove(index);
+            // Each table below is shard-local and this runs on the owning
+            // event-loop thread, the sole accessor (same discipline as the
+            // drain paths) — one SAFETY line per block, as the gate requires.
+            // SAFETY: shard-local pending-op slots, owner thread only.
+            let pending_ops = unsafe { &mut *self.pending_ops.get() };
+            // SAFETY: shard-local descriptor leases, owner thread only.
+            let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+            // SAFETY: shard-local extra descriptor leases, owner thread only.
+            let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
+            // SAFETY: shard-local lease-token map, owner thread only.
+            let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
+            // SAFETY: shard-local UDP receive buffers, owner thread only.
+            let udp_recv_buffers = unsafe { &mut *self.udp_recv_buffers.get() };
+            // SAFETY: shard-local mio token table, owner thread only.
+            let mio_tokens = unsafe { &mut *self.mio_tokens.get() };
+            // SAFETY: shard-local active-slot map, owner thread only.
+            let active_mio_slots = unsafe { &mut *self.active_mio_slots.get() };
+            // SAFETY: shard-local free-slot list, owner thread only.
+            let free_slots = unsafe { &mut *self.free_slots.get() };
+            self.recycle_slot(
+                slot,
+                &mut SlotTables {
+                    pending_ops: &mut *pending_ops,
+                    descriptor_leases: &mut *descriptor_leases,
+                    extra_descriptor_leases: &mut *extra_descriptor_leases,
+                    descriptor_lease_tokens: &mut *descriptor_lease_tokens,
+                    udp_recv_buffers: &mut *udp_recv_buffers,
+                    mio_tokens: &mut *mio_tokens,
+                    active_mio_slots: &mut *active_mio_slots,
+                    free_slots: &mut *free_slots,
+                },
+            );
+            // SAFETY: shard-local completion staging; owner thread only.
+            unsafe { &mut *self.completed_local.get() }.push((
+                io_token,
+                Err(IoError::Io(io::Error::from_raw_os_error(libc::ETIME))),
+            ));
+            crate::io::stats::record_kernel_timeout_fired();
+            delivered += 1;
+        }
+        delivered
+    }
+
     fn drain_pool_completions(&self) {
         // SAFETY: shard-local pool completion channel; this thread is its only receiver.
         let completed_rx = unsafe { &mut *self.completed_rx.get() };
@@ -1580,6 +1654,8 @@ impl MioBackend {
         let pending_ops = unsafe { &mut *self.pending_ops.get() };
         // SAFETY: shard-local descriptor leases; this thread is their only accessor.
         let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        // SAFETY: `extra_descriptor_leases` is shard-local and accessed only
+        // by this backend's owner thread, like the primary lease table above.
         let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
         // SAFETY: shard-local lease→token map; this thread is its only accessor.
         let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
@@ -1678,6 +1754,8 @@ impl IoProvider for MioBackend {
         let pending_ops = unsafe { &mut *self.pending_ops.get() };
         // SAFETY: `submit` runs on this backend's owner thread, the sole accessor to descriptor leases.
         let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        // SAFETY: `extra_descriptor_leases` is shard-local and accessed only
+        // by this backend's owner thread, like the primary lease table above.
         let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
         // SAFETY: `submit` runs on this backend's owner thread, the sole accessor to the lease-token map.
         let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
@@ -2060,7 +2138,7 @@ impl IoProvider for MioBackend {
                 }
                 Op::WaitId { fd: _, options } => {
                     let completed_tx = self.completed_tx.clone();
-                    let thread_pool = self.thread_pool.clone();
+                    let thread_pool = self.parking_pool.clone();
                     let waker = self.waker.clone();
                     let io_token_copy = io_token;
                     let worker_lease = descriptor_leases[slot]
@@ -2543,7 +2621,7 @@ impl IoProvider for MioBackend {
                     futex_flags,
                 } => {
                     let completed_tx = self.completed_tx.clone();
-                    let thread_pool = self.thread_pool.clone();
+                    let thread_pool = self.parking_pool.clone();
                     let waker = self.waker.clone();
                     let io_token_copy = io_token;
                     let (addr_copy, val_copy, mask_copy, flags_copy) =
@@ -2601,7 +2679,7 @@ impl IoProvider for MioBackend {
                 }
                 Op::FutexWaitV { entries } => {
                     let completed_tx = self.completed_tx.clone();
-                    let thread_pool = self.thread_pool.clone();
+                    let thread_pool = self.parking_pool.clone();
                     let waker = self.waker.clone();
                     let io_token_copy = io_token;
                     let owned: Vec<(usize, u64, u32)> = entries
@@ -2627,28 +2705,50 @@ impl IoProvider for MioBackend {
                     });
                 }
                 Op::KernelTimeout { duration } => {
-                    let completed_tx = self.completed_tx.clone();
-                    let thread_pool = self.thread_pool.clone();
-                    let waker = self.waker.clone();
-                    let io_token_copy = io_token;
-                    let duration_copy = *duration;
-                    #[cfg(test)]
-                    let test_gate = self.blocking_test_gate();
-                    self.blocking_operations
-                        .set(self.blocking_operations.get() + 1);
-                    thread_pool.execute(move || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        // Deadline-queue path: the pending op occupies its slot
+                        // (so cancel and the termination resource counts see
+                        // it) and the deadline rides the shard-local
+                        // `io_timers` list. `park` shortens its wait to the
+                        // nearest deadline; expiry is delivered by
+                        // `deliver_expired_io_timers` with no thread parked.
+                        let deadline = std::time::Instant::now() + *duration;
+                        pending_ops[slot] = Some((io_token, op));
+                        // SAFETY: shard-local timer list; submit runs on the
+                        // owning event-loop thread.
+                        unsafe { &mut *self.io_timers.get() }.push((deadline, slot, io_token));
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        // Non-Linux never reaches a timer: the promise there is
+                        // `Unsupported`, delivered as an immediate completion.
+                        let completed_tx = self.completed_tx.clone();
+                        let thread_pool = self.parking_pool.clone();
+                        let waker = self.waker.clone();
+                        let io_token_copy = io_token;
+                        let _ = duration;
                         #[cfg(test)]
-                        if let Some(gate) = &test_gate {
-                            gate.before_work();
-                        }
-                        let result = kernel_timeout_bridge(duration_copy).map_err(IoError::Io);
-                        let _ = completed_tx.send((io_token_copy, result));
-                        let _ = waker.wake();
-                        #[cfg(test)]
-                        if let Some(gate) = &test_gate {
-                            gate.after_send();
-                        }
-                    });
+                        let test_gate = self.blocking_test_gate();
+                        self.blocking_operations
+                            .set(self.blocking_operations.get() + 1);
+                        thread_pool.execute(move || {
+                            #[cfg(test)]
+                            if let Some(gate) = &test_gate {
+                                gate.before_work();
+                            }
+                            let result = Err(IoError::Io(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "kernel timeout requires Linux",
+                            )));
+                            let _ = completed_tx.send((io_token_copy, result));
+                            let _ = waker.wake();
+                            #[cfg(test)]
+                            if let Some(gate) = &test_gate {
+                                gate.after_send();
+                            }
+                        });
+                    }
                 }
                 Op::Madvise { addr, len, advice } => {
                     let completed_tx = self.completed_tx.clone();
@@ -3177,8 +3277,15 @@ impl IoProvider for MioBackend {
         if has_mio_token {
             let _ = poll.registry().deregister(&mut source);
         }
+        // A pending `Op::KernelTimeout` also owns an entry in the shard-local
+        // deadline list; removing it here is part of the same cancel, so an
+        // expired deadline can never deliver a completion for a recycled slot.
+        // SAFETY: shard-local timer list; `cancel` runs on the owner thread.
+        unsafe { &mut *self.io_timers.get() }.retain(|&(_, timer_slot, _)| timer_slot != slot);
         // SAFETY: deregistration has completed, and this owner thread is the sole accessor to descriptor leases.
         let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        // SAFETY: `extra_descriptor_leases` is shard-local and accessed only
+        // by this backend's owner thread, like the primary lease table above.
         let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
         // SAFETY: `cancel` runs on the owning event-loop thread, the sole accessor to the lease-token map.
         let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
@@ -3227,6 +3334,7 @@ impl IoProvider for MioBackend {
         // wake it.
         self.dispatch_flush_groups();
         self.drain_pool_completions();
+        self.deliver_expired_io_timers();
         // SAFETY: `park` runs on the owning event-loop thread, so `poll` is ours alone.
         let poll = unsafe { &mut *self.poll.get() };
         // SAFETY: events is shard-local and reused across park calls; poll()
@@ -3251,6 +3359,16 @@ impl IoProvider for MioBackend {
         } else {
             timeout
         };
+        // A pending kernel timeout owns a deadline on this shard: never sleep
+        // past it (no thread sleeps for the timeout itself). `max(50µs)` keeps
+        // an already-nearly-due deadline from turning into a zero-timeout spin.
+        let wait = match self.next_io_timer_deadline() {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                wait.min(remaining.max(Duration::from_micros(50)))
+            }
+            None => wait,
+        };
         // `Poll::poll` in mio 1.0 returns `io::Result<()>`, so the event count
         // is read back from the shared buffer instead of from the return value.
         let parked = match poll.poll(events, Some(wait)) {
@@ -3268,6 +3386,9 @@ impl IoProvider for MioBackend {
                 0
             }
         };
+        // Deadlines that elapsed during the wait complete now, so the caller's
+        // next drain sees them (and a non-zero return wakes the shard loop).
+        let parked = parked + self.deliver_expired_io_timers();
         self.assert_ledger_balanced("mio park tail");
         parked
     }
@@ -3290,6 +3411,7 @@ impl IoProvider for MioBackend {
         // boundary is closed here and handed to the file thread pool.
         self.dispatch_flush_groups();
         self.drain_pool_completions();
+        self.deliver_expired_io_timers();
         // SAFETY: We have exclusive, single-threaded access.
         let poll = unsafe { &mut *self.poll.get() };
         // SAFETY: `events` is shard-local; `drain_completions` runs on the owning thread.
@@ -3298,6 +3420,8 @@ impl IoProvider for MioBackend {
         let pending_ops = unsafe { &mut *self.pending_ops.get() };
         // SAFETY: shard-local descriptor leases; this thread is their only accessor.
         let descriptor_leases = unsafe { &mut *self.descriptor_leases.get() };
+        // SAFETY: `extra_descriptor_leases` is shard-local and accessed only
+        // by this backend's owner thread, like the primary lease table above.
         let extra_descriptor_leases = unsafe { &mut *self.extra_descriptor_leases.get() };
         // SAFETY: shard-local lease→token map; this thread is its only accessor.
         let descriptor_lease_tokens = unsafe { &mut *self.descriptor_lease_tokens.get() };
@@ -4037,6 +4161,9 @@ impl IoProvider for MioBackend {
         // slot, a zero generation, or a generation the ledger no longer
         // names are all dead. A slot the ledger has never covered cannot
         // be live: allocation always installs the entry first.
+        // SAFETY: the generation ledger is shard-local `Cell` storage owned by
+        // this backend on the owner thread; the shared reference cannot alias a
+        // concurrent mutation (same discipline as `recycle_io_slot`).
         let generations = unsafe { &*self.io_slot_generations.get() };
         if token.generation() == 0 {
             return false;

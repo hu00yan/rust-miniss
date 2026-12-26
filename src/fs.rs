@@ -587,7 +587,7 @@ pub async fn futex_waitv(entries: &[FutexWaitVEntry]) -> io::Result<usize> {
 ///
 /// | source semantics | miniss semantics | blocking/wait difference | pinning test |
 /// |---|---|---|---|
-/// | `IORING_OP_TIMEOUT` completes with `-ETIME` when the interval expires | `kernel_timeout` submits one `Op::KernelTimeout` (no descriptor, no lease; the timespec rides the pending op) and surfaces the `ETIME` error unchanged | io_uring: one ring TIMEOUT SQE; epoll: one sleep on the file thread pool, never the shard thread; both report the identical `ETIME` shape. macOS: `Unsupported` | `test_async_file_kernel_timeout_fires_and_linked_read_cancels` |
+/// | `IORING_OP_TIMEOUT` completes with `-ETIME` when the interval expires | `kernel_timeout` submits one `Op::KernelTimeout` (no descriptor, no lease; the timespec rides the pending op) and surfaces the `ETIME` error unchanged | io_uring: one ring TIMEOUT SQE; epoll: one shard-local deadline entry (no thread sleeps for the timeout; the shard's poll wait is shortened to the deadline), never the shard thread; both report the identical `ETIME` shape. macOS: `Unsupported` | `test_async_file_kernel_timeout_fires_and_linked_read_cancels` |
 ///
 /// The linked form (`IORING_OP_LINK_TIMEOUT`) gets no public op: the
 /// timed-cancel promise it would express is already provided by

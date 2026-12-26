@@ -293,9 +293,7 @@ impl Model for LeaseModel {
                 // guard is dead — the forgotten entry surfaces at I4.
             }
             LeaseAction::DeliverAbandon => {
-                if s.pending_abandon.take().is_none() {
-                    return None;
-                }
+                s.pending_abandon.take()?;
                 s.phase = Phase::Quarantined { confirmed: false };
             }
             LeaseAction::Drain => match s.phase {

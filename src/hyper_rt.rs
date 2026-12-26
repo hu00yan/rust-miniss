@@ -567,11 +567,39 @@ where
 #[derive(Clone, Debug)]
 pub struct MinissLocalHyperExecutor {
     runtime: Arc<MultiCoreRuntime>,
+    /// Optional connection scope: the child holds the `done` sender for its
+    /// whole lifetime (the server's completion watch stays open until every
+    /// child future dropped) and is cancelled when the connection's `cancel`
+    /// sender is dropped. Same contract as `MinissHyperExecutor::scoped`,
+    /// for `!Send` child futures.
+    scope: Option<(
+        tokio::sync::watch::Sender<()>,
+        tokio::sync::watch::Receiver<()>,
+    )>,
 }
 
 impl MinissLocalHyperExecutor {
     pub fn new(runtime: Arc<MultiCoreRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            scope: None,
+        }
+    }
+
+    /// Scoped variant for a connection task that owns the completion watch
+    /// (see [`MinissHyperExecutor`]'s `scoped` constructor for the contract):
+    /// child tasks hold the `done` sender until they drop and stop when the
+    /// `cancel` sender is dropped. Used by `HttpServer::http2()` connections
+    /// whose service futures may be `!Send`.
+    pub(crate) fn scoped(
+        runtime: Arc<MultiCoreRuntime>,
+        done: tokio::sync::watch::Sender<()>,
+        cancel: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        Self {
+            runtime,
+            scope: Some((done, cancel)),
+        }
     }
 }
 
@@ -580,6 +608,7 @@ where
     F: Future<Output = ()> + 'static,
 {
     fn execute(&self, fut: F) {
+        let fut = supervised_child(self.scope.clone(), fut);
         // A `!Send` future has exactly one legal home: the shard that built it.
         // There is no fallback transport (shipping it would move a future that
         // may hold the connection's `Rc`-shaped state across cores), so an

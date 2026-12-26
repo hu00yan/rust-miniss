@@ -1589,6 +1589,12 @@ readiness 同步回收、重复 abandon 不双释）由 `cpu::` 全组 20 例保
 全路径单跑（0.13s）与 `quinn_h3::` 组内并行（5/5，6.04s）均绿。本轮 tail 截断未留其
 panic 文本，确切断言行待下次全目标复现时捕获。
 
+**panic 原文（2026-12-25 复现，VM io_uring，`--test-threads=1` 全量套件）**：
+`quinn_h3::quinn_and_h3_quinn_run_on_miniss` panicked at `tests/quinn_h3.rs:190:10`:
+`QUIC/H3 exchange timed out: TimeoutError`（该例 5 s 总超时；同一提交当天 3 次
+同命令全量运行 92/92 通过，本轮 91/92 —— 与 QUIC 无关的批次改动未触
+`src/quic*.rs`，仍归入本 open flake 条目；单跑隔离结果另记）。
+
 **定性（inferred）**：该例含 endpoint rebind/migration 竞态（注释自认服务端 accept
 可能在 rebind 后才 poll）与多处 1s `timeout`，并行负载下时序窗收紧，同 findings #39
 的负载敏感类。无证据指向 slot/oracle 本批改动（本批未触 QUIC 代码）。
@@ -1622,3 +1628,98 @@ connection 在 endpoint close 时被直接移除（不等 3×PTO），或 server
 **处置**：open。探针改版已提交（epoll 腿更确定；io_uring 腿失败文本
 保留在案）。`test-regular` 串行形态下该例在 io_uring 腿的历史结果见
 findings #66、S3 及本条。
+
+## DEFER_TASKRUN × multishot recv: 终端 CQE "不到"（2026-12-25，fixed）
+
+**初报（2026-12-25 上午，归因错误）**：把 `DEFER_TASKRUN` + `SINGLE_ISSUER` 提为
+io_uring 默认后，lib 套件两个既有 socket multishot 测试确定性挂死（
+`multishot_peer_close_posts_eof_marker_and_releases_the_slot` 90 s 超时；
+`multishot_ring_exhaustion_terminates_arm_and_republishes_on_pop` 15 s 超时）。
+当时只有 strace（syscall 层）证据：arm 提交后 `io_uring_enter(GETEVENTS)` 一路
+`-ETIME`，于是把现象记成"内核 DEFER_TASKRUN 下不投递终端 CQE"。**这个归因是
+错的**（见下）。
+
+**eBPF 时间线（2026-12-25 晚，root cause；工具
+`scripts/ebpf/io_uring_completion_timeline.bt <comm>`，原始日志存
+`bench/results/uring-flags-2026-12-25/ebpf-*.log`）**：
+
+- peer-close 场景（DEFER）：提交 enter 内 `io_submit_sqes → io_issue_sqe →
+  io_recv(-EAGAIN) → io_arm_poll_handler → io_req_local_work_add`；数据 CQE
+  由 `io_fill_cqe_aux` 投递（ret=1）。下一次 GETEVENTS enter：
+  `io_cqring_wait → io_run_local_work → io_poll_task_func → io_req_task_complete
+  → __io_submit_flush_completions`，`io_cqring_wait_ret=0`（终端 CQE 已入队）。
+  **内核两个 CQE 都投了**。
+- 用户侧逐轮打印（临时探针）：DEFER 下 iter1 `results=1`（`final-bytes`），
+  iter2 `results=1`（空 EOF 标记）。`queued_results` 是 **pop**，而旧测试循环
+  `let results = queued_results(...); if results.len() >= 2 { break }` 每轮
+  把上一轮结果丢掉 —— DEFER 下数据 CQE 在 submit enter 入队、终端 CQE 在下一
+  次 park 的 local work 入队，分两轮到达，就永远凑不齐 2。非 DEFER 时
+  `io_req_normal_work_add` 的 normal task_work 在每个 `write`/`close` 系统调用
+  退出时跑，两个 CQE 在同一轮到达，恰好掩盖了测试 bug。初报里"只有 strace"
+  在 syscall 层看到的只有 wait 返回 `-ETIME`（用户态早把 CQE 取走却丢弃了），
+  因此误判为内核不投递。
+- ring-exhaustion 场景（对照 COOP / DEFER 两条时间线）：COOP 下每次 `write`
+  退出都跑 task_work，4 字节小写被拆成 4 个 4 字节 CQE + ENOBUFS；DEFER 下 local
+  work 只在 park 的 GETEVENTS 里跑，5 次写已合流成 20 字节，一次 recv 进一只
+  buffer、再读到 EOF。两种都是合法内核语义；原断言"4 个 4 字节 chunk"依赖的是
+  task_work 时机，不是 runtime 契约。
+
+**修复**：
+- 两个测试循环改为跨轮累加（`results.extend(queued_results(...))`）并加 5 s
+  有界断言（挂死变成按名失败）。
+- ring-exhaustion 改为写 5 个 **64 字节**（= buffer 大小）块：每只 buffer 恰被
+  一次 recv 消费，第 5 次必然 ENOBUFS —— COOP/DEFER 两种时机下都确定性得到
+  4×64B + ENOBUFS（4 字节写入会因合流而依赖时机）。
+- 新钉 `defer_taskrun_multishot_recv_delivers_both_cqes_across_drain_rounds`
+  （显式 DEFER+SINGLE 请求，断言数据 CQE 与空 EOF 标记 500 ms 内按序到达、槽与
+  租约归零）。变异验证：backend 丢掉 EOF marker 时，该钉与 peer-close 测试都按名
+  失败。
+- 默认提升落地：`DEFER_TASKRUN` + `SINGLE_ISSUER` auto-on（`COOP_TASKRUN` 回
+  opt-in），`Requires` 规则加"auto 依赖方遇显式 off 让位"（`SINGLE_ISSUER=off`
+  不再启动报错），plain-ring 回退阶梯改为"taskrun 旗标全非显式 on 才回退"；
+  VM lib 套件 258/258 通过。
+
+**处置**：fixed。初报的"内核不投递"作废；教训：syscall 层 strace 只能证明"没取到"，
+完成路径的 ground truth 要用 kprobe 时间线（`scripts/ebpf/
+io_uring_completion_timeline.bt`），且测试辅助函数若会 **pop**，消费循环必须
+累加、界限必须有界（挂死 → 按名失败）。
+
+## DEFER_TASKRUN：忙 shard 不 park 时 deferred local work 永不运行（2026-12-25，fixed）
+
+**现象（measured）**：关闭上一条（测试累加 bug）后，在给出的
+`DEFER_TASKRUN` + `SINGLE_ISSUER` 默认下跑 VM io_uring 全套件，`test_io` 的
+`readiness_guard_cross_thread::{foreign_thread_drop_reaches_the_owner_shard,
+reserved_arm_foreign_drop_uses_the_retirement_lane}` 失败，bounded wait 5 s
+超时：ledger `descriptor_leases_held` / `pending_ops_live` 停在高 1 的位置
+（异线程 drop 的 `CancelIoToken` 已路由到 owner，但被取消的 `PollAdd` 的终端
+CQE 没来，`cancel_and_discard` 之后槽位一直 `discarded=true`）。这两例用
+`keep_shard_awake` 让 shard 全程不进入 `park`（保持 ready queue 非空）。
+
+**根因（kernel 语义 + 我们的 flush 形态）**：`DEFER_TASKRUN` 把 task work 推迟到
+"带 `GETEVENTS` 的 `io_uring_enter`"（io_uring_setup(2) 与内核
+`io_cqring_wait`/enter 路径）。我们的 `UringBackend::do_flush` 走
+`ring.submit()` = `io_uring_enter(to_submit=N, min_complete=0, flags=0)` ——
+**不带 GETEVENTS**；`park` 的等待 enter 带 GETEVENTS，所以空闲 shard 没问题。
+忙 shard（ready queue 一直非空、`begin_sleep` 为 false）从不 `park`，于是
+`io_submit_sqes` 期间产生的 deferred local work（poll-cancel 的完成、multishot
+retry 等）永远没人触发。`COOP_TASKRUN` 下 task_work 是 normal task work
+（`TWA_SIGNAL`，任意系统调用退出即跑），所以旧默认下不显现（此前同套件多次
+全绿）。
+
+**修复**：`do_flush` 在 `resolved_features().defer_taskrun` 为真时用
+`Submitter::enter(to_submit, 0, EnterFlags::GETEVENTS, None)` 提交：内核先
+`io_submit_sqes`，再在同一个 enter 里跑 deferred local work
+（`io_run_local_work_locked(ctx, min_complete=0)`），`min_complete=0` 不阻塞、
+不多一次 syscall。`COOP_TASKRUN`/非 DEFER 路径保持 `ring.submit()` 不变。
+
+**钉测试**（两条都由变异验过：把 flush 改回 plain `submit()`）：
+- 新增后端级 `io::uring::tests::defer_taskrun_flush_runs_deferred_local_work_without_park`
+  （[src/io/uring.rs]）：显式 DEFER 请求，arm 一个 pipe `PollAdd`、`cancel(token)`，
+  之后**只** `flush_logged()` + `drain_completions()`、从不 `park`——终端完成与
+  ledger 释放必须在 2 s 内完成；plain-submit 变异下 2.01 s 按名失败。
+- 既有 `readiness_guard_cross_thread` 两例 busy-loop 测试即真实场景回归钉：
+  plain-submit 变异下 5 s 上限失败（本次 12.03 s 总耗时）。
+
+**处置**：fixed。与上一节一并构成 `DEFER_TASKRUN` 默认化的前置修复；教训：内核把
+deferred work 绑在"带 GETEVENTS 的 enter"上时，**任何**不走 park 的提交路径都必须
+自带 GETEVENTS，否则忙 shard 上的完成会饥饿——忙循环测试是这类语义的必测腿。

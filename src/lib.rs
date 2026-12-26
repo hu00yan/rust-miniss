@@ -82,7 +82,8 @@ pub use buffer::{Buffer, RentBuffer};
 pub use executor::{Executor, Runtime};
 pub use fs::AsyncFile;
 pub use http::{
-    EchoHandler, HttpConnection, HttpHandler, Method, Request, Response, StaticHandler, StatusCode,
+    EchoHandler, HttpConnection, HttpHandler, HttpServer, HttpServerHandle, Method, Request,
+    Response, StaticHandler, StatusCode,
 };
 pub use hyper_rt::{MinissHyperExecutor, MinissHyperTimer, MinissLocalHyperExecutor};
 pub use io::{
