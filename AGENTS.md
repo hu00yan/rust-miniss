@@ -224,11 +224,18 @@ cargo-mutants，`--file src/quic.rs --file src/multicore.rs`，`--timeout 60`
    构造与 poll，可持 `!Send` 状态）与 SPMR 监控槽位（shard 私写/全局只读）。
    核上工作用 `spawn_local`，外部运行时适配 seam 为 `spawn_detached`；bounded
    owner 路由清理与控制面命令（有界关停、快照）保持有界消息。
-5. 遗留审计清单（由本批涌现审计产生，后续批次处置）：`CoreMessage::CancelIoToken`
-   （消费端无发送点的半成品——由统一机制替代或接线）、`IoRetirementMailbox`
-   （与 core inbox 平行的第二通道——并入统一 OwnerMailbox 后由账本数据决定去留）、
-   每核三重唤醒（unpark/notify/eventfd——登记为单一概念）、
-   `ShardConcurrencyLimitLayer::unlimited()` 的 `usize::MAX` 哨兵（改 `Option<usize>`）。
+5. 遗留审计清单（由本批涌现审计产生；2026-12-26 处置）：
+   - `CoreMessage::CancelIoToken`：**已关闭**——已有发送点（`src/io/readiness.rs`
+     的 `ArmOwner::release` 路由）与消费者（`multicore.rs`），由
+     `readiness_guard_cross_thread` 两例钉住。
+   - `ShardConcurrencyLimitLayer::unlimited()`：**已关闭**——`max: Option<usize>`
+     （`None` 即 unlimited，无 `usize::MAX` 哨兵）。
+   - 每核三重唤醒：**已关闭（登记为单一概念）**——`CoreHandle::wake` /
+     `MultiCoreRuntime::notify_core` 是唯一入口，`CoreWakeup` 文档登记
+     {thread unpark + `WorkerSleepGate` + eventfd（Linux）/ interrupt（非 Linux）}
+     为一次 shard wake 的成对信号（先发布、再 unpark、再门控 eventfd）。
+   - `IoRetirementMailbox`：**open（保留）**——QUIC io 退役的独立有界通道，去留
+     待统一 OwnerMailbox 机制落地时按账本决定（`docs/DECISION_LOG.md` 2026-11-07 条）。
 
 ---
 

@@ -231,7 +231,27 @@ pub(crate) fn begin_admission_on(counter: &Arc<AtomicUsize>) -> Result<Admission
     }
 }
 
-/// Per-shard control-plane wake transport.
+/// Per-shard control-plane wake transport — the transport half of the one
+/// registered shard-wake concept (AGENTS.md 2026-11-08 audit item, closed
+/// 2026-12-26).
+///
+/// Waking a shard is one logical operation: publish the state (message/queue
+/// push, Release), then deliver up to three signals that always travel
+/// together along their paths, in this order:
+/// 1. `thread::unpark()` — wakes a worker parked on the Rust thread-park path
+///    (`CoreHandle::wake`, `MultiCoreRuntime::notify_core`);
+/// 2. this transport's gated eventfd (Linux): `WorkerSleepGate::notify()`
+///    reports whether the worker had entered sleep; only then is the eventfd
+///    written, so an awake worker costs no syscall;
+/// 3. the installed interrupt closure (non-Linux, no parked-worker poll).
+///
+/// A worker sleeps through one path at a time, and the gate closes the race
+/// between deciding to park and a notification arriving (the notification
+/// that wins before `begin_sleep` is consumed there; one that wins after
+/// wakes the eventfd). `CoreHandle::wake` and `MultiCoreRuntime::notify_core`
+/// are the two entry points of this single wake concept; the timer-cancel
+/// outbox uses the transport half directly because its poster holds no
+/// thread handle.
 ///
 /// Owning the sleep gate and the eventfd together behind one `Arc` lets the
 /// control plane hand a notification handle to shutdown and spawn paths
@@ -356,14 +376,23 @@ impl IoRetirementMailbox {
 }
 
 impl CoreHandle {
+    /// One shard wake (the registered single wake concept; see
+    /// [`CoreWakeup`]): the message/state publication has already happened
+    /// (Release), so the thread unpark and the gated io-wait transport always
+    /// run as a pair and a racing sleep observes the publication.
+    #[inline]
+    fn wake(&self) {
+        self.thread.unpark();
+        self.wakeup.notify();
+    }
+
     /// Queue an ordinary bounded message for the shard and wake it.
     #[doc(hidden)]
     pub fn post(&self, message: CoreMessage) -> bool {
         if self.sender.try_send(message).is_err() {
             return false;
         }
-        self.thread.unpark();
-        self.wakeup.notify();
+        self.wake();
         true
     }
 
@@ -394,8 +423,7 @@ impl CoreHandle {
         if self.retirement.queue.push(token).is_err() {
             return false;
         }
-        self.thread.unpark();
-        self.wakeup.notify();
+        self.wake();
         true
     }
 }
@@ -2966,6 +2994,8 @@ impl MultiCoreRuntime {
         Ok(runtime)
     }
 
+    /// The runtime-handle entry of the same single shard-wake concept as
+    /// [`CoreHandle::wake`]: thread unpark + gated io-wait transport.
     #[inline]
     fn notify_core(&self, core_id: usize) {
         self.core_threads[core_id].unpark();

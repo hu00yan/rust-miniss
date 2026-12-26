@@ -416,6 +416,11 @@ are not silently mixed into the implementation batch.
     there; the writev test is simply the only test that makes lease retention
     observable. No timeout was raised and no test was skipped, ignored or deleted;
     (b) was exonerated by the stash control above, and the gate was re-run.
+    2026-12-26：epoll 全量套件（`--no-fail-fast --test-threads=1`）里按既有速率再中
+    一次（`owner drop left a receive operation live: left: 1, right: 0`，现断言行
+    tests/quic_tests.rs:301），测试未改、同批唤醒登记重构行为等价（`CoreHandle::wake`
+    调用序不变）；处置仍为 #41 的测试自身竞态，设计改动见
+    `tasks/epoll-pending-op-not-drained.yaml`。
 
     **Cause proven by measurement.** A temporary probe — an `Arc::strong_count`
     read of the descriptor identity in `Drop for AsyncTcpStream`, plus a print at
