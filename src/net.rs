@@ -54,6 +54,30 @@ impl AsyncTcpListener {
         })
     }
 
+    /// Adopts an already-bound listening socket built by the caller (for
+    /// example one inherited from a supervisor, or created with socket options
+    /// this crate does not expose).
+    ///
+    /// Unlike [`Self::bind`], no `bind(2)`/`listen(2)` is issued: the socket is
+    /// taken over as-is (its backlog, `SO_REUSEPORT` flag and buffer sizes stay
+    /// whatever the caller configured) and only switched to non-blocking mode,
+    /// which the readiness path requires. A descriptor that is not listening is
+    /// not rejected here; it fails at accept time with the error the OS reports
+    /// for it (e.g. `EINVAL`).
+    ///
+    /// Semantics mapping:
+    ///
+    /// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | `tokio::net::TcpListener::from_std` | adopts the descriptor in place, sets `O_NONBLOCK`, issues no bind/listen | never blocks; a socket that is not listening surfaces as the accept error the OS reports | `tcp_listener_from_std_adopts_a_bound_socket` |
+    pub fn from_std(listener: std::net::TcpListener) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            descriptor: RegisteredDescriptor::from_owned(OwnedFd::from(listener)),
+            accept_token: None,
+        })
+    }
+
     /// Asynchronously bind and listen: socket creation, `bind(2)` and
     /// `listen(2)` run as one backend operation
     /// (`Op::SocketBindListener`) on the calling shard instead of

@@ -1050,29 +1050,114 @@ impl MinissGrpcServer {
         // port. Binding shard 0's listener here (on the calling thread) both
         // discovers the ephemeral port and keeps it held until that shard takes
         // ownership, so there is no bind/drop/rebind race.
-        let (bind_addr, mut prebound) = if self.addr.port() == 0 {
+        let (bind_addr, prebound) = if self.addr.port() == 0 {
             let listener = crate::net::AsyncTcpListener::bind_reuse_port(self.addr)?;
             let resolved = listener.local_addr()?;
             (resolved, Some(listener))
         } else {
             (self.addr, None)
         };
+        // Only shard 0 may take the listener bound on the calling thread; the
+        // other shards bind their own SO_REUSEPORT listener inside their task.
+        let mut listeners: Vec<Option<crate::net::AsyncTcpListener>> =
+            (0..cores).map(|_| None).collect();
+        listeners[0] = prebound;
+        self.serve_inner(bind_addr, listeners, factory)
+    }
 
+    /// Like [`Self::serve`], but runs on caller-provided per-core listeners
+    /// instead of binding its own `SO_REUSEPORT` listeners.
+    ///
+    /// `listeners` must hold exactly one [`crate::net::AsyncTcpListener`] per
+    /// worker core, ordered by core id (`listeners[core_id]` is handed to that
+    /// core's accept loop). The handle's [`MinissServerHandle::local_addr`] is
+    /// `listeners[0].local_addr()`, so a caller that needs an ephemeral port
+    /// resolves it on the listener before calling.
+    ///
+    /// Everything else — the bounded startup handshake, the per-core service
+    /// factory, drain, and the fatal-accept sibling stop — is [`Self::serve`]'s
+    /// behaviour unchanged.
+    ///
+    /// Semantics mapping:
+    ///
+    /// | source semantics | miniss semantics | blocking/wait difference | pinning test |
+    /// |---|---|---|---|
+    /// | `serve` with per-core listeners supplied by the embedder | one caller-provided listener per core; no bind/listen is issued | same bounded startup handshake (blocks the calling thread for at most 5 s, never on a worker shard) | `fatal_accept_error_on_one_shard_stops_the_siblings` |
+    pub fn serve_with_listeners<F, S>(
+        &self,
+        listeners: Vec<crate::net::AsyncTcpListener>,
+        factory: F,
+    ) -> std::io::Result<MinissServerHandle>
+    where
+        F: Fn() -> S + Send + Sync + 'static,
+        S: tower_service::Service<
+                http::Request<tonic::body::BoxBody>,
+                Response = http::Response<tonic::body::BoxBody>,
+            > + Clone
+            + Send
+            + 'static,
+        S::Future: Send + 'static,
+        S::Error: IntoGrpcResponse + Send + 'static,
+    {
+        assert_not_on_worker_shard(
+            "MinissGrpcServer::serve_with_listeners (startup handshake blocks the calling thread)",
+        );
+        let cores = self.runtime.cpu_count();
+        if cores == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "runtime has 0 cores",
+            ));
+        }
+        if listeners.len() != cores {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "serve_with_listeners needs one listener per worker core: got {} for {cores} cores",
+                    listeners.len()
+                ),
+            ));
+        }
+        let bind_addr = listeners[0].local_addr()?;
+        let listeners: Vec<Option<crate::net::AsyncTcpListener>> =
+            listeners.into_iter().map(Some).collect();
+        self.serve_inner(bind_addr, listeners, factory)
+    }
+
+    fn serve_inner<F, S>(
+        &self,
+        bind_addr: std::net::SocketAddr,
+        mut listeners: Vec<Option<crate::net::AsyncTcpListener>>,
+        factory: F,
+    ) -> std::io::Result<MinissServerHandle>
+    where
+        F: Fn() -> S + Send + Sync + 'static,
+        S: tower_service::Service<
+                http::Request<tonic::body::BoxBody>,
+                Response = http::Response<tonic::body::BoxBody>,
+            > + Clone
+            + Send
+            + 'static,
+        S::Future: Send + 'static,
+        S::Error: IntoGrpcResponse + Send + 'static,
+    {
+        let cores = self.runtime.cpu_count();
         let (stop_tx, _) = tokio::sync::broadcast::channel(1);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = tokio::sync::watch::channel(());
         let factory = Arc::new(factory);
         let drain_timeout = self.drain_timeout;
 
-        for core_id in 0..cores {
+        for (core_id, listener_slot) in listeners.iter_mut().enumerate().take(cores) {
             let worker_runtime = self.runtime.clone();
             let ready_tx_core = ready_tx.clone();
             let done = DoneGuard(done_tx.clone());
             let mut stop_rx = stop_tx.subscribe();
             let core_factory = factory.clone();
             let stop_tx_core = stop_tx.clone();
-            // Only shard 0 may take the listener bound on the calling thread.
-            let listener = if core_id == 0 { prebound.take() } else { None };
+            // A caller-provided listener (or shard 0's prebound one) is handed
+            // to its core here; `None` means the task binds its own.
+            let listener = listener_slot.take();
 
             let spawn_res = self.runtime.start_on(core_id, move || async move {
                 // Signals `serve` when this worker task has fully exited, on

@@ -323,6 +323,48 @@ fn native_tcp_listener_accept_returns_a_connected_stream() {
     assert_eq!(&echoed, b"ok");
 }
 
+/// `AsyncTcpListener::from_std` adopts a caller-built listening socket as-is:
+/// it issues no bind/listen, sets non-blocking mode, and the adopted listener
+/// accepts a real loopback connection through the same readiness path.
+///
+/// Pin for the `from_std` row in the semantics mapping (MUST #10); it is also
+/// the constructor the fatal-accept pin (`grpc_engine_matrix::
+/// fatal_accept_error_on_one_shard_stops_the_siblings`) uses to build the
+/// socket that fails.
+#[test]
+fn tcp_listener_from_std_adopts_a_bound_socket() {
+    let runtime = Runtime::new();
+    let std_listener = StdTcpListener::bind("127.0.0.1:0").expect("std bind");
+    let mut listener = AsyncTcpListener::from_std(std_listener).expect("from_std");
+    let addr = listener.local_addr().expect("local_addr");
+    assert_ne!(addr.port(), 0, "local_addr must report the adopted port");
+
+    let mut client = StdTcpStream::connect(addr).expect("std connect");
+    client.set_read_timeout(Some(BOUND)).expect("read timeout");
+    std::io::Write::write_all(&mut client, b"hi").expect("std client write");
+
+    runtime.block_on(async {
+        let (mut stream, _peer) = timer::timeout(BOUND, listener.accept())
+            .await
+            .expect("accept on an adopted listener must complete within the bound")
+            .expect("adopted accept");
+        let mut buf = [0u8; 2];
+        timer::timeout(BOUND, stream.read_exact(&mut buf))
+            .await
+            .expect("read on the accepted stream must complete within the bound")
+            .expect("accepted-stream read");
+        assert_eq!(&buf, b"hi");
+        timer::timeout(BOUND, stream.write_all(b"ok"))
+            .await
+            .expect("write must complete within the bound")
+            .expect("accepted-stream write");
+    });
+
+    let mut echoed = [0u8; 2];
+    client.read_exact(&mut echoed).expect("std peer read");
+    assert_eq!(&echoed, b"ok");
+}
+
 // ─── Datagram socket: native async fn, already `Send + Sync` ───────────────
 
 #[test]

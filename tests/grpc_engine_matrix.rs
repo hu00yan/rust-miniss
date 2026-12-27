@@ -500,3 +500,87 @@ async fn engine_shutdown_waits_for_inflight_handler_drop() {
         "server reported completion with a live handler future"
     );
 }
+
+/// A fatal accept error on one shard terminates that shard's accept loop AND
+/// stops the sibling shards' accept loops, so the server's completion watch
+/// closes without any shutdown signal (findings #61).
+///
+/// Shard 1 gets a socket that is bound but never put into listen state, so its
+/// `accept(2)` fails with `EINVAL` — non-transient for the gRPC accept loop —
+/// while shard 0 has a healthy listener that is idle (no connections). Nothing
+/// calls `shutdown`: the watch closing proves the fatal exit broadcast reached
+/// shard 0 and stopped its loop. Without the sibling stop, shard 0 stays in
+/// its idle accept forever and the bounded wait below fails by name.
+///
+/// Mutation check (performed then reverted): deleting the
+/// `stop_tx_core.send(())` broadcast makes this test fail at the bound.
+#[test]
+fn fatal_accept_error_on_one_shard_stops_the_siblings() {
+    let runtime = MultiCoreRuntime::new(Some(2)).expect("two worker cores");
+
+    let good =
+        rust_miniss::net::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .expect("bind the healthy shard listener");
+    let addr = good.local_addr().expect("healthy listener local_addr");
+    let broken = rust_miniss::net::AsyncTcpListener::from_std(bound_but_not_listening())
+        .expect("adopt the not-listening socket");
+
+    let server = rust_miniss::grpc::MinissGrpcServer::new(runtime.clone(), addr);
+    let handle = server
+        .serve_with_listeners(vec![good, broken], || {
+            tonic::service::Routes::new(EchoServer::new(DefaultEcho))
+        })
+        .expect("serve_with_listeners");
+
+    // No shutdown signal: the fatal accept on shard 1 must stop shard 0 by
+    // itself, after which every DoneGuard drops and the watch closes.
+    let stopped = runtime.block_on(async {
+        rust_miniss::timer::timeout(Duration::from_secs(5), handle.wait_stopped()).await
+    });
+    assert!(
+        stopped.is_ok(),
+        "a fatal accept error on one shard did not stop the sibling shard's accept loop \
+         within 5 s (findings #61)"
+    );
+
+    // The drain is complete and the handle still reports it.
+    assert!(handle.shutdown_with_timeout(Duration::from_secs(1)));
+
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .expect("runtime shutdown");
+    runtime.join().expect("runtime join");
+}
+
+/// A TCP socket bound to an ephemeral loopback port but never put into listen
+/// state: `accept(2)` on it fails with `EINVAL` on both Linux and macOS.
+fn bound_but_not_listening() -> TcpListener {
+    use std::os::fd::FromRawFd;
+    // SAFETY: a fresh AF_INET/SOCK_STREAM socket owned by this function until
+    // it is handed to the returned `TcpListener`.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(
+        fd >= 0,
+        "socket(2) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `sockaddr_in` is a plain C struct of integers; zero is its
+    // documented initial state for `bind` after the family/addr/port fields
+    // are filled in below.
+    let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sin.sin_family = libc::AF_INET as libc::sa_family_t;
+    sin.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+    sin.sin_port = 0;
+    // SAFETY: `sin` is a valid initialized `sockaddr_in` and `fd` is a live
+    // socket descriptor; the address only needs to be readable for the call.
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            &sin as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "bind(2) failed: {}", std::io::Error::last_os_error());
+    // SAFETY: `fd` is live and not owned anywhere else.
+    unsafe { TcpListener::from_raw_fd(fd) }
+}

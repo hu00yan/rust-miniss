@@ -933,6 +933,33 @@ are not silently mixed into the implementation batch.
     listener 故障注入 seam（立项深挖；禁止为此悄悄加测试后门）。若该
     seam 长期不立项，则该行为只能作为 best-effort 健壮性而非承诺对待。
 
+    **修复记录（2026-12-27，fixed）**：seam 落为两个公开 API（已登记 DECISION_LOG，
+    不是测试后门），故障由 OS 自己产生：
+    - `AsyncTcpListener::from_std(std::net::TcpListener)`（`src/net.rs`）：收养调用者
+      已经 bind 好的 listening socket，不再 bind/listen、只设 `O_NONBLOCK`；附语义
+      映射表。钉：`tests/tokio_io_native.rs::
+      tcp_listener_from_std_adopts_a_bound_socket`（收养后经同一 readiness 路径真实
+      回环 accept/echo）。
+    - `MinissGrpcServer::serve_with_listeners(listeners: Vec<AsyncTcpListener>, factory)`
+      （`src/grpc.rs`）：每核一个调用者提供的 listener，其余行为（有界启动握手、
+      每核 factory、drain、fatal-accept sibling stop）与 `serve` 完全相同；`serve`
+      内部重构为 `serve_inner` 共用同一段代码而非复制。附语义映射表。
+    - 故障注入方式：把一个 `bind(2)` 过但未 `listen(2)` 的 socket 交给 shard 1，
+      `accept(2)` 返回 `EINVAL`（Linux 与 macOS 实测均为 22），对 gRPC accept loop
+      是致命错误（`is_transient` 不含它）。
+    - 钉：`tests/grpc_engine_matrix.rs::
+      fatal_accept_error_on_one_shard_stops_the_siblings` —— 2 核：shard 1 的
+      listener 每次 accept 立刻 `EINVAL`，shard 0 健康且空闲（无连接、无 shutdown
+      信号）；断言 `handle.wait_stopped()` 在 5 s 有界窗口内自行完成（watch 关闭
+      仅当所有 DoneGuard 掉落），随后 `shutdown_with_timeout(1 s) == true`。
+    - 变异：把 `stop_tx_core.send(())` 改成空操作 ⇒ 该钉在 5 s 上界按名失败
+      （实测 5.02 s），恢复后绿。
+    - 验证：macOS/kqueue、VM io_uring、VM epoll 三腿两钉均绿；VM io_uring
+      `test_protocols` 95/95、`clippy --all-targets -D warnings` 绿；host clippy
+      默认与 all-features 绿、`cargo fmt --check` 绿。
+
+    处置：fixed。
+
 62. **配方 panic 隔离依赖 unwind 语义** (2026-11-08, MiMo R2 note):
     `src/multicore.rs` 的 `catch_unwind` 配方隔离在 `panic=abort` profile
     下不成立（直接 abort，无“记日志继续”）；`multicore_tests` 绿跑时
