@@ -372,11 +372,17 @@ nightly:
 test-full: nightly
 
 # Reference-model and production-linked differential tests. The current slice
-# covers generational TaskArena behavior; operation/kernel protocols remain
-# split between pure models and backend-specific regression tests until a
-# deterministic fake backend is available.
+# covers generational TaskArena behavior; operation/kernel protocols are
+# exercised by the deterministic simulator (`just sim`, docs/SIMULATOR.md).
 test-differential:
     cargo test --test runtime_safety_models
+
+# Deterministic simulator (TigerBeetle/VOPR-style virtual-time kernel under the
+# production single-shard loop: fault injection, replay, shrink, liveness and
+# quiescence oracles). Tier 2: kept out of `just fast` per the Tier-1 negative
+# list (protocol-sim tests). Design: docs/SIMULATOR.md.
+sim:
+    cargo test --test deterministic_sim -- --test-threads=1
 
 # [DRAFT — Tier 1 重定义见 `fast`/`test-fast`;此处保留旧定义注释:
 # Fast local safety loop. It excludes Loom, Miri, the separate long Linux

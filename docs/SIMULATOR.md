@@ -1,0 +1,197 @@
+# Deterministic simulator
+
+`rust_miniss::sim` is a TigerBeetle/VOPR-inspired deterministic simulator for
+the single-shard runtime. It runs the **production** event loop
+(`CpuCore::run_one_turn` — task arena, ready/owner queues, wakers, `IoFuture`
+and `ReadinessArm` slot protocols, the timer wheel, `ResourceLedger`) against a
+simulated kernel on a virtual timeline. There are no OS descriptors, threads,
+wall-clock reads or syscalls in a run, so the same input always produces the
+same trace.
+
+The design borrows four ideas from TigerBeetle's VOPR, not its code:
+
+1. **Simulation, not mocking**: the production loop and futures run unmodified;
+   only the kernel boundary (`IoProvider`/`EventLoopDriver`) and the clock are
+   simulated.
+2. **One seeded decision stream** drives every nondeterministic choice (latency,
+   faults, shuffles, workload draws). Same seed + same scenario = same run.
+3. **Fault injection** models legal kernel behaviours (rejections, errors, short
+   transfers, reordering, latency) so the runtime is exercised where unit tests
+   cannot reach.
+4. **Oracles and replay**: liveness (no stuck task), quiescence (no leaked
+   resource), accounting invariants and workload oracles run on every boundary.
+   A failure is a journal that can be replayed and shrunk.
+
+Scope note: this is a runtime simulator, not a database state-machine
+simulator. The QUIC protocol layer keeps its own deterministic world in
+`tests/common/quic_sim`; the two are complementary (the simulator models the
+kernel below the runtime, the QUIC harness models IP/UDP below quinn-proto).
+
+## Files
+
+| file | role |
+|---|---|
+| `src/clock.rs` | Timer-path clock seam: `clock::now()` is `Instant::now()` in production and the current virtual instant while a `VirtualClockGuard` is installed. Used by `SleepFuture`, `Interval` and `TimerWheel`. |
+| `src/sim/rng.rs` | Self-contained xoshiro256** PRNG seeded by splitmix64 plus `DecisionSource` (record / replay / shrink journal). No dependency on `rand`'s stream stability. |
+| `src/sim/kernel.rs` | Simulated kernel: pipes, synthetic fd table, op machine, both backend protocols, fault injection, trace digest, `SimIoProvider`, `SimDriver`, counters, invariants. |
+| `src/sim/mod.rs` | Public API: `Simulator`, `SimContext`, `SimConfig`, `SimFaults`, `IoProtocol`, `SimFailure`, `SimReport`, `SimCounters`; run loop, oracles, replay, shrink; semantics mapping table. |
+| `src/multicore.rs` | Simulator-only `pub(crate)` seams: `CpuCore::new_for_sim`, `sim_spawn_local`, `sim_termination_snapshot`. Production startup, spawn and snapshot paths are unchanged. |
+| `tests/deterministic_sim.rs` | Tier-2 integration pins (see below). |
+
+## Determinism contract
+
+* **Virtual time.** The kernel owns a microsecond clock anchored at simulator
+  construction. Before each turn the simulator installs the current virtual
+  instant through `clock::VirtualClockGuard`, so production timer deadlines and
+  the timer wheel's idle fast-forward read the same timeline that
+  `SimDriver::now()` returns. Time advances only inside `SimKernel::park` (to
+  the next timed event or by the park timeout, default 1 ms = the timer wheel's
+  resolution). Wall-clock reads that feed metrics (`Instant::now()` around a
+  park/flush) do not affect behaviour and stay real.
+* **Decision journal.** Every draw goes through `DecisionSource`: op latency
+  ranges, fault probabilities, short-transfer sizes, completion shuffles, and
+  workload draws via `SimContext::random_*` / `next_decision`. Recording mode
+  appends each `u64`; replay mode serves the saved journal before falling back
+  to the seeded stream. There is no other randomness source.
+* **Stable iteration.** Kernel state lives in `BTreeMap`/`Vec`; op dispatch is
+  ordered by submission sequence; nothing depends on hash iteration order.
+* **Trace digest.** Every kernel event (pipe opened, submit/reject/complete/
+  cancel/close/park) is folded into a 64-bit FNV-style digest in order.
+  `SimReport::trace_digest` is a pure function of the seed, scenario and
+  simulator code, and `same_seed_replays_identically_and_the_digest_is_pinned`
+  pins a golden value (`0x49526f7afecf06cd` for seed 7 + the randomised pipe
+  workload). Changing simulator behaviour requires a deliberate golden update.
+* **No OS in the loop.** No threads, sockets, file descriptors, sleeps, or
+  wall-clock comparisons. Synthetic fds are integers the kernel owns; a
+  `Simulator` is single-threaded and `!Send` by construction.
+
+## Kernel model
+
+### Operations
+
+| `Op` | model | completion |
+|---|---|---|
+| `Nop` | always satisfiable | `Ok(CompletionKind::Nop)` |
+| `Close { fd }` | marks the fd closed and propagates EOF/`EPIPE` to waiters (double close → `EBADF`) | `Ok(CompletionKind::Close)` |
+| `KernelTimeout { duration }` | exact virtual deadline; cancel before expiry retires per protocol | `Err(ETIME)` |
+| `ReadRent { fd, buffer }` | bounded pipe read up to `buffer.read_window()`; waits for data or writer EOF | `Ok(CompletionKind::ReadRent { buffer })` (empty = EOF) |
+| `WriteRent { fd, data }` | bounded pipe write up to free capacity; waits for space; `EPIPE` when the reader closed | `Ok(CompletionKind::WriteRent { bytes_written, data })` (buffer returned unmodified) |
+| `WriteStatic { fd, data }` | same as `WriteRent` without a returned buffer | `Ok(CompletionKind::Write { bytes_written })` |
+| `PollAdd { fd, events, .. }` | one-shot readiness: reader → `POLLIN` on data/writer closed; writer → `POLLOUT` on space/reader closed | `Ok(CompletionKind::PollAdd { events })` |
+
+Any other `Op` is refused at submit with `EOPNOTSUPP` before a token is
+allocated. `PollAdd` is modelled as one-shot even if `multishot` is set.
+
+### Backend protocols
+
+| `IoProtocol` | `uses_completion_io()` | `cancel(token)` while waiting | completion after cancel | counter |
+|---|---|---|---|---|
+| `Completion` (io_uring-like) | `true` | accepted; publishes a terminal `ECANCELED` completion after a drawn latency | `Err(ECANCELED)` | `cancel_completions` |
+| `Readiness` (epoll/kqueue-like) | `false` | accepted; retires synchronously, no completion | none | `readiness_retirements` |
+
+In both protocols a cancel arriving after the terminal completion was already
+queued returns `false`; production `CpuIoState::cancel_and_discard` then waits
+for that terminal completion through its discarded-slot path. The simulator
+drives the production `IoFuture`/`ReadinessArm` drop paths and checks the
+production ledger equations for both protocols.
+
+### Faults (`SimFaults`)
+
+| knob | effect | counter |
+|---|---|---|
+| `latency_us` | inclusive per-op completion latency range (drawn when the result is scheduled); `KernelTimeout` fires at its exact deadline | — |
+| `max_io_chunk` | cap on bytes per read/write completion (`0` = unlimited); forces partial I/O and backpressure | `short_transfers` |
+| `reject_submit_pct` | submit returns `ENOMEM` before admission (no token, no ledger entry) | `rejected_submits` |
+| `io_error_pct` | a satisfiable read/write completes with `EIO` instead of moving bytes | `injected_io_errors` |
+| `short_io_pct` | a transfer that could move more than one byte moves a drawn shorter prefix | `short_transfers` |
+| `shuffle_ready` | completions due at the same instant are delivered in a drawn permutation | — |
+
+Faults are only injected at legal points: an error is drawn when a transfer
+executes, never as a lost completion or a duplicated CQE. A rejected submit
+leaves no token and no ledger entry.
+
+### Not modelled (yet)
+
+Single shard only (no cross-core messages/retire mailbox), synthetic fds with
+no real descriptors or leases, no filesystem/`Accept`/`Connect`/`RecvMultishot`/
+fixed buffers, no TLS/HTTP/QUIC layers, no crash/restart, no task-poll-order
+randomisation beyond completion ordering. Only the core timer path
+(`SleepFuture`/`Interval`/`TimerWheel`) is virtualised; wall-clock reads in
+metrics, gRPC/HTTP readiness helpers, signal timers and QUIC's `MinissSleep`
+stay real (they run only inside those layers, which the simulator does not
+model yet).
+
+## Oracles
+
+Checked at every turn boundary before the next turn runs:
+
+| oracle | detection | failure |
+|---|---|---|
+| workload | `SimContext::fail(tag)` (first tag wins); failure is delivered as a value, not a panic — production `CpuCore` isolates task panics, and a `'static` tag is what shrink compares | `SimFailure::Oracle(tag)` |
+| kernel invariant | `SimKernel::check_invariants`: `submitted == terminal_delivered + live_ops`, `terminal_delivered == ok + err + readiness_retirements`, ledger live/acquire/release match, pipe `written - read == buffered`, `buf.len() <= capacity` | `SimFailure::Invariant(tag)` |
+| residue | no tasks remain (`task_arena_len == 0`) but the production `CoreTerminationSnapshot` is not zero (tasks/timers/ops/messages/resources) | `SimFailure::Residue` |
+| stuck (liveness) | tasks remain, yet no ready/owner work, no timer, no inbox message and no timed kernel event (ready op or timeout) exists — a lost wakeup or deadlock instead of a hang | `SimFailure::Stuck` |
+| budget | `max_steps` turns elapsed without reaching one of the above | `SimFailure::BudgetExhausted` |
+
+The production quiescence snapshot also covers the `ResourceLedger` equation
+(`resources.is_balanced_and_empty()`), so a leaked slot or unbalanced
+acquire/release pair shows up as residue.
+
+## Replay and shrinking
+
+`SimReport::decisions` is the journal a run consumed. A report from `run`
+carries the complete stream and `Simulator::replay_scenario(config,
+&report.decisions, build)` reproduces the same trace digest, counters and
+steps.
+
+`Simulator::shrink(config, build, &report)` deletes chunks from the journal
+(halving chunk sizes, bounded to 512 replay attempts) and keeps a deletion
+whenever the same `SimFailure` value still reproduces. `build` must rebuild the
+scenario from `&mut Simulator` alone. A shortened journal is allowed to draw
+its tail from the seeded stream; the returned report's `decisions` is that
+shortened journal, replaying it reproduces the same failure and digest, and the
+result is idempotent under replay.
+
+## Running
+
+```bash
+just sim                                  # cargo test --test deterministic_sim -- --test-threads=1
+cargo test --test deterministic_sim       # same pins, default harness
+cargo test --lib sim::rng                 # pure PRNG/journal unit tests (Tier 1)
+```
+
+The integration target is Tier 2 (`test-regular` runs it): it is deterministic
+and takes ~1 s, but AGENTS.md's Tier-1 rule excludes protocol-sim style tests
+from `just fast`. The only Tier-1 part is the pure RNG/journal unit test in
+`src/sim/rng.rs`.
+
+## Adding a workload
+
+1. Build fresh state inside the `build(&mut Simulator)` closure (or a setup
+   function) from `sim.context()`, `sim.open_pipe`, and `sim.spawn`. Nothing may
+   rely on captured mutable state so `shrink` can rebuild the scenario.
+2. Draw every random choice through `SimContext` (`random_below`,
+   `random_range`, `next_decision`) so it is journaled and shrinkable.
+3. Report oracle failures with `ctx.fail("tag")`; never panic for an oracle
+   failure (task panics are isolated and swallowed by production `CpuCore`).
+4. Close simulated fds you create (retry a submit rejection — `ENOMEM` is a
+   legal injected fault) and let dropped futures retire before the task ends; a
+   stray timer or pending op after all tasks finish is reported as residue.
+5. Keep all waits bounded by the simulator's step budget / virtual time; never
+   use wall-clock sleeps or threads in the scenario.
+
+## Pinning tests (`tests/deterministic_sim.rs`)
+
+| test | promise |
+|---|---|
+| `same_seed_replays_identically_and_the_digest_is_pinned` | same seed reproduces digest/journal/counters/steps; golden digest; different seed diverges |
+| `decision_journal_replay_reproduces_the_run` | journal replay is exact; truncated journals fall back and stay reproducible |
+| `faulty_pipe_workload_quiesces_with_exact_bytes_across_seeds` | 16 seeds × both protocols with all faults enabled quiesce, bytes are prefix-safe and exact when lossless; rejection/error/short faults all fire |
+| `cancellation_retires_ops_on_both_protocols` | dropping a pending `IoFuture` retires cleanly under both cancel protocols |
+| `dropping_an_unpolled_completed_future_still_retires_cleanly` | an unpolled completed future is reclaimed on drop |
+| `readiness_arm_completes_when_peer_writes_and_drop_retires` | production `ReadinessArm` receives `POLLIN` and a dangling arm retires on drop |
+| `timers_and_kernel_timeouts_respect_virtual_deadlines` | `sleep` and `Op::KernelTimeout` respect virtual deadlines; cancelling a timeout delivers no `ETIME` |
+| `stuck_workload_is_reported_not_hung` | a stranded task returns `SimFailure::Stuck` in one turn instead of hanging |
+| `residue_is_reported_when_a_task_leaves_a_timer` | a forgotten timer after task completion returns `SimFailure::Residue` |
+| `shrink_reduces_a_failing_decision_journal` | shrink produces a shorter journal with the same failure, idempotent under replay |
+| `injected_faults_appear_in_counters` | 100% submit-rejection and I/O-error faults produce their exact errors and counters |

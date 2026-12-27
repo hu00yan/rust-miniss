@@ -36,7 +36,7 @@ impl std::fmt::Debug for SleepFuture {
 impl SleepFuture {
     pub fn new(duration: Duration) -> Self {
         Self {
-            deadline: Instant::now() + duration,
+            deadline: crate::clock::now() + duration,
             timer_id: None,
             registered_waker: None,
             fallback_triggered: false,
@@ -62,7 +62,7 @@ impl SleepFuture {
             self.cancel_registration();
             self.registered_waker = None;
         }
-        if Instant::now() >= self.deadline {
+        if crate::clock::now() >= self.deadline {
             self.cancel_registration();
             return Poll::Ready(());
         }
@@ -92,7 +92,7 @@ impl SleepFuture {
                     let deadline = self.deadline;
                     let waker_clone = cached_waker;
                     std::thread::spawn(move || {
-                        let now = Instant::now();
+                        let now = crate::clock::now();
                         if deadline > now {
                             std::thread::sleep(deadline - now);
                         }

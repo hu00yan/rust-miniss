@@ -9,13 +9,13 @@ impl Interval {
     pub fn new(duration: Duration) -> Self {
         Interval {
             period: duration,
-            next_tick: Instant::now() + duration,
+            next_tick: crate::clock::now() + duration,
         }
     }
 
     pub async fn tick(&mut self) {
         loop {
-            let now = Instant::now();
+            let now = crate::clock::now();
             if now >= self.next_tick {
                 self.next_tick += self.period;
                 return;

@@ -100,7 +100,7 @@ impl TimerWheel {
             resolution_ms,
             num_slots,
             current_tick: 0,
-            start_time: Instant::now(),
+            start_time: crate::clock::now(),
             pending_timers: 0,
             _local: std::marker::PhantomData,
         }
@@ -119,7 +119,9 @@ impl TimerWheel {
         // If the wheel was idle with no pending timers, fast-forward current_tick
         // to the present time so distance and rounds are calculated relative to now.
         if self.pending_timers == 0 {
-            self.current_tick = self.current_tick.max(self.instant_to_tick(Instant::now()));
+            self.current_tick = self
+                .current_tick
+                .max(self.instant_to_tick(crate::clock::now()));
         }
 
         // Use ceiling division: ensures the deadline tick is strictly at or after `at`.

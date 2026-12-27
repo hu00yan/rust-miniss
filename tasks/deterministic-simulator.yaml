@@ -1,0 +1,104 @@
+id: deterministic-simulator
+title: TigerBeetle-style deterministic simulator for the single-shard runtime
+status: active
+baseline: 4a10e54
+
+# Design / grill
+# - Goal: land a deterministic, replayable, fault-injecting simulator that
+#   drives the PRODUCTION single-shard event loop (CpuCore::run_one_turn +
+#   IoProvider/EventLoopDriver + timer wheel + ResourceLedger) on a virtual
+#   clock, with oracles for liveness (stuck), quiescence/residue, accounting
+#   invariants, workload oracles, seed/journal replay and failure shrinking.
+# - Borrowed from TigerBeetle's VOPR, not ported: one seeded decision stream,
+#   legal fault injection at the kernel seam, oracles at every boundary,
+#   replayable failure input, shrink. Scope is the runtime, not a database
+#   state machine; QUIC keeps tests/common/quic_sim.
+# - Design constraints from AGENTS.md:
+#   * MUST #2: no runtime/executor creation at request time -> simulator owns
+#     one CpuCore assembled by a pub(crate) constructor; no MultiCoreRuntime.
+#   * MUST #3/#6: the simulator is single-threaded; workload state is Rc<RefCell>
+#     shard-local; no locks/atomics added.
+#   * MUST NOT #10: register clock seam + sim seams + sim module types here.
+#   * Tier 1 negative list: simulator integration pins are Tier 2 (protocol-sim
+#     excluded from just fast); src/sim/rng.rs unit tests are pure math.
+#   * No new dependency: self-contained xoshiro256**/splitmix64 PRNG.
+# - Kernel scope: synthetic fds + bounded pipes, ops Nop/Close/KernelTimeout/
+#   ReadRent/WriteRent/WriteStatic/PollAdd, both backend protocols
+#   (Completion ECANCELED vs Readiness synchronous retire), faults
+#   (latency/reject/error/short/chunk/shuffle), virtual timers via clock seam.
+# - Oracles: SimFailure::{Oracle,Invariant,Stuck,Residue,BudgetExhausted};
+#   production CoreTerminationSnapshot::is_zero gates residue/quiescence;
+#   kernel check_invariants gates op/ledger/pipe accounting.
+# - Replay/shrink: DecisionSource records every draw; SimReport::decisions
+#   replays exactly; shrink deletes journal chunks while the same SimFailure
+#   reproduces (bounded 512 replay attempts).
+# Architecture audit (MUST #8): production-side changes are a clock seam
+# (`clock::now()` on the timer path: SleepFuture/Interval/TimerWheel; identical
+# to Instant::now() when no guard is installed) and three pub(crate)
+# simulator-only CpuCore methods (new_for_sim, sim_spawn_local,
+# sim_termination_snapshot). No shared state, locks, atomics, runtime creation
+# in production paths, blocking calls, or cross-core traffic. The simulator
+# itself is single-threaded and only runs in tests.
+#
+# Emergent-concept registration (MUST NOT #10) — final:
+# - `crate::clock` (`now`, `VirtualClockGuard`): necessity = deterministic
+#   virtual time for production timer code without wall-clock reads; production
+#   default is byte-identical `Instant::now()`.
+# - `CpuCore::new_for_sim` / `sim_spawn_local` / `sim_termination_snapshot`:
+#   necessity = drive the production single-shard loop from the simulator with
+#   !Send tasks and read the existing quiescence snapshot without a runtime or
+#   an inbox; production paths untouched.
+# - `rust_miniss::sim` public types: `Simulator`, `SimContext`, `SimConfig`,
+#   `SimFaults`, `IoProtocol`, `SimFailure`, `SimReport`, `SimCounters`;
+#   private: `SimKernel`, `SimIoProvider`, `SimDriver`, `SimEvent`,
+#   `DecisionSource`, `SimRng`, pipe/op models. Necessity = the requested
+#   simulator surface; `SimulatedLoopDriver` stays as-is (synthetic completion
+#   counter used by existing loop unit tests).
+# - `tests/deterministic_sim.rs` pins (11 tests) and `just sim` recipe.
+# - No new cargo dependency.
+
+allowed_files:
+  - tasks/deterministic-simulator.yaml
+  - src/clock.rs
+  - src/sim/
+  - src/lib.rs
+  - src/timer/mod.rs
+  - src/timer/sleep.rs
+  - src/timer/interval.rs
+  - src/multicore.rs
+  - tests/deterministic_sim.rs
+  - Cargo.toml
+  - justfile
+  - scripts/test-affected-mapping.yaml
+  - docs/SIMULATOR.md
+  - docs/DECISION_LOG.md
+  - README.md
+  - README_CN.md
+
+validation:
+  - cargo test --test deterministic_sim -- --test-threads=1
+  - just fast
+  - cargo clippy --all-targets -- -D warnings
+  - cargo clippy --all-targets --all-features -- -D warnings
+  - ./scripts/check_unsafe_safety.sh
+  - ./scripts/audit_architecture.sh
+  - just docs-audit
+
+## Verification (2026-12-27)
+
+- `cargo test --test deterministic_sim -- --test-threads=1`: 11/11 green
+  (~1.1 s); golden trace digest pinned for seed 7 + adversarial faults
+  (`0x49526f7afecf06cd`), identical across processes; 16 seeds × both protocols
+  with all faults fire rejection/error/short counters and reach zero snapshot.
+- `cargo test --lib`: rng/journal unit tests (3) green in Tier 1 (pure math).
+- `just fast` green; `just check` green (fmt, clippy default, all-features
+  check, backend compile matrix, full regular suite incl. this target,
+  docs-audit); clippy `--all-features` clean; unsafe-audit CLEAN; arch-audit
+  rc=0; `cargo test --doc -- sim` 1/1.
+- VM Linux (kernel 7.2.12-orbstack), same pins: io_uring leg 11/11 (1.31 s,
+  exercises the fused `drain_completions_fused` path) and epoll leg
+  (`MINISS_IO_BACKEND=epoll`) 11/11 (2.02 s, non-fused path); the golden digest
+  asserted in `same_seed_replays_identically_and_the_digest_is_pinned` matched
+  on macOS/kqueue and both Linux legs (cross-platform determinism).
+- `cargo check --all-targets --all-features` and clippy cover both compiled
+  drain paths; host/VM builds were clean.

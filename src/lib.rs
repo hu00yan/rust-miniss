@@ -56,6 +56,7 @@
 
 pub mod buffer;
 pub mod cancellation;
+mod clock;
 pub mod compat;
 pub mod config;
 pub mod cpu;
@@ -71,6 +72,7 @@ pub mod multicore;
 pub mod net;
 pub mod quic;
 pub mod signal;
+pub mod sim;
 pub mod sync;
 pub mod task;
 pub mod timer;

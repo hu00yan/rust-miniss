@@ -152,6 +152,10 @@ path = "tests/test_protocols.rs"
 name = "test_chaos"
 path = "tests/test_chaos.rs"
 
+[[test]]
+name = "deterministic_sim"
+path = "tests/deterministic_sim.rs"
+
 [[example]]
 name = "hello_world"
 

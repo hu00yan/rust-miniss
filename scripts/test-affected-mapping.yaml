@@ -157,6 +157,13 @@ rules:
     legs:
       - {platform: any, backend: host, cmd: "just docs-audit"}
 
+  # ── 确定性模拟器(virtual clock + kernel model + integration pins) ──
+  - match: ["src/sim/", "src/clock.rs", "tests/deterministic_sim.rs"]
+    comment: "确定性模拟器(2026-12-27):host 双协议套件 + Linux epoll 腿;协议模拟不进 Tier 1"
+    legs:
+      - {platform: any, backend: host, cmd: "cargo test --test deterministic_sim -- --test-threads=1"}
+      - {platform: linux, backend: epoll, cmd: "cargo test --test deterministic_sim -- --test-threads=1"}
+
   # ── crate 根与未细分源码(业主评审 2026-10-31 补) ─────────────
   - match: ["src/lib.rs", "src/"]
     comment: "导出/特性面变化影响一切:全量 host 套件 + epoll 编译检查;绝不跌入文档兜底造成假绿"

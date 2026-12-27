@@ -2063,6 +2063,29 @@ impl CpuCore {
         id: usize,
         io_backend: Box<dyn IoProvider<Completion = IoCompletion>>,
     ) -> Self {
+        Self::new_with_backend(id, io_backend, Duration::from_millis(10))
+    }
+
+    /// Deterministic-simulator constructor (`crate::sim`).
+    ///
+    /// Assembles the same single-shard control state as the unit-test
+    /// constructor, with an explicit park timeout. The simulator drives turns
+    /// through [`Self::run_one_turn`] on its own thread; this is not a
+    /// production startup path (MUST #2: it creates no runtime, only the
+    /// single-shard harness the simulator already owns).
+    pub(crate) fn new_for_sim(
+        id: usize,
+        io_backend: Box<dyn IoProvider<Completion = IoCompletion>>,
+        park_timeout: Duration,
+    ) -> Self {
+        Self::new_with_backend(id, io_backend, park_timeout)
+    }
+
+    fn new_with_backend(
+        id: usize,
+        io_backend: Box<dyn IoProvider<Completion = IoCompletion>>,
+        park_timeout: Duration,
+    ) -> Self {
         let (ready_sender, _ready_receiver) = std::sync::mpsc::channel();
         let (_inbox_sender, message_inbox) = crossbeam_channel::bounded(16);
         let retirement = Arc::new(IoRetirementMailbox::new());
@@ -2090,7 +2113,7 @@ impl CpuCore {
             retirement,
             ready_sender,
             timer_cancel_outbox,
-            Duration::from_millis(10),
+            park_timeout,
             termination_report,
             -1,
         );
@@ -2108,9 +2131,42 @@ impl CpuCore {
             retirement,
             ready_sender,
             timer_cancel_outbox,
-            Duration::from_millis(10),
+            park_timeout,
             termination_report,
         );
+    }
+
+    /// Insert a shard-local task directly into this core's task arena and
+    /// ready queue (deterministic simulator only).
+    ///
+    /// The simulator mints the task id and owns the future, then drives the
+    /// core turn by turn through [`Self::run_one_turn`]. Production spawn
+    /// paths still reach tasks through `CoreMessage::StartTask` /
+    /// `spawn_local`; this seam exists so the simulator can start `!Send`
+    /// futures without a runtime or an inbox.
+    pub(crate) fn sim_spawn_local(
+        &mut self,
+        task_id: crate::waker::TaskId,
+        future: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+    ) {
+        let mut task = crate::task::Task::from_pinned(task_id, future);
+        task.ensure_waker_with_overflow_hint(self.ready_queue.clone(), self.overflow_hint.clone());
+        task.schedule();
+        assert!(
+            self.task_queue.insert_external(task_id.key(), task),
+            "sim task id slot collision"
+        );
+        self.local_task_count += 1;
+        self.metrics.tasks_spawned += 1;
+    }
+
+    /// Between-turn quiescence snapshot for the deterministic simulator.
+    ///
+    /// The production snapshot is written once after the worker loop stops;
+    /// the simulator calls the same builder between turns on the same
+    /// (single) owner thread, so the owner-thread safety argument holds.
+    pub(crate) fn sim_termination_snapshot(&self) -> CoreTerminationSnapshot {
+        self.termination_snapshot()
     }
 
     /// Bind thread to CPU core (Linux-specific)
