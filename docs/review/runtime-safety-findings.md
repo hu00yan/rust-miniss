@@ -345,6 +345,14 @@ are not silently mixed into the implementation batch.
     So the hang counts recorded above were taken with a core stolen by #42; the
     racy test's own in-suite failure rate is ~75% on epoll and 0% standalone on
     macOS. Still no timeout raised and no test skipped.
+
+    **FIXED（2026-12-26）**：`tests/quic_tests.rs::dropping_owner_socket_drains_pending_receive`
+    改为确定性构造——任务持有 socket 的**唯一** `Arc`（删掉测试线程的 clone+
+    `drop(socket)`），最后一次 drop 必在属主线，owner-drop 的同步退订路径被真正
+    钉住（不再有「看谁最后 drop」的竞态）。实测：VM io_uring 与 epoll 单跑均
+    0.01 s 绿。`tasks/epoll-pending-op-not-drained.yaml` 的「残留」段按其推翻
+    条件关闭（决定仍不引入 per-shard 取消信箱，理由见该卡）。
+
 42. The Linux/epoll investigation behind #40 and #41 left a test binary running
     for **19 h 21 m** with a worker thread **busy-spinning at 100% of a core**.
     The process (`cargo test --lib` from `/mnt/mac/.../rust-miniss`, binary
@@ -1607,7 +1615,7 @@ panic 文本，确切断言行待下次全目标复现时捕获。
 **处置**：open。按 MUST NOT #9 待独立隔离：下次复现捕获 panic 原文后写单跑探针；
 不抬 timeout、不重跑刷绿。此条不阻塞本批提交，`test-regular` 串行形态下该例无此问题。
 
-## drop_with_accept_in_flight io_uring 腿发布 Drained（2026-12-13，open）
+## drop_with_accept_in_flight io_uring 腿发布 Drained（2026-12-13，fixed）
 
 **现象（measured）**：VM io_uring 腿（内核 `7.2.12-orbstack-00394-gbecdd6130068`）
 单跑 `quic_shutdown_props::drop_with_accept_in_flight_publishes_timed_out`
@@ -1630,9 +1638,11 @@ connection 在 endpoint close 时被直接移除（不等 3×PTO），或 server
 在同 shard 的轮次使 wait_idle 更早完成。需单跑探针量化 close→idle 时长
 与 connection 状态后再定处置；不抬 bound、不重跑刷绿。
 
-**处置**：open。探针改版已提交（epoll 腿更确定；io_uring 腿失败文本
-保留在案）。`test-regular` 串行形态下该例在 io_uring 腿的历史结果见
-findings #66、S3 及本条。
+**处置**：fixed（2026-12-26）。现测试本身就是确定性探针：client runtime 用
+`DropInboundRuntime` 丢弃全部入站包（握手永远完不成 → accept 由构造保持在途），
+`tracked_rx` 收到 tracked receipt 后才 close，不再依赖墙钟冻结/1s 余量；VM 两腿
+实测 io_uring 4.08 s、epoll 4.07 s 均按合同发布 `TimedOut`（bound 内、非 Drained）。
+`test-regular` 串行形态下该例在 io_uring 腿的历史结果见 findings #66、S3 及本条。
 
 ## DEFER_TASKRUN × multishot recv: 终端 CQE "不到"（2026-12-25，fixed）
 

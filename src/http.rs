@@ -1233,6 +1233,7 @@ impl HttpServer {
     /// | Source semantics | miniss semantics | Blocking/wait difference | Pin |
     /// | --- | --- | --- | --- |
     /// | Terminating TLS in front of an HTTP server | `TlsServerStream` handshake over the accepted `AsyncTcpStream`, then the same HTTP/1.1 (or `http2()`) connection path | handshake is async on the accepting shard and bounded by 5 s; never blocks the accept loop | `test_net::integration_http::hyper_compat::http_server_tls_serves_and_drains_inflight_requests` (feature `tls`) |
+    /// | HTTP/2 over TLS (`.http2().tls(config)`) | h2 prior-knowledge framing inside the TLS session; the caller's `ServerConfig` carries ALPN `h2` | same bounded handshake and drain as the TLS row | `test_net::integration_http::hyper_compat::http_server_tls_http2_serves_and_drains_inflight_requests` (feature `tls`) |
     #[cfg(feature = "tls")]
     pub fn tls(mut self, config: Arc<rustls::ServerConfig>) -> Self {
         self.tls = Some(config);

@@ -260,9 +260,13 @@ fn dropping_owner_socket_drains_pending_receive() {
         .expect("create miniss UDP socket"),
     );
     let (tx, rx) = oneshot::channel();
+    // The task owns the *sole* `Arc`: the last drop is always on the owner
+    // shard, so this pins the owner-drop path deterministically. (Finding
+    // #41: an earlier clone + outer `drop(socket)` on the libtest thread raced
+    // the worker's drop; a foreign last drop retires asynchronously and the
+    // task's non-yielding park+drain window cannot observe it.)
     runtime
         .start_on(0, {
-            let socket = socket.clone();
             move || async move {
                 let mut bytes = [0u8; 128];
                 let mut bufs = [IoSliceMut::new(&mut bytes)];
@@ -294,7 +298,6 @@ fn dropping_owner_socket_drains_pending_receive() {
             }
         })
         .expect("admit pending receive task");
-    drop(socket);
 
     let (pending_before, pending_after) = runtime.block_on(rx).expect("pending receive task");
     assert!(pending_before > 0);

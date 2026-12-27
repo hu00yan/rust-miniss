@@ -163,10 +163,13 @@ alone — 10 s interleaved runs are the bar).
 1. Same-host, same-boot interleaved A/B only; no cross-machine claims.
 2. Promote opt-in defaults only where A/B shows no regression. Done
    2026-12-25: `DEFER_TASKRUN` + `SINGLE_ISSUER` promoted (+12.7% rps,
-   p50 0.080 vs 0.097 ms); `MULTISHOT_RECV` neutral (+0.3% rps) stayed
-   opt-in; multishot accept, fixed files/buffers still to measure. The
-   large-response `SEND_ZC` branch is already plumbed in the TCP write
-   path.
+   p50 0.080 vs 0.097 ms). Remaining opt-in knobs measured 2026-12-26 on
+   the same VM harness (`bench/results/fixed-knobs-2026-12-26/summary.csv`):
+   `MULTISHOT_RECV` neutral (+0.3% rps, earlier run); `FIXED_FILES` mean
+   258.9k rps vs default 311.8k (**−17.0%**, one 265 ms p99 spike);
+   `FIXED_BUFFERS` 277.1k (**−11.1%**); multishot accept is
+   capability-gated (no knob). All stay opt-in. The large-response
+   `SEND_ZC` branch is already plumbed in the TCP write path.
 3. File-path wins first `WRITEV`/`STATX` (fewer syscalls per op) once P1
    lands; measure with the existing bench harness plus a file-op microbench
    in the VM before claiming anything.

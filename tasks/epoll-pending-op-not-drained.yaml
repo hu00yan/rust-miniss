@@ -80,7 +80,11 @@ epoll 后端的 `cargo test --lib` 进程，其中一个 `miniss-core-0` 线程�
 曾卡住 2 分 43 秒，空闲 VM 上同一用例 5/5 通过、每次 0.02 s。该卡住归因于被偷走的
 核，不计入 `multicore-spawn-shutdown-stall`。
 
-## 残留（有意不掩盖）
+## 残留（有意不掩盖；2026-12-26 已按推翻条件关闭）
+
+> 2026-12-26：`tests/quic_tests.rs::dropping_owner_socket_drains_pending_receive`
+> 已改为确定性构造（任务持有 socket 唯一 `Arc`，最后一次 drop 固定在属主线），
+> 本段记录作为历史保留；下面的设计取舍（不引入 per-shard 取消信箱）仍然有效。
 
 `quic::tests::dropping_owner_socket_drains_pending_receive` **本身就是竞态**，
 与后端无关。用例主体对同一个 `Arc` 有两处 `drop`：worker 上任务里的那次，和
