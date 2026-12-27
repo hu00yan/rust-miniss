@@ -78,6 +78,8 @@ shard-local state, no work stealing).
 | [`examples/tokio_chat.rs`](examples/tokio_chat.rs) | chat fan-out, ported from Tokio's `examples/chat.rs` (MIT) |
 | [`examples/grpc_echo_tutorial.rs`](examples/grpc_echo_tutorial.rs) | gRPC server **and** Tonic client over HTTP/2, no Tokio runtime |
 | [`examples/http_hyper_echo.rs`](examples/http_hyper_echo.rs) | HTTP/1.1 service on Hyper 1.x over miniss I/O |
+| [`examples/http_hyper_h2_echo.rs`](examples/http_hyper_h2_echo.rs) | HTTP/2 (h2c) on Hyper 1.x over miniss I/O |
+| [`examples/http_kv_service.rs`](examples/http_kv_service.rs) | managed `HttpServer` facade: per-shard state, bounded drain on SIGTERM |
 
 All of them terminate on their own (`cargo run --example <name>`), each with a
 bounded shutdown, so they are safe to run in CI.
@@ -92,9 +94,9 @@ a kernel that predates the feature, never a silent downgrade), `off`:
 
 | Variable | Kernel | Default | Feature |
 |---|---|---|---|
-| `MINISS_URING_COOP_TASKRUN` | 5.19+ | `auto` → on | `IORING_SETUP_COOP_TASKRUN`, plain-builder fallback |
-| `MINISS_URING_DEFER_TASKRUN` | 6.1+ | `auto` → off | `IORING_SETUP_DEFER_TASKRUN` |
-| `MINISS_URING_SINGLE_ISSUER` | 6.0+ | `auto` → off | `IORING_SETUP_SINGLE_ISSUER` |
+| `MINISS_URING_COOP_TASKRUN` | 5.19+ | `auto` → off | `IORING_SETUP_COOP_TASKRUN`, the opt-in alternative taskrun mode (plain-builder fallback) |
+| `MINISS_URING_DEFER_TASKRUN` | 6.1+ | `auto` → on | `IORING_SETUP_DEFER_TASKRUN` (promoted 2026-12-25 with `SINGLE_ISSUER` after a same-host A/B: +12.7% rps) |
+| `MINISS_URING_SINGLE_ISSUER` | 6.0+ | `auto` → on | `IORING_SETUP_SINGLE_ISSUER` |
 | `MINISS_URING_SQPOLL` | 5.1+ | `auto` → off | `IORING_SETUP_SQPOLL` (one kernel thread per ring) |
 | `MINISS_URING_MULTISHOT_RECV` | 6.0+ | `auto` → off | long-lived multishot receive arms; promotes the provided buffer ring as its inseparable pair |
 | `MINISS_URING_FIXED_FILES` | 5.1+ | `auto` → off | `IORING_REGISTER_FILES` fixed-file table + `IOSQE_FIXED_FILE` for persistent descriptor leases |
@@ -105,8 +107,10 @@ semantics) fail construction with a structured error naming the requested
 flags, the kernel constraint verbatim, and the minimum kernel versions;
 `auto` resolves conflicts by yielding and every auto resolution is logged at
 construction. The three resource-registration features (multishot recv +
-provided buffer ring, fixed files, fixed buffers) are implemented and opt-in;
-promoting one to `auto` → on requires a same-host A/B showing no regression.
+provided buffer ring, fixed files, fixed buffers) are implemented and opt-in
+(measured 2026-12-26: multishot neutral, fixed files/buffers slower — all stay
+opt-in); promoting one to `auto` → on requires a same-host A/B showing no
+regression.
 Legacy spellings keep working (`=1`/`=0` on every knob,
 `MINISS_URING_NO_COOP_TASKRUN` as the COOP opt-out, `MINISS_URING_BUF_RING`
 for registering the provided buffer ring alone). On the epoll/kqueue backends

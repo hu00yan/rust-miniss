@@ -178,6 +178,36 @@ from the shard's timer wheel, so a Hyper connection is shard-affine too.
 needs (the connection task holds the stream inside the future). Nothing in that
 path calls `block_on` or creates a runtime.
 
+### Managed HTTP server (`HttpServer`)
+
+When you want the accept loop, graceful drain and connection ownership owned by
+the runtime instead of wiring them by hand, use `HttpServer`. It serves
+HTTP/1.1 by default, HTTP/2 cleartext with `.http2()` (prior knowledge, h2c),
+and TLS with `.tls(config)` (feature `tls`, bounded 5 s server-side handshake) —
+`.http2().tls(config)` serves h2 inside the TLS session (set ALPN `h2` in the
+`rustls::ServerConfig`). The service factory runs once per shard, so the
+service may hold `!Send` shard-local state:
+
+```rust
+let runtime = MultiCoreRuntime::new(Some(cores))?;             // once, at startup
+let server = HttpServer::new(runtime.clone(), addr)
+    .drain_timeout(Duration::from_secs(5))
+    .http2()                                                    // optional: h2c
+    .serve(|| service_fn(|_req: Request<Incoming>| async {
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+    }))?;
+// ... serve traffic ...
+server.shutdown_with_timeout(Duration::from_secs(5));          // bounded drain
+runtime.shutdown_with_timeout(Duration::from_secs(5))?;
+runtime.join_with_timeout(Duration::from_secs(5))?;
+```
+
+`examples/http_kv_service.rs` is the runnable shape (per-shard `Rc<RefCell<_>>`
+state, `/slow` for drain checks, SIGTERM handling). Connections accepted on a
+shard are counted in the per-shard SPMR slot and exposed as
+`miniss_http_connections_accepted_total`, `miniss_http_connections_drained_total`
+and `miniss_http_connections_active` (see [METRICS.md](METRICS.md)).
+
 ## Write a gRPC service
 
 Server side, the smallest useful shape:

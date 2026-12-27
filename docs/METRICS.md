@@ -61,8 +61,12 @@ scrape_configs:
       - targets: ["127.0.0.1:9090"]
 ```
 
-The text formatter emits one sample per shard with a `shard` label plus an
-unlabelled runtime-wide value. Counters merge by sum. Gauges use the merge rule
+The exported descriptor table includes the per-shard HTTP server connection
+counters (`miniss_http_connections_accepted_total`,
+`miniss_http_connections_drained_total`, `miniss_http_connections_active`) and
+`miniss_io_kernel_timeouts_fired_total`, next to the runtime, QUIC and timer
+series. The text formatter emits one sample per shard with a `shard` label plus
+an unlabelled runtime-wide value. Counters merge by sum. Gauges use the merge rule
 of each descriptor: additive gauges sum, while high-water marks use max. Users
 who need a different naming, label, registry, or exposition format can consume
 the generic snapshot values and implement that mapping in their application.

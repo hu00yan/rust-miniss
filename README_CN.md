@@ -132,12 +132,14 @@ cargo build --all-features
 
 io_uring 后端的每个 setup 特性都有三态运行时开关
 `MINISS_URING_<FEATURE>=auto|on|off`（`auto`=文档化默认+文档化回退，`on`=显式
-请求、内核不支持时响亮失败，`off`=不请求）：`MINISS_URING_COOP_TASKRUN`
-（默认 auto→on）、`MINISS_URING_DEFER_TASKRUN`、`MINISS_URING_SINGLE_ISSUER`、
+请求、内核不支持时响亮失败，`off`=不请求）：`MINISS_URING_DEFER_TASKRUN` 与
+`MINISS_URING_SINGLE_ISSUER`（默认 auto→on，2026-12-25 同机 A/B +12.7% 后提升）、
+`MINISS_URING_COOP_TASKRUN`（默认 auto→off，DEFER 的互斥备选）、
 `MINISS_URING_SQPOLL`、`MINISS_URING_MULTISHOT_RECV`（自动携带其不可拆分的
 provided buffer ring）、`MINISS_URING_FIXED_FILES`、`MINISS_URING_FIXED_BUFFERS`。
-后面三个资源注册类特性已实现但默认 auto→off（opt-in）；提升为默认开需同机
-A/B 证明无回退。内核拒绝的组合在构造期返回结构化错误（含请求开关、
+资源注册类特性（multishot recv + provided buffer ring、fixed files、fixed
+buffers）已实现但默认 auto→off（opt-in；2026-12-26 实测 multishot 持平、
+fixed files/buffers 变慢，均不提升）；提升为默认开需同机 A/B 证明无回退。内核拒绝的组合在构造期返回结构化错误（含请求开关、
 约束原文与最低内核版本），auto 决议逐条记录并浮出；遗留拼写（`=1`/`=0`、
 `MINISS_URING_NO_COOP_TASKRUN`、`MINISS_URING_BUF_RING`）继续有效；
 epoll/kqueue 后端上这些开关惰性。详见
@@ -197,8 +199,10 @@ QUIC/UDP 压力和长期性能矩阵仍未完成；这些状态以 `TODO.md` 为
   不是 Tokio 那种 work-stealing 加透明任务迁移模型。若有跨线程 dispatch 或
   blocking offload，那是显式的操作，不是把已有任务偷偷迁移到另一个核心；
 - 公开 API、生态适配、文档、发布版本和生产案例都比成熟运行时少；
-- TLS 当前主要是客户端流，HTTP/2 和 HTTP/3 分别通过 Hyper、Quinn/H3 集成，
-  不是完整的协议框架；
+- TLS 提供客户端流（`tls::TlsStream`）与服务端终止（`tls::TlsServerStream`，
+  由 `HttpServer::tls` 接入，握手有界）；HTTP/1.1 与 HTTP/2（h2c 或 TLS 上 h2，
+  ALPN `h2`）由 `HttpServer` 门面承载，HTTP/3 经 Quinn/H3 集成；gRPC 门面仍
+  只 dial 数值 `SocketAddr`、TLS 在外部终止——不是完整的协议框架；
 - 明确支持 Linux 和 macOS；较新的 Linux 内核可使用 io_uring 性能路径，旧内核通过 mio/epoll 提供兼容正确性路径。
 
 这些是项目当前的产品边界。`IOSQE_IO_LINK`、provided buffer、multishot receive、
