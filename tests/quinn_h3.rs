@@ -30,6 +30,27 @@ fn quic_connection_count() -> usize {
         .unwrap_or(32)
 }
 
+/// Bounded per-stage wait for the H3 exchange: the test's single outer
+/// timeout could not say which await stalled when it failed once under load
+/// (finding 2026-12-13). Each stage consumes the remaining budget of the
+/// overall window and names itself on expiry, so the next reproduction
+/// pinpoints the stalled await instead of only `exchange timed out`.
+async fn stage<F: std::future::IntoFuture>(
+    deadline: std::time::Instant,
+    name: &'static str,
+    fut: F,
+) -> F::Output {
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(Duration::from_millis(1));
+    match rust_miniss::timer::timeout(remaining, std::future::IntoFuture::into_future(fut)).await {
+        Ok(output) => output,
+        Err(_) => panic!(
+            "QUIC/H3 stage `{name}` did not complete inside the outer bound (finding 2026-12-13 stage probe)"
+        ),
+    }
+}
+
 #[test]
 fn quinn_and_h3_quinn_run_on_miniss() {
     let io_runtime = MultiCoreRuntime::new(Some(1)).unwrap();
@@ -37,6 +58,7 @@ fn quinn_and_h3_quinn_run_on_miniss() {
     let shutdown_runtime = io_runtime.clone();
     let quic_runtime_source = io_runtime.clone();
     app_runtime.block_on(async move {
+        let stage_deadline = std::time::Instant::now() + Duration::from_millis(4500);
         let quic_runtime = Arc::new(MinissQuicRuntime::new(quic_runtime_source));
         let (response_done_tx, response_done_rx) = futures::channel::oneshot::channel();
         let (reset_seen_tx, reset_seen_rx) = futures::channel::oneshot::channel();
@@ -94,7 +116,16 @@ fn quinn_and_h3_quinn_run_on_miniss() {
         let client_local = client_endpoint.local_addr().unwrap();
 
         let server_task = async move {
-            let conn = server_endpoint.accept().await.unwrap().await.unwrap();
+            let incoming = stage(
+                stage_deadline,
+                "server endpoint accept",
+                server_endpoint.accept(),
+            )
+            .await
+            .unwrap();
+            let conn = stage(stage_deadline, "server handshake", incoming)
+                .await
+                .unwrap();
             // The client may have completed endpoint rebind before the
             // server-side accept future is polled.  Migration legitimately
             // changes the peer port; the later H3/datagram exchange proves
@@ -102,22 +133,43 @@ fn quinn_and_h3_quinn_run_on_miniss() {
             assert_eq!(conn.remote_address().ip(), client_local.ip());
 
             let datagram_conn = conn.clone();
-            let mut conn = server::Connection::new(H3QuinnConnection::new(conn))
+            let mut conn = stage(
+                stage_deadline,
+                "server h3 connection",
+                server::Connection::new(H3QuinnConnection::new(conn)),
+            )
+            .await
+            .unwrap();
+            let request_resolver = stage(stage_deadline, "server h3 accept request", conn.accept())
                 .await
+                .unwrap()
                 .unwrap();
-            let request_resolver = conn.accept().await.unwrap().unwrap();
-            let (request, mut stream) = request_resolver.resolve_request().await.unwrap();
+            let (request, mut stream) = stage(
+                stage_deadline,
+                "server h3 resolve request",
+                request_resolver.resolve_request(),
+            )
+            .await
+            .unwrap();
             assert_eq!(request.uri().path(), "/h3");
 
-            stream
-                .send_response(Response::builder().status(200).body(()).unwrap())
+            stage(
+                stage_deadline,
+                "server h3 send_response",
+                stream.send_response(Response::builder().status(200).body(()).unwrap()),
+            )
+            .await
+            .unwrap();
+            stage(
+                stage_deadline,
+                "server h3 send_data",
+                stream.send_data(Bytes::from_static(b"hello h3")),
+            )
+            .await
+            .unwrap();
+            stage(stage_deadline, "server h3 finish", stream.finish())
                 .await
                 .unwrap();
-            stream
-                .send_data(Bytes::from_static(b"hello h3"))
-                .await
-                .unwrap();
-            stream.finish().await.unwrap();
             let datagram =
                 rust_miniss::timer::timeout(Duration::from_secs(1), datagram_conn.read_datagram())
                     .await
@@ -143,11 +195,13 @@ fn quinn_and_h3_quinn_run_on_miniss() {
         };
 
         let client_task = async move {
-            let conn = client_endpoint
-                .connect(server_local, "localhost")
-                .unwrap()
-                .await
-                .unwrap();
+            let conn = stage(
+                stage_deadline,
+                "client handshake",
+                client_endpoint.connect(server_local, "localhost").unwrap(),
+            )
+            .await
+            .unwrap();
             let rebound_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             let rebound_addr = rebound_socket.local_addr().unwrap();
             client_endpoint.rebind(rebound_socket).unwrap();
@@ -155,24 +209,65 @@ fn quinn_and_h3_quinn_run_on_miniss() {
             conn.send_datagram(Bytes::from_static(b"quic datagram"))
                 .unwrap();
             let reset_conn = conn.clone();
-            let (mut driver, mut client) = client::new(H3QuinnConnection::new(conn)).await.unwrap();
+            let (mut driver, mut client) = stage(
+                stage_deadline,
+                "client h3 connection",
+                client::new(H3QuinnConnection::new(conn)),
+            )
+            .await
+            .unwrap();
             let driver_task = rust_miniss::timer::timeout(
                 Duration::from_secs(1),
                 future::poll_fn(|cx| driver.poll_close(cx)),
             );
 
             let request_task = async move {
-                let mut request_stream = client
-                    .send_request(Request::get("https://localhost/h3").body(()).unwrap())
-                    .await
-                    .unwrap();
-                request_stream.finish().await.unwrap();
-                let response = request_stream.recv_response().await.unwrap();
+                let mut request_stream = stage(
+                    stage_deadline,
+                    "client h3 send_request",
+                    client.send_request(Request::get("https://localhost/h3").body(()).unwrap()),
+                )
+                .await
+                .unwrap();
+                stage(
+                    stage_deadline,
+                    "client h3 finish request",
+                    request_stream.finish(),
+                )
+                .await
+                .unwrap();
+                let response = stage(
+                    stage_deadline,
+                    "client h3 recv_response",
+                    request_stream.recv_response(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(response.status(), 200);
-                let body = request_stream.recv_data().await.unwrap().unwrap();
+                let body = stage(
+                    stage_deadline,
+                    "client h3 recv_data",
+                    request_stream.recv_data(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
                 assert_eq!(body.chunk(), b"hello h3");
-                assert!(request_stream.recv_data().await.unwrap().is_none());
-                let (mut reset_stream, _) = reset_conn.open_bi().await.unwrap();
+                assert!(stage(
+                    stage_deadline,
+                    "client h3 recv_data eof",
+                    request_stream.recv_data(),
+                )
+                .await
+                .unwrap()
+                .is_none());
+                let (mut reset_stream, _) = stage(
+                    stage_deadline,
+                    "client open reset stream",
+                    reset_conn.open_bi(),
+                )
+                .await
+                .unwrap();
                 reset_stream.reset(42u32.into()).unwrap();
                 let _ = reset_seen_rx.await;
                 reset_conn.close(0u32.into(), b"test close");

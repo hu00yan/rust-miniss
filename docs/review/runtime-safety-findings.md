@@ -1615,6 +1615,14 @@ panic 文本，确切断言行待下次全目标复现时捕获。
 **处置**：open。按 MUST NOT #9 待独立隔离：下次复现捕获 panic 原文后写单跑探针；
 不抬 timeout、不重跑刷绿。此条不阻塞本批提交，`test-regular` 串行形态下该例无此问题。
 
+**阶段探针（2026-12-26）**：该例原先只有外层 5 s 总超时，无法知道卡在哪个 await。
+现已把每个无界 await（server endpoint accept/handshake/h3 connection/accept request/
+resolve request/send_response/send_data/finish，client handshake/h3 connection/
+send_request/finish/recv_response/recv_data/open reset stream）包进 `stage()`
+助手：消耗 4.5 s 总预算的剩余部分，超时 panic 带阶段名（``QUIC/H3 stage `<name>`
+did not complete inside the outer bound``）。下一次复现即可定位到具体 await；
+仍 open，不改行为、不抬 timeout。
+
 ## drop_with_accept_in_flight io_uring 腿发布 Drained（2026-12-13，fixed）
 
 **现象（measured）**：VM io_uring 腿（内核 `7.2.12-orbstack-00394-gbecdd6130068`）
