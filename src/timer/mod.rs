@@ -139,6 +139,12 @@ impl TimerWheel {
         let key = slot.insert(Entry {
             waker: waker.clone(),
             remaining_rounds: rounds,
+            due_at: self
+                .start_time
+                .checked_add(Duration::from_millis(
+                    deadline_tick.saturating_mul(self.resolution_ms),
+                ))
+                .unwrap_or(at),
         });
         let generations = self
             .slot_generations
@@ -285,6 +291,23 @@ impl TimerWheel {
     /// Returns whether any timers are pending.
     pub fn has_pending(&self) -> bool {
         self.pending_timers != 0
+    }
+
+    /// Earliest wheel instant at which a pending entry can expire.
+    ///
+    /// Simulator-only scheduler seam: the deterministic multi-shard scheduler
+    /// asks each shard's wheel when it next has due work instead of blindly
+    /// advancing time while a shard is runnable. Not called on any production
+    /// data-plane path.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        if self.pending_timers == 0 {
+            return None;
+        }
+        self.slots
+            .iter()
+            .flat_map(|slot| slot.iter())
+            .map(|(_, entry)| entry.due_at)
+            .min()
     }
 
     /// Drop every pending timer during owner-thread shutdown.

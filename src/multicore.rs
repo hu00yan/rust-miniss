@@ -295,6 +295,21 @@ impl CoreWakeup {
     fn is_sleeping(&self) -> bool {
         self.gate.is_sleeping()
     }
+
+    /// Simulator-only wakeup transport: no parked-worker syscalls happen in a
+    /// simulated run, so the eventfd is a placeholder token (falling back to
+    /// `/dev/null` if eventfd creation fails).
+    #[cfg(target_os = "linux")]
+    fn new_for_sim() -> Self {
+        let fd = create_wakeup_eventfd().unwrap_or_else(|_| {
+            let file = std::fs::File::open("/dev/null").expect("sim core wakeup placeholder");
+            OwnedFd::from(file)
+        });
+        Self {
+            gate: Arc::new(WorkerSleepGate::new()),
+            fd,
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -313,6 +328,15 @@ impl CoreWakeup {
     pub(crate) fn notify(&self) {
         if let Some(interrupt) = self.interrupt.get() {
             interrupt();
+        }
+    }
+
+    /// Simulator-only wakeup transport: there is no parked-worker poll to
+    /// feed, so no host descriptor exists.
+    #[cfg(not(target_os = "linux"))]
+    fn new_for_sim() -> Self {
+        Self {
+            interrupt: std::sync::OnceLock::new(),
         }
     }
 }
@@ -579,6 +603,27 @@ pub fn current_core_handle() -> Option<CoreHandle> {
 /// Install this thread's shard inbox handle for the lifetime of the thread.
 fn install_core_handle(handle: CoreHandle) {
     CORE_HANDLE.with(|slot| *slot.borrow_mut() = Some(handle));
+}
+
+/// Scoped shard-handle installation for the deterministic multi-shard
+/// simulator, which runs several shards on one thread and therefore switches
+/// the installed handle around each shard turn. Restores the previous handle on
+/// drop (nesting safe).
+pub(crate) struct CoreHandleGuard {
+    previous: Option<CoreHandle>,
+}
+
+impl Drop for CoreHandleGuard {
+    fn drop(&mut self) {
+        CORE_HANDLE.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+/// Installs `handle` as the current shard handle until the returned guard
+/// drops (simulator-only seam; production installs once per worker thread).
+pub(crate) fn sim_enter_core_handle(handle: CoreHandle) -> CoreHandleGuard {
+    let previous = CORE_HANDLE.with(|slot| slot.borrow_mut().replace(handle));
+    CoreHandleGuard { previous }
 }
 
 thread_local! {
@@ -2217,18 +2262,82 @@ impl CpuCore {
     /// Deterministic-simulator constructor (`crate::sim`).
     ///
     /// Assembles the same single-shard control state as the unit-test
-    /// constructor, with an explicit park timeout. The simulator drives turns
-    /// through [`Self::run_one_turn`] on its own thread; this is not a
-    /// production startup path (MUST #2: it creates no runtime, only the
-    /// single-shard harness the simulator already owns).
-    pub(crate) fn new_for_sim(
+    /// constructor, with an explicit park timeout, a live bounded owner
+    /// mailbox (so cross-shard `CoreMessage`s and owner-affine timer cancels
+    /// reach the shard's message turn), and a [`CoreHandle`] for posting to
+    /// that mailbox. The simulator drives turns through
+    /// [`Self::run_one_turn`] on its own thread; several simulated shards can
+    /// coexist there, one `CpuCore` value each. This is not a production
+    /// startup path (MUST #2: it creates no runtime, only the shard harness the
+    /// simulator owns).
+    pub(crate) fn new_for_sim_cluster(
         id: usize,
         io_backend: Box<dyn IoProvider<Completion = IoCompletion>>,
         park_timeout: Duration,
-    ) -> Self {
-        Self::new_with_backend(id, io_backend, park_timeout)
+    ) -> (Self, CoreHandle) {
+        let (ready_sender, _ready_receiver) = std::sync::mpsc::channel();
+        let (mailbox, message_inbox) = OwnerMailbox::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let force_shutdown = Arc::new(AtomicBool::new(false));
+        let ready_hint = Arc::new(CachePadded::new(AtomicUsize::new(0)));
+        let metrics_slot = Arc::new(CachePadded::new(CoreMetricsSlot::default()));
+        let termination_report = Arc::new(std::sync::OnceLock::new());
+        let wakeup = Arc::new(CoreWakeup::new_for_sim());
+        let timer_cancel_outbox = build_timer_cancel_outbox(mailbox.clone(), &wakeup);
+        let handle = CoreHandle {
+            mailbox: mailbox.clone(),
+            wakeup: wakeup.clone(),
+            thread: thread::current(),
+        };
+
+        #[cfg(target_os = "linux")]
+        let core = Self::new(
+            id,
+            0,
+            1,
+            io_backend,
+            shutdown,
+            force_shutdown,
+            ready_hint,
+            metrics_slot,
+            wakeup.gate(),
+            message_inbox,
+            mailbox,
+            ready_sender,
+            timer_cancel_outbox,
+            park_timeout,
+            termination_report,
+            wakeup.raw_fd(),
+        );
+
+        #[cfg(not(target_os = "linux"))]
+        let core = Self::new(
+            id,
+            1,
+            io_backend,
+            shutdown,
+            force_shutdown,
+            ready_hint,
+            metrics_slot,
+            message_inbox,
+            mailbox,
+            ready_sender,
+            timer_cancel_outbox,
+            park_timeout,
+            termination_report,
+        );
+        (core, handle)
     }
 
+    /// Earliest instant at which this shard's timer wheel has due work
+    /// (deterministic multi-shard scheduler seam).
+    pub(crate) fn sim_next_timer_deadline(&self) -> Option<Instant> {
+        self.timer_wheel.next_deadline()
+    }
+
+    /// Test-core constructor helper: assembles a core with no live mailbox
+    /// sender (unit-test semantics, unchanged from the pre-cluster harness).
+    #[cfg(test)]
     fn new_with_backend(
         id: usize,
         io_backend: Box<dyn IoProvider<Completion = IoCompletion>>,
@@ -2241,8 +2350,6 @@ impl CpuCore {
         let ready_hint = Arc::new(CachePadded::new(AtomicUsize::new(0)));
         let metrics_slot = Arc::new(CachePadded::new(CoreMetricsSlot::default()));
         let termination_report = Arc::new(std::sync::OnceLock::new());
-        // Test core: an outbox with no live sender — cancel messages are
-        // dropped, matching the disconnected-worker semantics.
         let timer_cancel_outbox: crate::cpu::TimerCancelOutbox = Arc::new(|_id| {});
 
         #[cfg(target_os = "linux")]

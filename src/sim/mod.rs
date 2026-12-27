@@ -1,6 +1,6 @@
 //! TigerBeetle-style deterministic simulator for the runtime.
 //!
-//! The simulator runs the **production** single-shard event loop
+//! The simulator runs the **production** shard event loop
 //! (`CpuCore::run_one_turn`: task arena, ready/owner queues, waker delivery,
 //! `IoFuture`/`ReadinessArm` slot protocol, timer wheel, `ResourceLedger`)
 //! against a simulated kernel ([`SimIoProvider`] + [`SimDriver`]) on a virtual
@@ -10,7 +10,11 @@
 //! threads or wall-clock reads happen in a run (an `OwnedFd`-returning
 //! completion carries an OS `/dev/null` placeholder descriptor purely as a
 //! token because the production API hands back `OwnedFd`; the simulated disk
-//! and network never touch the host):
+//! and network never touch the host). With [`SimConfig::with_cores`] several
+//! production shards share one simulated world on the simulator thread, with
+//! per-shard task arenas, timers, provider drains and bounded owner mailboxes,
+//! and a deterministic scheduler (seeded interleaving at shard-turn
+//! boundaries):
 //!
 //! * **Virtual time.** The kernel owns a microsecond clock; the production
 //!   timer path reads it through `crate::clock::now()`, installed per turn with
@@ -72,6 +76,11 @@
 //! | network runs replay deterministically | every network fault draw is journaled; canonical fd ids keep the digest host-independent | none | `simulated_network_run_is_seed_deterministic_and_replayable` |
 //! | socket bind/connect errors follow socket semantics | `EADDRINUSE` without shared `reuse_port`, `ECONNREFUSED` without a listener or with a full backlog, `ENETUNREACH` under partition, `EISCONN` on re-connect | none | `simulated_tcp_reports_refused_partition_and_bind_conflicts`, `simulated_tcp_bind_async_and_reuse_port_async_serve` |
 //! | vectored and zero-copy ops move exact payloads | `ReadVectored`/`SendZc`/`SendMsgZc`/`UdpSendVectored`/`UdpRecvVectored` share the stream/datagram transfer paths | none | `simulated_network_vectored_and_zerocopy_ops_round_trip` |
+//! | multi-shard runs share one kernel world | one `SimKernel` behind per-shard providers; filesystem, network endpoints and virtual clock are common, while tasks/timers/mailboxes and op completion drains are per-shard (`OpEntry.owner_core`) | none: shards interleave at turn boundaries on one thread | `simulated_multi_core_tcp_echo_crosses_shards`, `simulated_multi_core_filesystem_is_shared` |
+//! | cross-core messages reach their owner shard | `spawn_recipe_on` posts production `CoreMessage::StartTask`; `core_handle(core).post(CoreMessage::OwnerRelease)` runs the release recipe on that shard's message turn | bounded mailbox; never blocks | `simulated_multi_core_mailbox_recipe_and_owner_release` |
+//! | shard-affine timer/readiness cleanup routes to the owner shard | shard identity compares `current_core_id` in addition to thread id; a same-thread foreign-shard drop posts `CancelTimer`/`CancelIoToken` to the owner mailbox | bounded post; owner retires on its next message turn | `simulated_multi_core_timer_cancel_routes_to_owner_shard`, `simulated_multi_core_readiness_arm_foreign_drop_retires` |
+//! | multi-shard scheduling is deterministic and replayable | runnable shards are selected from the journaled decision stream; idle time advances once per scheduler step; `cores == 1` keeps the original single-shard contract | bounded by `max_steps` | `simulated_multi_core_run_is_seed_deterministic_and_replayable` |
+//! | multi-shard liveness/residue oracles cover every shard | `Stuck` when no shard has runnable work or a timed wake source; `Residue` only when every shard's task arena is empty but a snapshot is non-zero | none | `simulated_multi_core_stuck_and_residue_are_reported` |
 //!
 //! # Example
 //!
@@ -104,7 +113,7 @@ pub use kernel::{IoProtocol, SimCounters, SimFaults, SimNetworkFaults};
 use kernel::{SimDriver, SimIoProvider};
 
 use crate::clock::VirtualClockGuard;
-use crate::multicore::{CoreTerminationSnapshot, CpuCore};
+use crate::multicore::{CoreHandle, CoreMessage, CoreTerminationSnapshot, CpuCore};
 use crate::waker::TaskId;
 
 pub(crate) struct SimShared {
@@ -225,6 +234,12 @@ pub struct SimConfig {
     /// idle virtual clock advances in 1 ms steps, matching the production
     /// timer wheel's 1 ms resolution.
     pub park_timeout: Duration,
+    /// Number of simulated shards (production `CpuCore` event loops) sharing
+    /// the simulated world. `1` (the default) keeps the original single-shard
+    /// virtual-time contract; values above `1` run the deterministic
+    /// multi-shard scheduler (shared filesystem/network, per-shard task arenas,
+    /// timers and owner mailboxes, seeded shard selection).
+    pub cores: usize,
 }
 
 impl SimConfig {
@@ -253,6 +268,12 @@ impl SimConfig {
         self.max_steps = max_steps;
         self
     }
+
+    /// Sets the number of simulated shards (`1` minimum).
+    pub fn with_cores(mut self, cores: usize) -> Self {
+        self.cores = cores.max(1);
+        self
+    }
 }
 
 impl Default for SimConfig {
@@ -263,6 +284,7 @@ impl Default for SimConfig {
             protocol: IoProtocol::Completion,
             faults: SimFaults::default(),
             park_timeout: Duration::from_millis(1),
+            cores: 1,
         }
     }
 }
@@ -313,8 +335,12 @@ pub struct SimReport {
     /// failure and trace digest, while the replay's own report records the full
     /// stream including those fallback draws.
     pub decisions: Vec<u64>,
-    /// Final quiescence snapshot of the simulated shard.
+    /// Final quiescence snapshot of the simulated shard (shard 0 for a
+    /// multi-shard run; see [`SimReport::core_snapshots`] for all shards).
     pub snapshot: CoreTerminationSnapshot,
+    /// Final quiescence snapshot of every simulated shard, ordered by shard
+    /// id. A single-shard run carries one entry (equal to `snapshot`).
+    pub core_snapshots: Vec<CoreTerminationSnapshot>,
 }
 
 impl SimReport {
@@ -329,25 +355,89 @@ impl SimReport {
             None => "ok".to_string(),
             Some(SimFailure::Oracle(tag)) => format!("oracle failure: {tag}"),
             Some(SimFailure::Invariant(tag)) => format!("kernel invariant: {tag}"),
-            Some(SimFailure::Stuck) => format!(
-                "stuck: tasks={} ready={} owner_ready={} timers={} pending_ops={} inbox={}",
-                self.snapshot.task_arena_len,
-                self.snapshot.ready_queue_len,
-                self.snapshot.owner_ready_len,
-                self.snapshot.timer_count,
-                self.snapshot.pending_operations,
-                self.snapshot.message_inbox_len,
-            ),
-            Some(SimFailure::Residue) => {
-                format!("residue after all tasks finished: {:?}", self.snapshot)
+            Some(SimFailure::Stuck) => {
+                if self.core_snapshots.len() <= 1 {
+                    format!(
+                        "stuck: tasks={} ready={} owner_ready={} timers={} pending_ops={} inbox={}",
+                        self.snapshot.task_arena_len,
+                        self.snapshot.ready_queue_len,
+                        self.snapshot.owner_ready_len,
+                        self.snapshot.timer_count,
+                        self.snapshot.pending_operations,
+                        self.snapshot.message_inbox_len,
+                    )
+                } else {
+                    let tasks: usize = self
+                        .core_snapshots
+                        .iter()
+                        .map(|snap| snap.task_arena_len)
+                        .sum();
+                    let ready: usize = self
+                        .core_snapshots
+                        .iter()
+                        .map(|snap| snap.ready_queue_len + snap.owner_ready_len)
+                        .sum();
+                    let timers: usize = self
+                        .core_snapshots
+                        .iter()
+                        .map(|snap| snap.timer_count)
+                        .sum();
+                    let inbox: usize = self
+                        .core_snapshots
+                        .iter()
+                        .map(|snap| snap.message_inbox_len)
+                        .sum();
+                    format!(
+                        "stuck: shards={} tasks={} ready={} timers={} pending_ops={} inbox={}",
+                        self.core_snapshots.len(),
+                        tasks,
+                        ready,
+                        timers,
+                        self.snapshot.pending_operations,
+                        inbox,
+                    )
+                }
             }
-            Some(SimFailure::BudgetExhausted) => format!(
-                "budget exhausted after {} steps (tasks={} pending_ops={} timers={})",
-                self.steps,
-                self.snapshot.task_arena_len,
-                self.snapshot.pending_operations,
-                self.snapshot.timer_count,
-            ),
+            Some(SimFailure::Residue) => {
+                if self.core_snapshots.len() <= 1 {
+                    format!("residue after all tasks finished: {:?}", self.snapshot)
+                } else {
+                    format!(
+                        "residue after all tasks finished: {:?}",
+                        self.core_snapshots
+                    )
+                }
+            }
+            Some(SimFailure::BudgetExhausted) => {
+                if self.core_snapshots.len() <= 1 {
+                    format!(
+                        "budget exhausted after {} steps (tasks={} pending_ops={} timers={})",
+                        self.steps,
+                        self.snapshot.task_arena_len,
+                        self.snapshot.pending_operations,
+                        self.snapshot.timer_count,
+                    )
+                } else {
+                    let tasks: usize = self
+                        .core_snapshots
+                        .iter()
+                        .map(|snap| snap.task_arena_len)
+                        .sum();
+                    let timers: usize = self
+                        .core_snapshots
+                        .iter()
+                        .map(|snap| snap.timer_count)
+                        .sum();
+                    format!(
+                        "budget exhausted after {} steps (shards={} tasks={} pending_ops={} timers={})",
+                        self.steps,
+                        self.core_snapshots.len(),
+                        tasks,
+                        self.snapshot.pending_operations,
+                        timers,
+                    )
+                }
+            }
             Some(SimFailure::TaskPanic) => {
                 "a simulated task panicked (production CpuCore isolates task panics)".to_string()
             }
@@ -423,13 +513,24 @@ impl SimContext {
 }
 
 /// One simulated shard: production event loop + simulated kernel + virtual
-/// clock. Single-threaded and `!Send` by construction.
+/// clock. All shards of a [`Simulator`] run on the simulator's single thread,
+/// one turn at a time, sharing the simulated world (filesystem, network,
+/// virtual clock, decision journal). `!Send` by construction.
+struct SimCore {
+    core: CpuCore,
+    driver: SimDriver,
+    /// Bounded owner-mailbox handle for this shard (cross-core posts and
+    /// owner-affine releases/cancels).
+    handle: CoreHandle,
+    next_task_sequence: u32,
+}
+
+/// Simulated runtime world: one or more production `CpuCore` shards driven
+/// deterministically on this thread against the shared simulated kernel.
 pub struct Simulator {
     config: SimConfig,
     shared: Rc<SimShared>,
-    core: CpuCore,
-    driver: SimDriver,
-    next_task_sequence: u32,
+    cores: Vec<SimCore>,
     /// Keeps this simulator's world active on its thread for the whole
     /// lifetime (not only while [`Simulator::run`] turns execute) so scenario
     /// setup may call the synchronous production constructors.
@@ -460,49 +561,75 @@ impl Simulator {
             task_panic: Cell::new(false),
         });
         let active = ActiveSimGuard::enter(shared.clone());
-        let provider = SimIoProvider::new(shared.clone());
-        let driver = SimDriver::new(shared.clone());
-        // Install the virtual clock around core construction so the production
-        // timer wheel anchors its `start_time` to the simulator's origin.
-        let core = {
-            let _clock = VirtualClockGuard::enter(origin);
-            CpuCore::new_for_sim(0, Box::new(provider), config.park_timeout)
-        };
+        let core_count = config.cores.max(1);
+        let mut cores = Vec::with_capacity(core_count);
+        for core_id in 0..core_count {
+            let provider = SimIoProvider::new(shared.clone(), core_id);
+            let driver = SimDriver::new(shared.clone(), core_id, core_count == 1);
+            // Install the virtual clock around core construction so each
+            // production timer wheel anchors its `start_time` to the
+            // simulator's origin.
+            let (core, handle) = {
+                let _clock = VirtualClockGuard::enter(origin);
+                CpuCore::new_for_sim_cluster(core_id, Box::new(provider), config.park_timeout)
+            };
+            cores.push(SimCore {
+                core,
+                driver,
+                handle,
+                next_task_sequence: 0,
+            });
+        }
         Self {
             config,
             shared,
-            core,
-            driver,
-            next_task_sequence: 0,
+            cores,
             _active: active,
         }
     }
 
-    /// One turn of the production single-shard event loop.
+    /// Runs the scenario to quiescence or a named failure.
     pub fn run(&mut self) -> SimReport {
         let _active = ActiveSimGuard::enter(self.shared.clone());
+        if self.cores.len() == 1 {
+            self.run_single()
+        } else {
+            self.run_multi()
+        }
+    }
+
+    fn snapshots(&self) -> Vec<CoreTerminationSnapshot> {
+        self.cores
+            .iter()
+            .map(|sim_core| sim_core.core.sim_termination_snapshot())
+            .collect()
+    }
+
+    /// Single-shard loop: the original virtual-time/park contract (each turn
+    /// calls the production loop and its driver owns time advancement).
+    fn run_single(&mut self) -> SimReport {
         let mut steps = 0u64;
         loop {
             if self.shared.task_panic.get() {
-                let snapshot = self.core.sim_termination_snapshot();
-                return self.finish(steps, Some(SimFailure::TaskPanic), snapshot);
+                let snapshot = self.cores[0].core.sim_termination_snapshot();
+                return self.finish(steps, Some(SimFailure::TaskPanic), vec![snapshot]);
             }
             if let Some(tag) = *self.shared.failure.borrow() {
-                let snapshot = self.core.sim_termination_snapshot();
-                return self.finish(steps, Some(SimFailure::Oracle(tag)), snapshot);
+                let snapshot = self.cores[0].core.sim_termination_snapshot();
+                return self.finish(steps, Some(SimFailure::Oracle(tag)), vec![snapshot]);
             }
             if let Err(tag) = self.shared.kernel.borrow().check_invariants() {
-                let snapshot = self.core.sim_termination_snapshot();
-                return self.finish(steps, Some(SimFailure::Invariant(tag)), snapshot);
+                let snapshot = self.cores[0].core.sim_termination_snapshot();
+                return self.finish(steps, Some(SimFailure::Invariant(tag)), vec![snapshot]);
             }
-            let snapshot = self.core.sim_termination_snapshot();
+            let snapshot = self.cores[0].core.sim_termination_snapshot();
             if snapshot.task_arena_len == 0 {
                 let failure = if snapshot.is_zero() {
                     None
                 } else {
                     Some(SimFailure::Residue)
                 };
-                return self.finish(steps, failure, snapshot);
+                return self.finish(steps, failure, vec![snapshot]);
             }
             let stuck = {
                 let kernel = self.shared.kernel.borrow();
@@ -514,14 +641,98 @@ impl Simulator {
                     && !kernel.has_timed_events()
             };
             if stuck {
-                return self.finish(steps, Some(SimFailure::Stuck), snapshot);
+                return self.finish(steps, Some(SimFailure::Stuck), vec![snapshot]);
             }
             if steps >= self.config.max_steps {
-                return self.finish(steps, Some(SimFailure::BudgetExhausted), snapshot);
+                return self.finish(steps, Some(SimFailure::BudgetExhausted), vec![snapshot]);
             }
             let now = self.shared.kernel.borrow().now_instant();
             let _clock = VirtualClockGuard::enter(now);
-            let _ = self.core.run_one_turn(&mut self.driver);
+            let sim_core = &mut self.cores[0];
+            let _handle = crate::multicore::sim_enter_core_handle(sim_core.handle.clone());
+            let _ = sim_core.core.run_one_turn(&mut sim_core.driver);
+            steps += 1;
+        }
+    }
+
+    /// Multi-shard loop: deterministic scheduler over all simulated shards.
+    ///
+    /// The kernel world (filesystem, network, virtual clock, decision journal)
+    /// is shared; each shard keeps its own production task arena, timer wheel,
+    /// owner mailbox and provider drain. A shard is runnable when it has ready
+    /// or queued work, a due completion for its owner id, or a due timer. When
+    /// several shards are runnable the next one is chosen from the journaled
+    /// decision stream (so seeds explore shard interleavings and replay is
+    /// exact); when none is runnable the scheduler advances virtual time once
+    /// (by the park timeout or to the next kernel event) and retries.
+    fn run_multi(&mut self) -> SimReport {
+        let mut steps = 0u64;
+        loop {
+            if self.shared.task_panic.get() {
+                return self.finish(steps, Some(SimFailure::TaskPanic), self.snapshots());
+            }
+            if let Some(tag) = *self.shared.failure.borrow() {
+                return self.finish(steps, Some(SimFailure::Oracle(tag)), self.snapshots());
+            }
+            self.shared.kernel.borrow_mut().process_due();
+            if let Err(tag) = self.shared.kernel.borrow().check_invariants() {
+                return self.finish(steps, Some(SimFailure::Invariant(tag)), self.snapshots());
+            }
+            let snapshots = self.snapshots();
+            let now = self.shared.kernel.borrow().now_instant();
+            let mut runnable: Vec<usize> = Vec::new();
+            for (core_id, snap) in snapshots.iter().enumerate() {
+                let core_ready = snap.ready_queue_len > 0
+                    || snap.owner_ready_len > 0
+                    || snap.owner_completion_len > 0
+                    || snap.message_inbox_len > 0
+                    || self.shared.kernel.borrow().ready_count_for(core_id) > 0;
+                let timer_due = self.cores[core_id]
+                    .core
+                    .sim_next_timer_deadline()
+                    .is_some_and(|deadline| deadline <= now);
+                if core_ready || timer_due {
+                    runnable.push(core_id);
+                }
+            }
+            if runnable.is_empty() {
+                let all_tasks_done = snapshots.iter().all(|snap| snap.task_arena_len == 0);
+                if all_tasks_done {
+                    let failure = if snapshots.iter().all(|snap| snap.is_zero()) {
+                        None
+                    } else {
+                        Some(SimFailure::Residue)
+                    };
+                    return self.finish(steps, failure, snapshots);
+                }
+                let stuck = snapshots.iter().all(|snap| snap.timer_count == 0)
+                    && !self.shared.kernel.borrow().has_timed_events();
+                if stuck {
+                    return self.finish(steps, Some(SimFailure::Stuck), snapshots);
+                }
+                if steps >= self.config.max_steps {
+                    return self.finish(steps, Some(SimFailure::BudgetExhausted), snapshots);
+                }
+                let park_timeout = self.config.park_timeout;
+                let _ = self.shared.kernel.borrow_mut().park(park_timeout);
+                steps += 1;
+                continue;
+            }
+            if steps >= self.config.max_steps {
+                return self.finish(steps, Some(SimFailure::BudgetExhausted), snapshots);
+            }
+            let chosen = if runnable.len() == 1 {
+                runnable[0]
+            } else {
+                let mut kernel = self.shared.kernel.borrow_mut();
+                let index = kernel.random_below(runnable.len() as u64) as usize;
+                runnable[index]
+            };
+            let now = self.shared.kernel.borrow().now_instant();
+            let _clock = VirtualClockGuard::enter(now);
+            let sim_core = &mut self.cores[chosen];
+            let _handle = crate::multicore::sim_enter_core_handle(sim_core.handle.clone());
+            let _ = sim_core.core.run_one_turn(&mut sim_core.driver);
             steps += 1;
         }
     }
@@ -543,7 +754,7 @@ impl Simulator {
         self.shared.kernel.borrow_mut().open_pipe(capacity)
     }
 
-    /// Spawns a shard-local task (`!Send` allowed) on the simulated core.
+    /// Spawns a shard-local task (`!Send` allowed) on simulated shard 0.
     ///
     /// The task is inserted directly into the production task arena and ready
     /// queue; it is polled by `CpuCore::run_one_turn` on later turns. Task ids
@@ -552,9 +763,61 @@ impl Simulator {
     where
         F: Future<Output = ()> + 'static,
     {
-        let task_id = TaskId::new_for_runtime(1, 0, self.next_task_sequence);
-        self.next_task_sequence = self.next_task_sequence.wrapping_add(1);
-        self.core.sim_spawn_local(task_id, Box::pin(future));
+        self.spawn_on(0, future);
+    }
+
+    /// Spawns a shard-local task (`!Send` allowed) on simulated shard
+    /// `core_id`.
+    pub fn spawn_on<F>(&mut self, core_id: usize, future: F)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        let core_count = self.cores.len();
+        let sim_core = self.cores.get_mut(core_id).unwrap_or_else(|| {
+            panic!("sim core {core_id} out of range (simulated cores={core_count})")
+        });
+        let task_id = TaskId::new_for_runtime(1, core_id, sim_core.next_task_sequence);
+        sim_core.next_task_sequence = sim_core.next_task_sequence.wrapping_add(1);
+        sim_core.core.sim_spawn_local(task_id, Box::pin(future));
+    }
+
+    /// Spawns a task onto simulated shard `core_id` through the shard's
+    /// production bounded owner mailbox (`CoreMessage::StartTask` construction
+    /// recipe delivered on the shard's next message turn).
+    ///
+    /// Returns `false` when the mailbox rejected the message (full or
+    /// disconnected). The factory crosses threads in production, so it must be
+    /// `Send`; the future it builds is polled only on the target shard.
+    pub fn spawn_recipe_on<F, Fut>(&mut self, core_id: usize, factory: F) -> bool
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        let core_count = self.cores.len();
+        let sim_core = self.cores.get_mut(core_id).unwrap_or_else(|| {
+            panic!("sim core {core_id} out of range (simulated cores={core_count})")
+        });
+        let task_id = TaskId::new_for_runtime(1, core_id, sim_core.next_task_sequence);
+        sim_core.next_task_sequence = sim_core.next_task_sequence.wrapping_add(1);
+        let handle = sim_core.handle.clone();
+        handle.post(CoreMessage::StartTask {
+            id: task_id,
+            factory: Box::new(move || Box::pin(factory())),
+        })
+    }
+
+    /// Ownership-preserving handle to simulated shard `core_id`'s bounded
+    /// owner mailbox, for setup or tasks that post `CoreMessage`s (task
+    /// recipes, owner releases, timer/IO cancellations, shutdown).
+    pub fn core_handle(&self, core_id: usize) -> CoreHandle {
+        let core_count = self.cores.len();
+        self.cores
+            .get(core_id)
+            .unwrap_or_else(|| {
+                panic!("sim core {core_id} out of range (simulated cores={core_count})")
+            })
+            .handle
+            .clone()
     }
 
     /// Decision journal recorded so far.
@@ -567,9 +830,10 @@ impl Simulator {
         &self,
         steps: u64,
         failure: Option<SimFailure>,
-        snapshot: CoreTerminationSnapshot,
+        snapshots: Vec<CoreTerminationSnapshot>,
     ) -> SimReport {
         let kernel = self.shared.kernel.borrow();
+        let snapshot = snapshots.first().copied().unwrap_or_default();
         SimReport {
             seed: self.config.seed,
             protocol: self.config.protocol,
@@ -581,6 +845,7 @@ impl Simulator {
             failure,
             decisions: kernel.decisions().to_vec(),
             snapshot,
+            core_snapshots: snapshots,
         }
     }
 

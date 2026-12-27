@@ -37,9 +37,10 @@ quinn-proto).
 | `src/sim/rng.rs` | Self-contained xoshiro256** PRNG seeded by splitmix64 plus `DecisionSource` (record / replay / shrink journal). No dependency on `rand`'s stream stability. |
 | `src/sim/kernel.rs` | Simulated kernel: pipes, synthetic fd table (pipes, files, network endpoints, placeholder descriptors), simulated TCP/UDP network (listeners, connections, UDP sockets, timed packets, partitions), op machine, file/path/network op dispatch, both backend protocols, fault injection, trace digest, `SimIoProvider`, `SimDriver`, counters, invariants. |
 | `src/sim/fs.rs` | Simulated persistent filesystem ("disk"): inode tree, directories/symlinks/hard links, file data, metadata, xattrs, namespace ops, path resolution and `RESOLVE_*` handling. |
-| `src/sim/mod.rs` | Public API: `Simulator`, `SimContext`, `SimConfig`, `SimFaults`, `SimNetworkFaults`, `IoProtocol`, `SimFailure`, `SimReport`, `SimCounters`; run loop, oracles, replay, shrink; the synchronous bridge the socket wrappers use for simulated endpoints; semantics mapping table. |
+| `src/sim/mod.rs` | Public API: `Simulator`, `SimContext`, `SimConfig`, `SimFaults`, `SimNetworkFaults`, `IoProtocol`, `SimFailure`, `SimReport`, `SimCounters`; single-shard and deterministic multi-shard run loops, oracles, replay, shrink; `spawn_on`/`spawn_recipe_on`/`core_handle`; the synchronous bridge the socket wrappers use for simulated endpoints; semantics mapping table. |
 | `src/net.rs` | Production `AsyncTcpListener`/`AsyncTcpStream`/`AsyncUdpSocket`. Under simulation (`sim::is_active()`) their host fast paths (direct socket syscalls, `set_nonblocking`/`set_nodelay`, `local_addr`, sync `accept`) are skipped and the wrappers use the kernel's endpoints. Outside simulation the code path is unchanged. |
-| `src/multicore.rs` | Simulator-only `pub(crate)` seams: `CpuCore::new_for_sim`, `sim_spawn_local`, `sim_termination_snapshot`; the task-panic isolation arms call `sim::note_task_panic()` (a no-op outside a simulated run). Production startup, spawn and snapshot paths are unchanged. |
+| `src/multicore.rs` | Simulator-only `pub(crate)` seams: `CpuCore::new_for_sim_cluster` (shard construction with a live bounded owner mailbox and `CoreHandle` for cross-shard messages/owner-affine cancels), `sim_enter_core_handle` (scoped `CORE_HANDLE` installation for a shard turn), `sim_next_timer_deadline` (scheduler wake check), `sim_spawn_local`, `sim_termination_snapshot`; the task-panic isolation arms call `sim::note_task_panic()` (a no-op outside a simulated run). Production startup, spawn and snapshot paths are unchanged. |
+| `src/timer/entry.rs`, `src/timer/mod.rs`, `src/timer/sleep.rs`, `src/io/readiness.rs` | Shard-identity seams for same-thread simulated shards: `SleepFuture` and `ArmOwner` capture the owning shard's `current_core_id` (when the runtime names one) so a drop on another simulated shard routes `CancelTimer`/`CancelIoToken` through the owner mailbox instead of cancelling against the wrong shard's wheel/backend; `TimerWheel::next_deadline` exposes the next due wheel instant to the simulator scheduler. Production workers keep one shard per thread, so their route is unchanged. |
 | `tests/deterministic_sim.rs` | Tier-2 integration pins (see below). |
 
 ## Determinism contract
@@ -79,6 +80,15 @@ quinn-proto).
   and `!Send` by construction; it keeps its simulated world active on its
   thread for its whole lifetime (not only during `run`), which is what lets
   scenario setup call the synchronous production constructors.
+* **Multi-shard scheduling.** `SimConfig::with_cores(n)` builds `n` production
+  `CpuCore` shards sharing one simulated kernel world. The scheduler runs one
+  shard turn at a time (no OS threads): a shard is runnable when it has ready
+  or queued work, a due completion for its owner id, a due timer, or a mailbox
+  message; when several are runnable the next shard is drawn from the journaled
+  decision stream (same seed ⇒ same interleaving; replay is exact). When no
+  shard is runnable the scheduler advances virtual time once by the park
+  timeout or the next kernel event. `cores == 1` keeps the original single-shard
+  turn/park contract (and golden digest) unchanged.
 * **Simulation-aware socket wrappers.** `AsyncTcpListener::bind`/`bind_reuse_port`,
   `AsyncUdpSocket::bind`/`bind_reuse_port` and `AsyncTcpStream::connect` call
   the simulator's synchronous bridge to obtain a kernel-registered placeholder
@@ -281,18 +291,71 @@ leaves no token and no ledger entry. Network faults act on packets after the
 sending operation has been accepted; the sender observes success and the
 receiver observes the legal consequence (loss, duplication, delay).
 
+### Multi-shard simulation
+
+`SimConfig::with_cores(n)` runs `n` production `CpuCore` event loops on the
+simulator's one thread against one shared simulated world:
+
+* **Shared world, per-shard runtime state.** Every shard gets its own
+  `CpuIoState`/provider, task arena, timer wheel, bounded owner mailbox
+  (`CoreHandle`), and task-id sequence; all providers point at one shared
+  `SimKernel` (disk, network, virtual clock, decision journal, ledger,
+  counters, trace digest). Operations are tagged with their submitting shard
+  (`OpEntry.owner_core`) and a shard's provider drains only its own
+  completions; waiters woken by another shard's writes receive their
+  completion on their own next turn.
+* **Virtual time.** Shards do not advance the clock inside their own park
+  (`SimDriver` advances only for single-shard runs). The scheduler runs one
+  runnable shard turn at a time; when no shard is runnable it advances the
+  shared clock once (park timeout or next kernel completion/timeout/packet
+  event). Timers are due per shard (`TimerWheel::next_deadline`).
+* **Spawn and mailbox seams.** `Simulator::spawn`/`spawn_on` insert a
+  `!Send` future directly into that shard's task arena (setup/test shape).
+  `Simulator::spawn_recipe_on(core, factory)` posts production
+  `CoreMessage::StartTask` through that shard's bounded mailbox (factory `Send`,
+  future built and polled on the target shard). `Simulator::core_handle(core)`
+  returns the shard's production `CoreHandle` so setup or tasks can post
+  `CoreMessage::OwnerRelease`/`CancelTimer`/`CancelIoToken`/`Shutdown`; the
+  shard's `process_messages` turn executes owner-affine recipes and can route
+  cleanup back to the owning shard.
+* **Shard identity for same-thread shards.** Production `SleepFuture` and
+  `ReadinessArm` decide "same shard" from thread id; that is exact when every
+  worker owns a thread, but several simulated shards share the simulator
+  thread. Both capture the shard's `current_core_id` at registration/arm time
+  and treat a same-thread drop as foreign when the current shard differs, so
+  the cleanup posts `CancelTimer`/`CancelIoToken` to the owner mailbox (the
+  owner's wheel/backend then does the work). Production workers see the same
+  route as before.
+* **Shared external effects.** A listener bound on one shard accepts a
+  connection from a client on another shard; file writes on one shard are
+  visible to the next open on another; UDP datagrams cross shards through the
+  shared network world; packets and timeout events are processed by the
+  scheduler/owning shard deterministically.
+* **Oracles.** `Stuck` is reported when no shard has runnable work or a timed
+  wake source (kernel event or wheel deadline); `Residue` is reported only once
+  every shard's task arena is empty while any shard snapshot is non-zero.
+  `SimReport::core_snapshots` lists every shard's final snapshot in shard-id
+  order (`snapshot` mirrors shard 0).
+* **Limits.** Shards interleave only at event-loop turn boundaries (one thread,
+  no true parallel execution mid-poll), so instruction-level races are not
+  exercised. The production `MultiCoreRuntime` control plane (OS worker
+  threads, startup handshake, join/shutdown, `spawn_local` runtime API, facade
+  startup) is not driven by the simulator yet; `HttpServer`/`MinissGrpcServer`
+  and QUIC still require the threaded runtime or their own simulator harness.
+
 ### Not modelled (yet)
 
-Single shard only (no cross-core messages/retire mailbox or multi-shard
-scheduler), no TLS/HTTP/gRPC/QUIC facades on top (they need the runtime/network
-layers), no `Splice`/`Tee`, multishot ops, fixed buffers or futex/waitid ops,
-no crash/restart, no TCP reset/partial-close timing beyond graceful FIN/`EPIPE`,
-no packet fragmentation/MSS or congestion control, no DNS resolution, no
-task-poll-order randomisation beyond completion ordering. Only the core timer
-path (`SleepFuture`/`Interval`/`TimerWheel`) is virtualised; wall-clock reads in
-metrics, gRPC/HTTP readiness helpers, signal timers and QUIC's `MinissSleep`
-stay real (they run only inside those layers, which the simulator does not
-model yet).
+The simulator now models one or several shards on one thread, but not true
+parallel execution inside a shard turn and not the production multi-thread
+`MultiCoreRuntime` control plane; no TLS/HTTP/gRPC/QUIC facades on top (they
+need that runtime/network wiring), no `Splice`/`Tee`, multishot ops, fixed
+buffers or futex/waitid ops, no crash/restart, no TCP reset/partial-close timing
+beyond graceful FIN/`EPIPE`, no packet fragmentation/MSS or congestion control,
+no DNS resolution, no task-poll-order randomisation beyond completion ordering.
+Only the core timer path (`SleepFuture`/`Interval`/`TimerWheel`) is virtualised;
+wall-clock reads in metrics, gRPC/HTTP readiness helpers, signal timers and
+QUIC's `MinissSleep` stay real (they run only inside those layers, which the
+simulator does not model yet).
 
 ## Oracles
 
@@ -361,6 +424,12 @@ test in `src/sim/rng.rs`.
 5. Keep all waits bounded by the simulator's step budget / virtual time; never
    use wall-clock sleeps or threads in the scenario. Bound a receive loop that
    may legitimately see lost packets with `timer::timeout`.
+6. Multi-shard scenarios: build with `SimConfig::with_cores(n)`, start work
+   with `sim.spawn_on(core, future)` (direct owner-shard insertion) or
+   `sim.spawn_recipe_on(core, factory)` (production `StartTask` recipe through
+   the bounded mailbox), and use `sim.core_handle(core)` to post `CoreMessage`s
+   from setup or running tasks. Shared listeners, files and sockets live in the
+   shared kernel world; shard turns interleave deterministically from the seed.
 
 ## Pinning tests (`tests/deterministic_sim.rs`)
 
@@ -393,3 +462,10 @@ test in `src/sim/rng.rs`.
 | `simulated_network_partition_holds_tcp_and_drops_udp` | TCP data accepted during a partition is held and delivered in order on heal; UDP datagrams sent while partitioned are dropped |
 | `simulated_network_run_is_seed_deterministic_and_replayable` | TCP echo with network faults: same-seed digest/decisions/counters, exact replay, different-seed divergence, both protocols |
 | `simulated_network_vectored_and_zerocopy_ops_round_trip` | `ReadVectored`, `SendZc`/`SendMsgZc`, `UdpSendVectored`, `UdpRecvVectored`, `PollAdd` on UDP, plus `AsyncTcpStream::send_zerocopy` |
+| `simulated_multi_core_tcp_echo_crosses_shards` | 2 shards sharing the simulated network: listener/accept on shard 0, connect/echo on shard 1, both protocols × 2 seeds, zero residue on every shard |
+| `simulated_multi_core_run_is_seed_deterministic_and_replayable` | 3-shard echo across shards 2 and 0: same-seed digest/decisions/counters, exact journal replay, different-seed divergence, both protocols |
+| `simulated_multi_core_filesystem_is_shared` | file written on shard 0 is read and appended on shard 1 and re-read on shard 0 |
+| `simulated_multi_core_mailbox_recipe_and_owner_release` | `spawn_recipe_on` delivers `CoreMessage::StartTask`; a running shard posts `OwnerRelease` to another shard's mailbox and the recipe runs there |
+| `simulated_multi_core_timer_cancel_routes_to_owner_shard` | a `SleepFuture` registered on shard 0 and dropped on shard 1 routes `CancelTimer` to shard 0, so the 10 s deadline is cancelled and the run quiesces quickly |
+| `simulated_multi_core_readiness_arm_foreign_drop_retires` | a readiness arm created on shard 0 and dropped on shard 1 retires cleanly with zero residue |
+| `simulated_multi_core_stuck_and_residue_are_reported` | a never-woken task on shard 1 reports `Stuck`; a timer leaked on shard 1 after tasks finish reports `Residue` with the shard snapshot |

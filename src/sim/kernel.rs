@@ -853,6 +853,10 @@ impl KernOp {
 struct OpEntry {
     token: IoToken,
     op: KernOp,
+    /// Simulated shard that submitted this op. Its completion may only be
+    /// drained by that shard's provider (and readiness/cancel bookkeeping stays
+    /// on the owning shard).
+    owner_core: usize,
     /// The kernel has not seen this op yet (submitted, not flushed).
     queued: bool,
     /// Deadline of a waiting `KernelTimeout` (microseconds since origin).
@@ -1014,6 +1018,27 @@ impl SimKernel {
             .count()
     }
 
+    /// Ready terminal completions owned by `owner_core` (drained only by that
+    /// shard's provider).
+    pub(crate) fn ready_count_for(&self, owner_core: usize) -> usize {
+        self.ops
+            .values()
+            .filter(|entry| {
+                entry.owner_core == owner_core
+                    && entry.result.is_some()
+                    && entry.ready_at_us.is_some_and(|at| at <= self.now_us)
+            })
+            .count()
+    }
+
+    /// Expire due kernel timeouts and deliver due packets. Called by the
+    /// multi-shard scheduler between shard turns (the single-shard driver runs
+    /// the same work inside `park`/`drain_ready`).
+    pub(crate) fn process_due(&mut self) {
+        self.expire_timeouts();
+        self.deliver_due_packets();
+    }
+
     pub(crate) fn open_pipe(&mut self, capacity: usize) -> (i32, i32) {
         let capacity = capacity.max(1);
         let pipe_id = self.next_pipe;
@@ -1064,14 +1089,15 @@ impl SimKernel {
         (read_fd, write_fd)
     }
 
-    fn submit(&mut self, op: Op) -> Result<IoToken, IoError> {
-        self.submit_with_lease(op, None)
+    fn submit(&mut self, op: Op, owner_core: usize) -> Result<IoToken, IoError> {
+        self.submit_with_lease(op, None, owner_core)
     }
 
     fn submit_with_lease(
         &mut self,
         op: Op,
         lease: Option<DescriptorLease>,
+        owner_core: usize,
     ) -> Result<IoToken, IoError> {
         let kern_op = match op {
             Op::Nop => KernOp::Nop,
@@ -1266,6 +1292,7 @@ impl SimKernel {
             OpEntry {
                 token,
                 op: kern_op,
+                owner_core,
                 queued: true,
                 deadline_us: None,
                 ready_at_us: None,
@@ -3788,13 +3815,20 @@ impl SimKernel {
         self.close_fd(fd);
     }
 
-    fn drain_ready(&mut self, limit: usize) -> Vec<(IoToken, Result<CompletionKind, IoError>)> {
+    fn drain_ready(
+        &mut self,
+        owner_core: usize,
+        limit: usize,
+    ) -> Vec<(IoToken, Result<CompletionKind, IoError>)> {
         self.deliver_due_packets();
         let mut due: Vec<(u64, u64, u64)> = self
             .ops
             .iter()
             .filter_map(|(&id, entry)| {
-                if entry.result.is_some() && entry.ready_at_us.is_some_and(|at| at <= self.now_us) {
+                if entry.owner_core == owner_core
+                    && entry.result.is_some()
+                    && entry.ready_at_us.is_some_and(|at| at <= self.now_us)
+                {
                     Some((entry.ready_at_us.unwrap_or(0), entry.seq, id))
                 } else {
                     None
@@ -3898,8 +3932,12 @@ impl SimKernel {
         }
     }
 
-    fn cancel_all(&mut self) {
-        let ids: Vec<u64> = self.ops.keys().copied().collect();
+    fn cancel_all_for(&mut self, owner_core: usize) {
+        let ids: Vec<u64> = self
+            .ops
+            .iter()
+            .filter_map(|(&id, entry)| (entry.owner_core == owner_core).then_some(id))
+            .collect();
         for id in ids {
             self.cancel(IoToken::from_id(id));
         }
@@ -4201,13 +4239,18 @@ fn name_str(name: &std::ffi::CString) -> Result<&str, IoError> {
 }
 
 /// [`IoProvider`] implementation backed by [`SimKernel`].
+///
+/// Each simulated shard owns its own provider over the shared kernel world;
+/// `core_id` tags submitted operations so only that shard's drain receives
+/// their completions.
 pub(crate) struct SimIoProvider {
     shared: Rc<SimShared>,
+    core_id: usize,
 }
 
 impl SimIoProvider {
-    pub(crate) fn new(shared: Rc<SimShared>) -> Self {
-        Self { shared }
+    pub(crate) fn new(shared: Rc<SimShared>, core_id: usize) -> Self {
+        Self { shared, core_id }
     }
 }
 
@@ -4215,7 +4258,7 @@ impl IoProvider for SimIoProvider {
     type Completion = (IoToken, Result<CompletionKind, IoError>);
 
     fn submit(&self, op: Op) -> Result<IoToken, IoError> {
-        self.shared.kernel.borrow_mut().submit(op)
+        self.shared.kernel.borrow_mut().submit(op, self.core_id)
     }
 
     fn submit_with_descriptor(
@@ -4226,11 +4269,15 @@ impl IoProvider for SimIoProvider {
         self.shared
             .kernel
             .borrow_mut()
-            .submit_with_lease(op, Some(descriptor))
+            .submit_with_lease(op, Some(descriptor), self.core_id)
     }
 
     fn drain_completions(&self) -> Poll<Vec<Self::Completion>> {
-        let drained = self.shared.kernel.borrow_mut().drain_ready(usize::MAX);
+        let drained = self
+            .shared
+            .kernel
+            .borrow_mut()
+            .drain_ready(self.core_id, usize::MAX);
         if drained.is_empty() {
             Poll::Pending
         } else {
@@ -4239,7 +4286,11 @@ impl IoProvider for SimIoProvider {
     }
 
     fn drain_completions_into(&self, completions: &mut Vec<Self::Completion>) -> Poll<()> {
-        let drained = self.shared.kernel.borrow_mut().drain_ready(usize::MAX);
+        let drained = self
+            .shared
+            .kernel
+            .borrow_mut()
+            .drain_ready(self.core_id, usize::MAX);
         if drained.is_empty() {
             Poll::Pending
         } else {
@@ -4269,7 +4320,7 @@ impl IoProvider for SimIoProvider {
     }
 
     fn cancel_all(&self) {
-        self.shared.kernel.borrow_mut().cancel_all();
+        self.shared.kernel.borrow_mut().cancel_all_for(self.core_id);
     }
 
     fn park(&self, timeout: Duration) -> usize {
@@ -4295,7 +4346,11 @@ impl IoProvider for SimIoProvider {
         wakeup_poll_token: Option<IoToken>,
         batch_limit: usize,
     ) -> (usize, bool, usize) {
-        let drained = self.shared.kernel.borrow_mut().drain_ready(batch_limit);
+        let drained = self
+            .shared
+            .kernel
+            .borrow_mut()
+            .drain_ready(self.core_id, batch_limit);
         let mut processed = 0usize;
         let mut saw_wakeup_poll = false;
         let mut wakeups = 0usize;
@@ -4339,13 +4394,21 @@ impl IoProvider for SimIoProvider {
 /// [`crate::io::EventLoopDriver`] over [`SimKernel`].
 pub(crate) struct SimDriver {
     shared: Rc<SimShared>,
+    core_id: usize,
+    /// Single-shard runs keep the original park behaviour (advance the virtual
+    /// clock to the next event inside every turn). Multi-shard runs let the
+    /// simulator scheduler own time advancement, so each shard's park only
+    /// reports completions ready for this shard without moving time.
+    advance_time: bool,
     park_count: u64,
 }
 
 impl SimDriver {
-    pub(crate) fn new(shared: Rc<SimShared>) -> Self {
+    pub(crate) fn new(shared: Rc<SimShared>, core_id: usize, advance_time: bool) -> Self {
         Self {
             shared,
+            core_id,
+            advance_time,
             park_count: 0,
         }
     }
@@ -4354,7 +4417,13 @@ impl SimDriver {
 impl crate::io::EventLoopDriver for SimDriver {
     fn park(&mut self, timeout: Duration) -> usize {
         self.park_count += 1;
-        self.shared.kernel.borrow_mut().park(timeout)
+        let mut kernel = self.shared.kernel.borrow_mut();
+        if self.advance_time {
+            kernel.park(timeout)
+        } else {
+            kernel.process_due();
+            kernel.ready_count_for(self.core_id)
+        }
     }
 
     fn flush(&mut self) {

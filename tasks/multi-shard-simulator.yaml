@@ -1,0 +1,103 @@
+id: multi-shard-simulator
+title: Multi-shard deterministic simulator with shared world and seeded shard scheduler
+status: active
+baseline: 45bb08f
+
+# Design / grill
+# - Goal: continue the FoundationDB-style "simulate everything external"
+#   direction: run several production CpuCore shards in the deterministic
+#   simulator on one thread over one shared simulated world (disk, network,
+#   virtual clock, journal), with per-shard runtimes (task arenas, timer
+#   wheels, bounded owner mailboxes, provider drains) and cross-shard
+#   message/owner-routing seams.
+# - Scope landed:
+#   * src/sim/kernel.rs: OpEntry.owner_core; per-shard submit/drain/ready
+#     count/cancel_all; process_due scheduler seam; SimIoProvider core_id;
+#     SimDriver core_id + no-advance multi-shard park mode.
+#   * src/sim/mod.rs: SimConfig.cores + with_cores(n); Simulator owns
+#     Vec<SimCore> with production CpuCore + mailbox CoreHandle; single-shard
+#     run keeps the original loop/park contract; run_multi deterministic
+#     scheduler (due kernel events, per-shard runnable set including due timer
+#     deadlines, seeded choice from the journaled decision stream, idle time
+#     advance once per step, aggregate stuck/residue oracles); spawn_on,
+#     spawn_recipe_on, core_handle; SimReport.core_snapshots.
+#   * src/multicore.rs: CpuCore::new_for_sim_cluster (real bounded owner
+#     mailbox, CoreHandle, timer-cancel outbox, simulator wakeup transport),
+#     sim_enter_core_handle guard, sim_next_timer_deadline; test constructor
+#     preserved.
+#   * src/timer/{entry,mod,sleep}.rs and src/io/readiness.rs: Entry.due_at +
+#     TimerWheel::next_deadline (scheduler seam); SleepFuture.origin_core and
+#     ArmOwner.core + same-thread shard-identity checks so drops on another
+#     simulated shard route CancelTimer/CancelIoToken to the owner mailbox.
+#   * Tests: 7 new pins (34 total) in tests/deterministic_sim.rs.
+# - Not in this batch: wiring production MultiCoreRuntime OS-thread control
+#   plane / HttpServer / MinissGrpcServer / QUIC onto the simulated scheduler,
+#   true parallel mid-turn races, crash/restart, remaining op coverage.
+# Architecture audit (MUST #8): production changes are simulator seams only:
+# TimerWheel Entry.due_at + next_deadline, SleepFuture origin_core/is_owned_here,
+# ArmOwner core/on_owner_shard, CpuCore new_for_sim_cluster / CoreHandleGuard /
+# sim_next_timer_deadline, CoreWakeup::new_for_sim (Linux eventfd placeholder,
+# setup only). No shared state, locks, atomics, runtime creation, blocking
+# calls or additional cross-core traffic added; the simulator runs one
+# production shard turn at a time on its single thread; per-shard mailboxes are
+# the existing bounded OwnerMailbox.
+#
+# Emergent-concept registration (MUST NOT #10) — final:
+# - SimConfig.cores/with_cores, SimCore, SimReport.core_snapshots,
+#   Simulator::{spawn_on, spawn_recipe_on, core_handle}: necessity = multi-shard
+#   simulation API and per-shard quiescence evidence.
+# - OpEntry.owner_core, SimKernel::{ready_count_for, process_due,
+#   cancel_all_for}, SimIoProvider.core_id, SimDriver.{core_id, advance_time}:
+#   necessity = route each shard's completions/ledger events to its provider
+#   and let the scheduler own virtual time in multi-shard runs.
+# - CpuCore::new_for_sim_cluster, CoreHandleGuard/sim_enter_core_handle,
+#   CpuCore::sim_next_timer_deadline, CoreWakeup::new_for_sim:
+#   necessity = live owner mailbox + CORE_HANDLE per shard turn + timer due
+#   check for the single-thread multi-shard scheduler.
+# - TimerWheel::Entry.due_at / next_deadline, SleepFuture.origin_core,
+#   ArmOwner.core: necessity = shard identity for same-thread shards and timer
+#   due checks; no public behavior change for production threads.
+# - Tests: 7 new pins (34 total).
+# - No new cargo dependency, no production API additions beyond additive
+#   SimReport fields/SimConfig field.
+
+allowed_files:
+  - tasks/multi-shard-simulator.yaml
+  - src/sim/kernel.rs
+  - src/sim/mod.rs
+  - src/multicore.rs
+  - src/timer/entry.rs
+  - src/timer/mod.rs
+  - src/timer/sleep.rs
+  - src/io/readiness.rs
+  - tests/deterministic_sim.rs
+  - docs/SIMULATOR.md
+  - docs/DECISION_LOG.md
+  - README.md
+  - README_CN.md
+
+validation:
+  - cargo test --test deterministic_sim -- --test-threads=1
+  - just fast
+  - just check
+  - cargo clippy --all-targets --all-features -- -D warnings
+  - ./scripts/check_unsafe_safety.sh
+  - ./scripts/audit_architecture.sh
+  - just docs-audit
+
+## Verification (2026-12-27)
+
+- Host macOS/kqueue `cargo test --test deterministic_sim -- --test-threads=1`:
+  34/34 green (~9.4 s); existing pipe golden digest unchanged
+  (`0x49526f7afecf06cd`).
+- VM Linux kernel (OrbStack ubuntu) io_uring leg: 34/34 green (~8.3 s);
+  epoll leg: 34/34 green (~8.4 s) (`$HOME/lt-target` / `$HOME/lt-target-epoll`,
+  `MINISS_IO_BACKEND=io_uring` / `epoll`).
+- `just fast` green; `just check` green (fmt, clippy default, all-features
+  check, backend compile matrix, full regular suite incl. deterministic_sim,
+  docs-audit).
+- `cargo clippy --all-targets --all-features -- -D warnings` clean;
+  `unsafe-audit` CLEAN; `arch-audit` rc=0 (no new unsafe blocks or atomics;
+  only pre-existing needs-justification entries); `docs-audit` clean.
+- No new cargo dependency; production single-thread runtime paths unchanged
+  (shard identity checks only fire when the runtime context names a core).

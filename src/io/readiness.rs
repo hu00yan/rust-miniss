@@ -222,6 +222,11 @@ pub enum ReleaseRoute {
 #[derive(Debug)]
 struct ArmOwner {
     thread: ThreadId,
+    /// Shard (`current_core_id`) installed when the arm was created, when the
+    /// runtime context names one. Production binds one shard per thread; the
+    /// deterministic multi-shard simulator runs several shards on one thread,
+    /// so a same-thread drop must still route when the current shard differs.
+    core: Option<usize>,
     shard: Option<CoreHandle>,
 }
 
@@ -230,7 +235,21 @@ impl ArmOwner {
     fn capture() -> Self {
         Self {
             thread: std::thread::current().id(),
+            core: crate::cpu::current_core_id(),
             shard: current_core_handle(),
+        }
+    }
+
+    #[inline]
+    fn on_owner_shard(&self) -> bool {
+        if self.thread != std::thread::current().id() {
+            return false;
+        }
+        match (self.core, crate::cpu::current_core_id()) {
+            (Some(origin), Some(current)) => origin == current,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => true,
         }
     }
 
@@ -240,7 +259,7 @@ impl ArmOwner {
         token: IoToken,
         reservation: Option<&mut RetirementReservation>,
     ) -> ReleaseRoute {
-        if self.thread == std::thread::current().id() {
+        if self.on_owner_shard() {
             let retired = try_with_io_state(|state| {
                 // SAFETY: this is the thread that armed `token`, and its shard
                 // context is installed once for the whole worker life (MUST #2),

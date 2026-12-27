@@ -7,8 +7,9 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
+use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use futures::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,6 +17,7 @@ use rust_miniss::buffer::Buffer;
 use rust_miniss::cpu::with_io_state;
 use rust_miniss::io::future::IoFuture;
 use rust_miniss::io::{arm_readiness, CompletionKind, IoError, Op};
+use rust_miniss::multicore::CoreMessage;
 use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket};
 use rust_miniss::sim::{IoProtocol, SimConfig, SimFailure, SimFaults, SimNetworkFaults, Simulator};
 use rust_miniss::timer::SleepFuture;
@@ -2477,4 +2479,445 @@ fn simulated_tcp_bind_async_and_reuse_port_async_serve() {
         assert!(report.is_ok(), "{protocol:?}: {}", report.failure_detail());
         assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
     }
+}
+
+// ─── Multi-shard simulation (shared world + cross-core mailbox/timers) ──────
+
+fn multi_core_echo_workload(
+    payload_seed: u8,
+    server_core: usize,
+    client_core: usize,
+) -> impl FnOnce(&mut Simulator) {
+    move |sim| {
+        let ctx = sim.context();
+        let listener = match AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+            Ok(listener) => listener,
+            Err(_) => {
+                ctx.fail("bind_failed");
+                return;
+            }
+        };
+        let addr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => {
+                ctx.fail("local_addr_failed");
+                return;
+            }
+        };
+        let payload = tcp_echo_payload(payload_seed);
+        let expected = payload.clone();
+        {
+            let ctx = ctx.clone();
+            sim.spawn_on(server_core, async move {
+                let mut listener = listener;
+                let (mut stream, peer) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        ctx.fail("accept_failed");
+                        return;
+                    }
+                };
+                match peer {
+                    Some(peer)
+                        if peer.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                            && peer.port() != 0 => {}
+                    _ => ctx.fail("bad_peer_addr"),
+                }
+                let mut buf = [0u8; 31];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                ctx.fail("echo_write_failed");
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            ctx.fail("echo_read_failed");
+                            break;
+                        }
+                    }
+                }
+                if stream.shutdown_write().await.is_err() {
+                    ctx.fail("echo_shutdown_failed");
+                }
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            sim.spawn_on(client_core, async move {
+                let mut stream = match AsyncTcpStream::connect(addr).await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        ctx.fail("connect_failed");
+                        return;
+                    }
+                };
+                let mut data = Buffer::from_slice(&payload);
+                while !data.is_empty() {
+                    match stream.write_rent(data).await {
+                        Ok((written, returned)) => {
+                            if written == 0 {
+                                ctx.fail("write_zero");
+                                break;
+                            }
+                            data = returned;
+                            data.advance(written);
+                        }
+                        Err(_) => {
+                            ctx.fail("write_failed");
+                            return;
+                        }
+                    }
+                }
+                let mut got = Vec::with_capacity(expected.len());
+                while got.len() < expected.len() {
+                    let mut chunk = [0u8; 29];
+                    match stream.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => got.extend_from_slice(&chunk[..n]),
+                        Err(_) => {
+                            ctx.fail("read_failed");
+                            return;
+                        }
+                    }
+                }
+                if got != expected {
+                    ctx.fail("echo_mismatch");
+                }
+                if stream.shutdown_write().await.is_err() {
+                    ctx.fail("client_shutdown_failed");
+                }
+                let mut tail = [0u8; 8];
+                match stream.read(&mut tail).await {
+                    Ok(0) => {}
+                    _ => ctx.fail("expected_eof"),
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn simulated_multi_core_tcp_echo_crosses_shards() {
+    let faults = SimFaults {
+        latency_us: (1, 40),
+        max_io_chunk: 13,
+        short_io_pct: 25,
+        ..SimFaults::default()
+    };
+    for protocol in PROTOCOLS {
+        for seed in 0..2u64 {
+            let config = SimConfig::seeded(seed)
+                .with_faults(faults)
+                .with_protocol(protocol)
+                .with_cores(2);
+            let report =
+                Simulator::run_scenario(config, multi_core_echo_workload(seed as u8, 0, 1));
+            assert!(
+                report.is_ok(),
+                "{protocol:?} seed {seed}: {}",
+                report.failure_detail()
+            );
+            assert_eq!(report.core_snapshots.len(), 2);
+            assert!(report.core_snapshots.iter().all(|s| s.is_zero()));
+            assert_eq!(report.core_snapshots[0].core_id, 0);
+            assert_eq!(report.core_snapshots[1].core_id, 1);
+            assert!(report.counters.connections_established >= 1);
+            assert!(report.counters.tcp_packets_delivered >= 1);
+        }
+    }
+}
+
+#[test]
+fn simulated_multi_core_run_is_seed_deterministic_and_replayable() {
+    let faults = SimFaults {
+        latency_us: (1, 50),
+        max_io_chunk: 9,
+        short_io_pct: 25,
+        ..SimFaults::default()
+    };
+    for protocol in PROTOCOLS {
+        let config = SimConfig::seeded(23)
+            .with_faults(faults)
+            .with_protocol(protocol)
+            .with_cores(3);
+        let first = Simulator::run_scenario(config, multi_core_echo_workload(5, 2, 0));
+        assert!(first.is_ok(), "{protocol:?}: {}", first.failure_detail());
+        assert_eq!(first.core_snapshots.len(), 3);
+        assert!(first.core_snapshots.iter().all(|s| s.is_zero()));
+        let second = Simulator::run_scenario(config, multi_core_echo_workload(5, 2, 0));
+        assert_eq!(first.trace_digest, second.trace_digest);
+        assert_eq!(first.decisions, second.decisions);
+        assert_eq!(first.counters, second.counters);
+        let replay =
+            Simulator::replay_scenario(config, &first.decisions, multi_core_echo_workload(5, 2, 0));
+        assert_eq!(replay.trace_digest, first.trace_digest);
+        assert_eq!(replay.decisions, first.decisions);
+        let other = Simulator::run_scenario(
+            SimConfig::seeded(24)
+                .with_faults(faults)
+                .with_protocol(protocol)
+                .with_cores(3),
+            multi_core_echo_workload(5, 2, 0),
+        );
+        assert!(other.is_ok(), "{}", other.failure_detail());
+        assert_ne!(other.trace_digest, first.trace_digest);
+    }
+}
+
+#[test]
+fn simulated_multi_core_filesystem_is_shared() {
+    use rust_miniss::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_TRUNCATE};
+    let report = Simulator::run_scenario(SimConfig::seeded(13).with_cores(2), |sim| {
+        let ctx = sim.context();
+        let (written_tx, written_rx) = futures::channel::oneshot::channel::<()>();
+        let (updated_tx, updated_rx) = futures::channel::oneshot::channel::<()>();
+        {
+            let ctx = ctx.clone();
+            sim.spawn_on(0, async move {
+                let file = match AsyncFile::open_at(
+                    "/shard-file.txt",
+                    OPEN_READ_WRITE | OPEN_CREATE | OPEN_TRUNCATE,
+                )
+                .await
+                {
+                    Ok(file) => file,
+                    Err(_) => {
+                        ctx.fail("core0_open");
+                        return;
+                    }
+                };
+                if file
+                    .write_rent_at(0, Buffer::from_slice(b"from-shard-0"))
+                    .await
+                    .is_err()
+                {
+                    ctx.fail("core0_write");
+                    return;
+                }
+                drop(file);
+                if written_tx.send(()).is_err() {
+                    ctx.fail("signal_core1");
+                    return;
+                }
+                if updated_rx.await.is_err() {
+                    ctx.fail("await_update");
+                    return;
+                }
+                let file = match AsyncFile::open_at("/shard-file.txt", OPEN_READ_ONLY).await {
+                    Ok(file) => file,
+                    Err(_) => {
+                        ctx.fail("core0_read_open");
+                        return;
+                    }
+                };
+                match file.read_at(0, 64).await {
+                    Ok((n, buf)) if &buf[..n] == b"from-shard-0+from-shard-1" => {}
+                    _ => ctx.fail("shared_content_mismatch"),
+                }
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            sim.spawn_on(1, async move {
+                if written_rx.await.is_err() {
+                    ctx.fail("await_core0");
+                    return;
+                }
+                let file = match AsyncFile::open_at("/shard-file.txt", OPEN_READ_WRITE).await {
+                    Ok(file) => file,
+                    Err(_) => {
+                        ctx.fail("core1_open");
+                        return;
+                    }
+                };
+                match file.read_at(0, 64).await {
+                    Ok((n, buf)) if &buf[..n] == b"from-shard-0" => {}
+                    _ => {
+                        ctx.fail("core1_read_mismatch");
+                        return;
+                    }
+                }
+                if file
+                    .write_rent_at(12, Buffer::from_slice(b"+from-shard-1"))
+                    .await
+                    .is_err()
+                {
+                    ctx.fail("core1_append");
+                    return;
+                }
+                let _ = updated_tx.send(());
+            });
+        }
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(report.core_snapshots.iter().all(|s| s.is_zero()));
+}
+
+#[test]
+fn simulated_multi_core_mailbox_recipe_and_owner_release() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let released = Arc::new(AtomicBool::new(false));
+    let released_for_build = released.clone();
+    let report = Simulator::run_scenario(SimConfig::seeded(11).with_cores(2), move |sim| {
+        let ctx = sim.context();
+        let handle1 = sim.core_handle(1);
+        let (recipe_tx, recipe_rx) = futures::channel::oneshot::channel::<()>();
+        if !sim.spawn_recipe_on(1, move || async move {
+            let _ = recipe_tx.send(());
+        }) {
+            ctx.fail("recipe_post_failed");
+        }
+        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+        let released = released_for_build.clone();
+        sim.spawn_on(0, async move {
+            let released_for_recipe = released.clone();
+            let posted = handle1.post(CoreMessage::OwnerRelease {
+                release: Box::new(move || {
+                    released_for_recipe.store(true, Ordering::Relaxed);
+                    let _ = release_tx.send(());
+                }),
+            });
+            if !posted {
+                ctx.fail("owner_release_post_failed");
+            }
+            if recipe_rx.await.is_err() {
+                ctx.fail("recipe_not_delivered");
+            }
+            if release_rx.await.is_err() {
+                ctx.fail("owner_release_not_run");
+            }
+        });
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(report.core_snapshots.iter().all(|s| s.is_zero()));
+    assert!(released.load(Ordering::Relaxed));
+}
+
+#[test]
+fn simulated_multi_core_timer_cancel_routes_to_owner_shard() {
+    use rust_miniss::timer::SleepFuture;
+    let report = Simulator::run_scenario(SimConfig::seeded(7).with_cores(2), |sim| {
+        let ctx = sim.context();
+        let slot: Rc<RefCell<Option<SleepFuture>>> = Rc::new(RefCell::new(None));
+        let (ready_tx, ready_rx) = futures::channel::oneshot::channel::<()>();
+        {
+            let slot = slot.clone();
+            let ctx = ctx.clone();
+            sim.spawn_on(0, async move {
+                let mut sleep = SleepFuture::new(Duration::from_secs(10));
+                let mut cx = Context::from_waker(Waker::noop());
+                if Pin::new(&mut sleep).poll(&mut cx).is_ready() {
+                    ctx.fail("sleep_ready_early");
+                }
+                *slot.borrow_mut() = Some(sleep);
+                let _ = ready_tx.send(());
+            });
+        }
+        sim.spawn_on(1, async move {
+            if ready_rx.await.is_err() {
+                ctx.fail("ready_signal");
+                return;
+            }
+            // Dropping the future on shard 1 must route the timer cancel
+            // back to shard 0 (its wheel owns the entry).
+            let taken = slot.borrow_mut().take();
+            if taken.is_none() {
+                ctx.fail("sleep_missing");
+            }
+            drop(taken);
+        });
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(report.core_snapshots.iter().all(|s| s.is_zero()));
+    assert!(
+        report.virtual_time_us < 1_000_000,
+        "timer cancel must not wait for the 10 s deadline: {} us",
+        report.virtual_time_us
+    );
+    assert!(
+        report.steps < 200,
+        "routed cancel should quiesce quickly, got {} steps",
+        report.steps
+    );
+}
+
+#[test]
+fn simulated_multi_core_readiness_arm_foreign_drop_retires() {
+    use rust_miniss::io::arm_readiness;
+    let report = Simulator::run_scenario(SimConfig::seeded(15).with_cores(2), |sim| {
+        let ctx = sim.context();
+        let (read_fd, write_fd) = sim.open_pipe(8);
+        let arm: Rc<RefCell<Option<rust_miniss::io::ReadinessArm>>> = Rc::new(RefCell::new(None));
+        let (armed_tx, armed_rx) = futures::channel::oneshot::channel::<()>();
+        {
+            let arm = arm.clone();
+            let ctx = ctx.clone();
+            sim.spawn_on(0, async move {
+                let mut armed = None;
+                with_io_state(
+                    |state| match arm_readiness(state, read_fd, libc::POLLIN as u32) {
+                        Ok(readiness) => armed = Some(readiness),
+                        Err(_) => ctx.fail("arm_failed"),
+                    },
+                );
+                *arm.borrow_mut() = armed;
+                let _ = armed_tx.send(());
+                // Keep shard 0 alive until shard 1 has dropped the arm.
+                rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+            });
+        }
+        sim.spawn_on(1, async move {
+            if armed_rx.await.is_err() {
+                ctx.fail("armed_signal");
+                return;
+            }
+            let taken = arm.borrow_mut().take();
+            if taken.is_none() {
+                ctx.fail("arm_missing");
+                return;
+            }
+            drop(taken);
+            // Cancel the pipe ends so the readiness arm is the only
+            // remaining resource to retire.
+            let _ = submit_op(Op::Close { fd: read_fd }).await;
+            let _ = submit_op(Op::Close { fd: write_fd }).await;
+        });
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(report.core_snapshots.iter().all(|s| s.is_zero()));
+}
+
+#[test]
+fn simulated_multi_core_stuck_and_residue_are_reported() {
+    let stuck = Simulator::run_scenario(
+        SimConfig::seeded(17).with_cores(2).with_max_steps(500),
+        |sim| {
+            sim.spawn_on(1, async {
+                futures::future::pending::<()>().await;
+            });
+        },
+    );
+    assert_eq!(stuck.failure, Some(SimFailure::Stuck));
+    assert!(stuck.steps <= 2, "stuck detected in one turn per shard");
+
+    let residue = Simulator::run_scenario(
+        SimConfig::seeded(18).with_cores(2).with_max_steps(500),
+        |sim| {
+            use rust_miniss::timer::SleepFuture;
+            sim.spawn_on(1, async {
+                let mut sleep = Box::new(SleepFuture::new(Duration::from_secs(5)));
+                let mut cx = Context::from_waker(Waker::noop());
+                let _ = Pin::new(&mut *sleep).poll(&mut cx);
+                // Leak the registered future: the timer stays in shard 1's wheel
+                // after the task ends.
+                std::mem::forget(sleep);
+            });
+        },
+    );
+    assert_eq!(residue.failure, Some(SimFailure::Residue));
+    assert!(residue.core_snapshots[1].timer_count >= 1);
 }

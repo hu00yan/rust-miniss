@@ -188,9 +188,10 @@ UDP、多核生命周期和 Loom 取消模型均有自动化回归。TLS 根证�
 QUIC/UDP 压力和长期性能矩阵仍未完成；这些状态以 `TODO.md` 为准。
 
 确定性模拟器（`rust_miniss::sim`，TigerBeetle/VOPR 风格：虚拟时钟、模拟内核含
-管道与持久化内存文件系统、模拟 TCP/UDP 网络与丢包/重复/分区故障、故障注入、
-每回合活锁/静默/记账/oracle、种子日程重放与收缩）用 `just sim` 运行，设计与语义
-映射见 [docs/SIMULATOR.md](docs/SIMULATOR.md)。
+管道与持久化内存文件系统、模拟 TCP/UDP 网络与丢包/重复/分区故障、共享世界的
+多 shard 确定性调度与跨核消息/owner 路由清理、故障注入、每回合活锁/静默/记账/
+oracle、种子日程重放与收缩）用 `just sim` 运行，设计与语义映射见
+[docs/SIMULATOR.md](docs/SIMULATOR.md)。
 
 完整正确性套件入口是 `just test-full`。它会串行运行格式/静态检查、feature 编译
 矩阵、一次全 feature 普通回归、差分模型、Loom 和压力测试；Linux 内核 6.12+ 且选择 io_uring 时会运行 io_uring safety，旧内核使用 epoll 时该 gate 会明确打印 `SKIP`。检测到 nightly

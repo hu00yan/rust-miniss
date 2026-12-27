@@ -14,6 +14,12 @@ pub struct SleepFuture {
     /// Thread whose wheel holds the registered entry (`timer_id`), captured at
     /// registration. Cancel must happen there — or be routed there.
     origin_thread: Option<ThreadId>,
+    /// Shard (`current_core_id`) that held the wheel at registration, when the
+    /// runtime context names one. Production binds one shard per worker thread,
+    /// so this matches `origin_thread`; the deterministic multi-shard simulator
+    /// runs several shards on one thread and uses this to tell a same-thread
+    /// foreign drop from an owner-shard drop.
+    origin_core: Option<usize>,
     /// Cross-thread cancel route to the origin shard, captured alongside the
     /// registration. Used by `drop` when the future dies on another thread.
     origin_outbox: Option<crate::cpu::TimerCancelOutbox>,
@@ -28,6 +34,7 @@ impl std::fmt::Debug for SleepFuture {
             .field("registered_waker", &self.registered_waker)
             .field("fallback_triggered", &self.fallback_triggered)
             .field("origin_thread", &self.origin_thread)
+            .field("origin_core", &self.origin_core)
             .field("origin_outbox", &self.origin_outbox.is_some())
             .finish()
     }
@@ -41,13 +48,30 @@ impl SleepFuture {
             registered_waker: None,
             fallback_triggered: false,
             origin_thread: None,
+            origin_core: None,
             origin_outbox: None,
+        }
+    }
+
+    /// Whether this future is currently running on the shard that owns its
+    /// timer entry. Production keeps one shard per thread, so the thread check
+    /// alone decides; the simulator runs several shards on one thread and the
+    /// captured core id identifies the owner turn.
+    fn is_owned_here(&self) -> bool {
+        if self.origin_thread != Some(std::thread::current().id()) {
+            return false;
+        }
+        match (self.origin_core, crate::cpu::current_core_id()) {
+            (Some(origin), Some(current)) => origin == current,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => true,
         }
     }
 
     fn cancel_registration(&mut self) {
         if let Some(id) = self.timer_id.take() {
-            if self.origin_thread == Some(std::thread::current().id()) {
+            if self.is_owned_here() {
                 crate::cpu::cancel_timer_waker(id);
             } else if let Some(outbox) = &self.origin_outbox {
                 outbox(id);
@@ -58,7 +82,7 @@ impl SleepFuture {
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         // SleepFuture is Send: foreign repoll must release the old registration
         // through its owner, even when the caller reuses the exact same waker.
-        if self.timer_id.is_some() && self.origin_thread != Some(std::thread::current().id()) {
+        if self.timer_id.is_some() && !self.is_owned_here() {
             self.cancel_registration();
             self.registered_waker = None;
         }
@@ -84,6 +108,7 @@ impl SleepFuture {
                 // if this future is moved and dropped on another thread (the
                 // wheel is only reachable from the owning thread).
                 self.origin_thread = Some(std::thread::current().id());
+                self.origin_core = crate::cpu::current_core_id();
                 self.origin_outbox = crate::cpu::timer_cancel_outbox();
             } else {
                 self.registered_waker = Some(cached_waker.clone());
