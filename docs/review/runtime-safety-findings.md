@@ -1492,6 +1492,18 @@ chaos 跑 5s），并断言生产默认值有限且非零。
    已完成握手的连接在截止窗口后仍存活（截止臂永久 pending）。
 2. 驱逐目前的可观测性是 `tracing::warn!` + 对端可观测的关闭，**没有** per-shard
    计数器/指标槽位；把它做成指标属于 metrics-slot 工作。
+   **处置（2026-12-27，fixed）**：加了 per-shard 计数器
+   `http::stats::handshake_deadline_evictions`（`HttpServer::http2()` 的截止臂里
+   `handshake_deadline_evicted()` 自增，owner shard 的 thread-local，MUST #3/#6），
+   走既有 SPMR 槽位折叠为 `CoreMetricsSnapshot::http_handshake_deadline_evictions`
+   并导出 Prometheus series `miniss_http_handshake_deadline_evictions_total`
+   （Counter/Sum，43 条 series）。钉
+   `tests/metrics_aggregation.rs::
+   http2_handshake_deadline_evictions_reach_the_metrics_slot`：1 核 `HttpServer::
+   http2()`，只发 16 字节 preface（握手 gate 保持 pending），读端在截止后收到
+   EOF，probe task 证明发布边界，scrape 得 1 且 series 值为 1。变异：把
+   `handshake_deadline_evicted()` 改成空操作 ⇒ 该钉按名失败（`left: 0, right: 1`，
+   5.0 s），恢复后绿。
 3. 容量上限仍然存在：本探针用 16 条，`ulimit -n` 为 1048575 的机器上攻击者可以
    开到 fd 上限；服务端没有 reserve，这一点仍应写进部署文档（截止时间把"无限期"
    变成"5s 窗口内"，不是把上限变成无限）。

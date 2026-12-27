@@ -799,6 +799,8 @@ pub(crate) mod stats {
         pub(crate) connections_drained: u64,
         /// Gauge: connection tasks currently alive on this shard.
         pub(crate) connections_active: usize,
+        /// HTTP/2 connections evicted by the handshake deadline (findings #70).
+        pub(crate) handshake_deadline_evictions: u64,
     }
 
     thread_local! {
@@ -807,6 +809,7 @@ pub(crate) mod stats {
                 connections_accepted: 0,
                 connections_drained: 0,
                 connections_active: 0,
+                handshake_deadline_evictions: 0,
             })
         };
     }
@@ -816,6 +819,15 @@ pub(crate) mod stats {
             let mut stats = cell.get();
             change(&mut stats);
             cell.set(stats);
+        });
+    }
+
+    /// Records one HTTP/2 connection evicted by the handshake deadline
+    /// (findings #70). Owner shard only.
+    pub(crate) fn handshake_deadline_evicted() {
+        update(|stats| {
+            stats.handshake_deadline_evictions =
+                stats.handshake_deadline_evictions.saturating_add(1);
         });
     }
 
@@ -1113,6 +1125,7 @@ async fn serve_h2c_connection<S, B>(
             &handshake,
             crate::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
         ) => {
+            stats::handshake_deadline_evicted();
             tracing::warn!(
                 deadline = ?crate::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
                 "HTTP/2 handshake did not complete within the handshake deadline; closing the connection (findings #70)"

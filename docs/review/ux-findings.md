@@ -148,10 +148,11 @@ connections stay governed by keep-alive.
 
 Pinning test: `tests/chaos_harness_http.rs::
 http_slow_loris_partial_preface_is_bounded` (16/16 evicted within
-`deadline + slack`, healthy GET unaffected). Remaining operator gap, recorded in
-`runtime-safety-findings.md` #70: the eviction is a log line, not yet a metrics
-slot, and `examples/http_hyper_h2_echo.rs` still calls `serve_connection`
-directly.
+`deadline + slack`, healthy GET unaffected). Follow-up (2026-12-27): the
+eviction now also has a per-shard counter and Prometheus series
+(`miniss_http_handshake_deadline_evictions_total`, pinned by
+`metrics_aggregation::http2_handshake_deadline_evictions_reach_the_metrics_slot`),
+and `examples/http_hyper_h2_echo.rs` carries the same bounded handshake arm.
 
 ---
 

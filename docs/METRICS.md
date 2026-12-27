@@ -63,7 +63,9 @@ scrape_configs:
 
 The exported descriptor table includes the per-shard HTTP server connection
 counters (`miniss_http_connections_accepted_total`,
-`miniss_http_connections_drained_total`, `miniss_http_connections_active`) and
+`miniss_http_connections_drained_total`, `miniss_http_connections_active`), the
+HTTP/2 handshake-deadline eviction counter
+(`miniss_http_handshake_deadline_evictions_total`) and
 `miniss_io_kernel_timeouts_fired_total`, next to the runtime, QUIC and timer
 series. The text formatter emits one sample per shard with a `shard` label plus
 an unlabelled runtime-wide value. Counters merge by sum. Gauges use the merge rule

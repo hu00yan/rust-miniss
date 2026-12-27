@@ -256,12 +256,13 @@ fn aggregation_is_the_arithmetic_fold_of_every_shard() {
 
     // And every exported series merges exactly as its descriptor promises.
     // The fold loop below is generic over `series_descriptors()`; pin the
-    // coverage so the 5 QUIC bridge series, the 3 HTTP-server series and the
-    // kernel-timeout series (33 runtime series + 5 QUIC + 4 HTTP/io) cannot
-    // silently drop out of it again.
+    // coverage so the 5 QUIC bridge series, the 4 HTTP-server series, the
+    // handshake-deadline eviction series and the kernel-timeout series
+    // (33 runtime series + 5 QUIC + 5 HTTP/io) cannot silently drop out of
+    // it again.
     assert_eq!(
         series_descriptors().len(),
-        42,
+        43,
         "the fold invariant must cover every exported series, QUIC/HTTP/io included"
     );
     for descriptor in series_descriptors() {
@@ -985,6 +986,112 @@ fn http_server_and_kernel_timeout_counters_reach_the_metrics_slot() {
         );
     }
 
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .unwrap();
+    runtime.join().unwrap();
+}
+
+/// Pin for the HTTP/2 handshake-deadline eviction counter (UX-4 residue,
+/// findings #70): an `HttpServer::http2()` connection that stalls partway
+/// through the HTTP/2 preface is evicted by the handshake deadline (the peer
+/// sees EOF), the eviction is counted on the shard that owned the connection,
+/// and it is exposed as a Prometheus series through the same SPMR slot.
+///
+/// No sleeps: the read blocks until the deadline arm closes the connection,
+/// and the scrape follows a probe task enqueued after the eviction (the same
+/// turn-boundary happens-before the other tests in this file use).
+#[test]
+fn http2_handshake_deadline_evictions_reach_the_metrics_slot() {
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use rust_miniss::HttpServer;
+    use std::convert::Infallible;
+    use std::io::{Read as _, Write as _};
+
+    let _test_lock = runtime_test_lock();
+    init_tracing();
+    let _publish_min = set_publish_min_ms("0");
+
+    let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
+    let server = HttpServer::new(runtime.clone(), "127.0.0.1:0".parse().unwrap())
+        .drain_timeout(Duration::from_secs(2))
+        .http2()
+        .serve(|| {
+            service_fn(|_req: Request<Incoming>| async move {
+                Ok::<_, Infallible>(Response::new(Full::new(bytes::Bytes::from_static(b"ok"))))
+            })
+        })
+        .expect("HttpServer::serve (h2c)");
+    let addr = server.local_addr();
+
+    // Send only the first 16 bytes of the 24-byte HTTP/2 client preface: the
+    // handshake gate stays pending, so only the handshake deadline can close
+    // the connection.
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .expect("connect to HttpServer");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("read timeout");
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n")
+        .expect("write partial preface");
+
+    // The server may send its own SETTINGS frame first; drain until the
+    // deadline eviction closes the connection (EOF) inside the read timeout.
+    let mut buf = [0u8; 256];
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => assert!(
+                Instant::now() < deadline,
+                "the unfinished handshake was not closed by the server at the deadline \
+                 (findings #70/UX-4)"
+            ),
+            Err(error) => panic!(
+                "read after the handshake deadline failed: {error} (the connection must be \
+                 closed by the eviction, findings #70/UX-4)"
+            ),
+        }
+    }
+
+    // Turn-boundary proof: a probe task enqueued after the eviction; observing
+    // its receipt means the earlier turn (including the eviction increment)
+    // reached its publication boundary.
+    let (probe_tx, probe_rx) = mpsc::channel();
+    runtime
+        .start_on(0, move || async move {
+            probe_tx.send(()).unwrap();
+        })
+        .unwrap();
+    probe_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("turn-boundary probe did not run");
+
+    let view = runtime.metrics_view().unwrap();
+    let evictions: u64 = view
+        .runtime
+        .cores
+        .iter()
+        .map(|shard| shard.http_handshake_deadline_evictions)
+        .sum();
+    assert_eq!(
+        evictions, 1,
+        "one HTTP/2 handshake-deadline eviction was counted on its shard"
+    );
+    assert_eq!(
+        view.value("miniss_http_handshake_deadline_evictions_total", None),
+        Some(1),
+        "the handshake-deadline eviction counter is exposed as a runtime-wide series"
+    );
+
+    assert!(
+        server.shutdown_with_timeout(Duration::from_secs(2)),
+        "server drained after the eviction"
+    );
     runtime
         .shutdown_with_timeout(Duration::from_secs(5))
         .unwrap();

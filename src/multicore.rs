@@ -654,6 +654,8 @@ pub struct CoreMetricsSnapshot {
     pub http_connections_accepted: u64,
     pub http_connections_drained: u64,
     pub http_connections_active: usize,
+    /// HTTP/2 connections evicted by the handshake deadline (findings #70).
+    pub http_handshake_deadline_evictions: u64,
     // io backend (crate::io::stats): `Op::KernelTimeout` expirations delivered
     // on the shard (epoll deadline queue or io_uring TIMEOUT CQE).
     pub io_kernel_timeouts_fired: u64,
@@ -774,6 +776,7 @@ pub struct CoreMetricsSlot {
     http_connections_accepted: AtomicU64,
     http_connections_drained: AtomicU64,
     http_connections_active: AtomicUsize,
+    http_handshake_deadline_evictions: AtomicU64,
     io_kernel_timeouts_fired: AtomicU64,
 }
 
@@ -822,6 +825,7 @@ impl Default for CoreMetricsSlot {
             http_connections_accepted: AtomicU64::new(0),
             http_connections_drained: AtomicU64::new(0),
             http_connections_active: AtomicUsize::new(0),
+            http_handshake_deadline_evictions: AtomicU64::new(0),
             io_kernel_timeouts_fired: AtomicU64::new(0),
         }
     }
@@ -922,6 +926,10 @@ impl CoreMetricsSlot {
             .store(snapshot.http_connections_drained, Ordering::Relaxed);
         self.http_connections_active
             .store(snapshot.http_connections_active, Ordering::Relaxed);
+        self.http_handshake_deadline_evictions.store(
+            snapshot.http_handshake_deadline_evictions,
+            Ordering::Relaxed,
+        );
         self.io_kernel_timeouts_fired
             .store(snapshot.io_kernel_timeouts_fired, Ordering::Relaxed);
         // Release: publishes every field store above to any reader that
@@ -987,6 +995,9 @@ impl CoreMetricsSlot {
                 let http_connections_drained =
                     self.http_connections_drained.load(Ordering::Relaxed);
                 let http_connections_active = self.http_connections_active.load(Ordering::Relaxed);
+                let http_handshake_deadline_evictions = self
+                    .http_handshake_deadline_evictions
+                    .load(Ordering::Relaxed);
                 let io_kernel_timeouts_fired =
                     self.io_kernel_timeouts_fired.load(Ordering::Relaxed);
                 // Acquire fence: keeps the field loads above ordered before the
@@ -1038,6 +1049,7 @@ impl CoreMetricsSlot {
                         http_connections_accepted,
                         http_connections_drained,
                         http_connections_active,
+                        http_handshake_deadline_evictions,
                         io_kernel_timeouts_fired,
                     };
                 }
@@ -1095,6 +1107,9 @@ impl CoreMetricsSlot {
                         .load(Ordering::Relaxed),
                     http_connections_drained: self.http_connections_drained.load(Ordering::Relaxed),
                     http_connections_active: self.http_connections_active.load(Ordering::Relaxed),
+                    http_handshake_deadline_evictions: self
+                        .http_handshake_deadline_evictions
+                        .load(Ordering::Relaxed),
                     io_kernel_timeouts_fired: self.io_kernel_timeouts_fired.load(Ordering::Relaxed),
                 };
             }
@@ -1414,6 +1429,7 @@ impl CpuCore {
             http_connections_accepted: http.connections_accepted,
             http_connections_drained: http.connections_drained,
             http_connections_active: http.connections_active,
+            http_handshake_deadline_evictions: http.handshake_deadline_evictions,
             io_kernel_timeouts_fired: io_stats.kernel_timeouts_fired,
         }
     }

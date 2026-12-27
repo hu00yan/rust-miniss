@@ -412,6 +412,13 @@ const SERIES: &[SeriesDescriptor] = &[
         |s| s.http_connections_active as u64,
     ),
     series(
+        "miniss_http_handshake_deadline_evictions_total",
+        "HTTP/2 connections evicted by the handshake deadline on the shard.",
+        MetricType::Counter,
+        Merge::Sum,
+        |s| s.http_handshake_deadline_evictions,
+    ),
+    series(
         "miniss_io_kernel_timeouts_fired_total",
         "Kernel timeout operations that expired on the shard.",
         MetricType::Counter,
@@ -656,7 +663,8 @@ mod tests {
             http_connections_accepted: 39,
             http_connections_drained: 40,
             http_connections_active: 41,
-            io_kernel_timeouts_fired: 42,
+            http_handshake_deadline_evictions: 42,
+            io_kernel_timeouts_fired: 43,
         }
     }
 
@@ -708,6 +716,7 @@ mod tests {
             http_connections_accepted,
             http_connections_drained,
             http_connections_active,
+            http_handshake_deadline_evictions,
             io_kernel_timeouts_fired,
         } = snapshot;
         let by_declaration_order = [
@@ -752,6 +761,7 @@ mod tests {
             http_connections_accepted,
             http_connections_drained,
             http_connections_active as u64,
+            http_handshake_deadline_evictions,
             io_kernel_timeouts_fired,
         ];
 
