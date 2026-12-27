@@ -569,6 +569,44 @@ impl UdpPoller for MinissUdpPoller {
                 };
             }
 
+            // Fast path: a UDP socket with send-buffer room is writable *now*,
+            // so sample it synchronously before arming a readiness op (the
+            // same zero-timeout poll the macOS branch above uses; there the
+            // filter is unreliable, here the point is to avoid a kernel round
+            // trip). A freshly armed `ReadinessArm` cannot be polled to
+            // completion in the same call (its CQE is only delivered by the
+            // event loop's next drain), so without this check the first
+            // `poll_writable` of every fresh poller — and therefore the
+            // handshake-completing flight right after a client's `Connected`
+            // event — would return Pending and be deferred to the next turn.
+            // Quinn wakes the application (`Connected`) in the same poll that
+            // buffered that transmit, so an application that rebinds the
+            // endpoint as soon as `connect()` returns (`tests/quinn_h3.rs`)
+            // could move the in-flight handshake packet to a new source port;
+            // the peer (still handshaking) discards packets from an unexpected
+            // remote address (quinn-proto `handle_packet`), stalling the
+            // handshake until the bound expires (finding 2026-12-13).
+            let mut poll_fd = libc::pollfd {
+                fd: this.socket.inner.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: `poll_fd` is a live local `libc::pollfd` and the socket
+            // owns the descriptor; a zero timeout cannot block.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, 0) };
+            if ready < 0 {
+                return Poll::Ready(Err(io::Error::last_os_error()));
+            }
+            if (poll_fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "UDP socket reported a write readiness error",
+                )));
+            }
+            if ready > 0 && (poll_fd.revents & libc::POLLOUT) != 0 {
+                return Poll::Ready(Ok(()));
+            }
+
             let reservation = match reserve_arm_retirement(&this.owner_shard) {
                 Ok(reservation) => reservation,
                 Err(error) => return Poll::Ready(Err(error)),

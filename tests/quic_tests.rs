@@ -1,6 +1,6 @@
 use futures::channel::oneshot;
 use quinn::udp::RecvMeta;
-use quinn::AsyncUdpSocket;
+use quinn::{AsyncUdpSocket, UdpPoller};
 use rust_miniss::cpu::with_io_state;
 use rust_miniss::multicore::{current_core_handle, CoreMessage, MultiCoreRuntime, TaskRecipe};
 use rust_miniss::quic::{MinissUdpPoller, MinissUdpSocket, QuicSocketBuffers};
@@ -305,4 +305,58 @@ fn dropping_owner_socket_drains_pending_receive() {
     runtime
         .shutdown_with_timeout(Duration::from_secs(1))
         .expect("shutdown workers");
+}
+
+/// A fresh QUIC poller on a writable UDP socket is `Ready` on the very first
+/// `poll_writable`, with no readiness round trip.
+///
+/// Mechanism pin for finding 2026-12-13 (`quinn_and_h3_quinn_run_on_miniss`
+/// open flake). Quinn calls `poll_writable` before every transmit and, on
+/// `Pending`, buffers the datagram for the next event-loop turn; yet in the
+/// same poll it wakes the application with `Connected`. The Linux poller used
+/// to arm a `ReadinessArm` before looking at the socket at all, and a freshly
+/// armed arm cannot complete inside the same call (its CQE is only consumed by
+/// the event loop's next drain), so the handshake-completing flight after
+/// `Connected` was deferred behind a readiness round trip. An application that
+/// calls `Endpoint::rebind` as soon as `connect()` resolves (the quinn_h3
+/// test) could then move that in-flight handshake packet to a new source port;
+/// the peer, still handshaking, discards packets from an unexpected remote
+/// address (quinn-proto `handle_packet`), and the handshake stalls until the
+/// test's bound expires.
+///
+/// Before the fix this assertion fails on the first run (the first
+/// `poll_writable` returns `Pending`); after it, `Ready`.
+#[test]
+fn first_poll_writable_on_a_writable_socket_is_ready() {
+    let runtime = MultiCoreRuntime::new(Some(1)).expect("worker shard");
+    let (writable_tx, writable_rx) = oneshot::channel();
+    runtime
+        .start_on(0, move || async move {
+            let socket = Arc::new(
+                MinissUdpSocket::new(
+                    UdpSocket::bind("127.0.0.1:0").expect("bind UDP socket"),
+                    QuicSocketBuffers::default(),
+                )
+                .expect("create miniss UDP socket"),
+            );
+            let mut poller = Box::pin(MinissUdpPoller::new(socket));
+            let waker = std::task::Waker::noop().clone();
+            let mut cx = Context::from_waker(&waker);
+            let first = poller.as_mut().poll_writable(&mut cx);
+            let _ = writable_tx.send(first.is_ready());
+        })
+        .expect("admit writable probe");
+    let ready = runtime
+        .block_on(writable_rx)
+        .expect("writable probe result");
+    assert!(
+        ready,
+        "a writable UDP socket must be Ready on the first poll_writable — a \
+         Pending here defers quinn's handshake-completing transmit behind a \
+         readiness round trip (finding 2026-12-13)"
+    );
+    runtime
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .expect("shutdown worker");
+    runtime.join().expect("join worker");
 }

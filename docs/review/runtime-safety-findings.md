@@ -1596,7 +1596,7 @@ readiness 同步回收、重复 abandon 不双释）由 `cpu::` 全组 20 例保
 `shutdown_with_timeout` drained + listener 拒连 + `runtime.join()` 成功回答
 （fallback 线程若存在，会活过 join）。
 
-## quinn_and_h3_quinn_run_on_miniss 并行敏感（2026-12-13，open）
+## quinn_and_h3_quinn_run_on_miniss 并行敏感（2026-12-13，fixed 2026-12-27）
 
 **现象（measured）**：VM io_uring 全目标并行单跑（oracle 修复后）91/92，仅此一例失败；
 全路径单跑（0.13s）与 `quinn_h3::` 组内并行（5/5，6.04s）均绿。本轮 tail 截断未留其
@@ -1622,6 +1622,45 @@ send_request/finish/recv_response/recv_data/open reset stream）包进 `stage()`
 助手：消耗 4.5 s 总预算的剩余部分，超时 panic 带阶段名（``QUIC/H3 stage `<name>`
 did not complete inside the outer bound``）。下一次复现即可定位到具体 await；
 仍 open，不改行为、不抬 timeout。
+
+**修复记录（2026-12-27，fixed）**
+
+**机制（measured，不是"负载敏感"）**：测试在客户端 `connect().await` 一返回就调用
+`client_endpoint.rebind(rebound_socket)` 换一个新的本地 UDP 端口。quinn 的
+`ConnectionDriver::poll` 次序是 `process_conn_events` → `drive_transmit` →
+`drive_timer` → `forward_app_events`（`Connected` 在最后一步唤醒应用）。Linux 的
+`MinissUdpPoller::poll_writable` 过去总是先提交一个 `ReadinessArm` 再立刻 poll 一次，
+而**新建的 arm 不可能在同一次调用内完成**（它的 CQE 只能由事件循环下一轮 drain
+投递），于是 `drive_transmit` 里的 `poll_writable` 返回 `Pending`，把刚生成的客户端
+握手完成报文存进 `buffered_transmit` 就返回；同一个 poll 随后把 `Connected` 交给
+应用。应用线程立刻 rebind——连接的 socket 被 `ConnectionEvent::Rebind` 换成新端口
+——缓冲的 Finished 于是从**新源端口**发出。对端此时仍是 `is_handshaking()`，
+quinn-proto `handle_packet` 开头即 `if self.is_handshaking() && remote !=
+self.path.remote { return; }`，把新端口的报文全部丢弃，握手永不完成：服务端卡在
+`server handshake`（`incoming.await`），客户端卡在 `client h3 recv_response`。
+
+**复现与证据（VM io_uring，默认 DEFER_TASKRUN + SINGLE_ISSUER）**：单跑循环 3/50、
+再 1/117 失败（阶段探针分别指向 `client h3 recv_response` 与 `server handshake`）。
+gdb 现场：应用 runtime 与 `miniss-core-0` 两个线程都在 `park`（无 pending CQE）⇒
+逻辑死锁而非丢唤醒。带 `MinissUdpSocket::try_send` 临时代码的失败 run：`client
+handshake` 之后 `[test] rebinding to <新端口>`，随后握手完成报文（1200 字节）的
+`local=` 是新端口；成功 run 里同一条 1200 走旧端口、rebind 在其后。同一构建把
+`MINISS_URING_COOP_TASKRUN=1` 时 0/30（窗口收窄而非另一条路径）。
+
+**修复**：`MinissUdpPoller::poll_writable` 的 non-macOS 分支在 arm 之前先做一次
+零超时 `poll(POLLOUT)` 同步采样（与 macOS 分支同形，且不阻塞）：可写立即
+`Ready(Ok(()))`，确实不可写才 arm `ReadinessArm`。这样 `drive_transmit` 在
+`forward_app_events` 唤醒应用之前就把 Finished 交给内核（`try_send`），rebind 只会
+影响之后从新端口发出的报文（对端已 Established，走 migration 路径）。顺带消掉每个
+新 poller 第一次（及每次 arm 用完后）发送的一次多余事件循环往返。
+
+**钉测试**：`tests/quic_tests.rs::first_poll_writable_on_a_writable_socket_is_ready`
+——新建 poller 对可写 UDP socket 的第一次 `poll_writable` 必须 `Ready`（单跑确定性
+pin；变异：把同步采样删掉，该钉 0.02 s 按名失败，已实测）。端到端：该例 VM io_uring
+300/300、VM epoll 100/100、macOS/kqueue 通过（修复前 3/50）。不抬 timeout、不改
+测试断言。
+
+**处置**：fixed。
 
 ## drop_with_accept_in_flight io_uring 腿发布 Drained（2026-12-13，fixed）
 
