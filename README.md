@@ -65,12 +65,14 @@ API and the optional Prometheus example in `examples/metrics_export.rs`.
 `rust_miniss::sim` is a TigerBeetle/VOPR-inspired deterministic simulator for
 the single-shard runtime: it runs the production event loop against a simulated
 kernel (pipes, a persistent in-memory filesystem for the production `AsyncFile`
-API, timers, both cancellation protocols) on a virtual clock, injects
-legal faults (rejections, I/O errors, short transfers, latency, reordering),
-checks liveness/quiescence/accounting oracles on every turn, and records a
-seed-driven decision journal for exact replay and failure shrinking. Run the
-pins with `just sim`. See [the simulator guide](docs/SIMULATOR.md) and
-`tests/deterministic_sim.rs`.
+API, a simulated TCP/UDP network with packet faults and partitions for the
+production `AsyncTcpListener`/`AsyncTcpStream`/`AsyncUdpSocket` APIs, timers,
+both cancellation protocols) on a virtual clock, injects legal faults
+(rejections, I/O errors, short transfers, latency, reordering, packet
+loss/duplication/partition), checks liveness/quiescence/accounting oracles on
+every turn, and records a seed-driven decision journal for exact replay and
+failure shrinking. Run the pins with `just sim`. See [the simulator
+guide](docs/SIMULATOR.md) and `tests/deterministic_sim.rs`.
 
 Performance is tracked as reproducible Linux snapshots, not as a permanent
 throughput claim. See the [2026-07-15 source matrix](docs/review/performance-baseline-2026-07-14.md)

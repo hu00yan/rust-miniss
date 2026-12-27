@@ -5,15 +5,19 @@
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures::io::{AsyncReadExt, AsyncWriteExt};
 use rust_miniss::buffer::Buffer;
 use rust_miniss::cpu::with_io_state;
 use rust_miniss::io::future::IoFuture;
 use rust_miniss::io::{arm_readiness, CompletionKind, IoError, Op};
-use rust_miniss::sim::{IoProtocol, SimConfig, SimFailure, SimFaults, Simulator};
+use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket};
+use rust_miniss::sim::{IoProtocol, SimConfig, SimFailure, SimFaults, SimNetworkFaults, Simulator};
 use rust_miniss::timer::SleepFuture;
 
 const PROTOCOLS: [IoProtocol; 2] = [IoProtocol::Completion, IoProtocol::Readiness];
@@ -64,6 +68,7 @@ fn adversarial_faults() -> SimFaults {
         io_error_pct: 4,
         short_io_pct: 35,
         shuffle_ready: true,
+        ..SimFaults::default()
     }
 }
 
@@ -1239,6 +1244,7 @@ fn simulated_filesystem_under_faults_preserves_bytes_and_balances_leases() {
         io_error_pct: 8,
         short_io_pct: 40,
         shuffle_ready: true,
+        ..SimFaults::default()
     };
     let mut injected_errors = 0u64;
     let mut short_transfers = 0u64;
@@ -1472,4 +1478,1003 @@ fn task_panic_is_reported_as_failure() {
     });
     assert_eq!(report.failure, Some(SimFailure::TaskPanic));
     assert!(report.steps >= 1);
+}
+
+// ─── Simulated network (TCP/UDP) ─────────────────────────────────────────────
+
+fn tcp_echo_payload(seed: u8) -> Vec<u8> {
+    (0..180u16)
+        .map(|i| ((i.wrapping_mul(7).wrapping_add(u16::from(seed))) % 251) as u8)
+        .collect()
+}
+
+/// Builds a fresh loopback echo scenario: a production `AsyncTcpListener`
+/// bound during scenario setup, an echo server using the borrowed poll path,
+/// and a client using the rent write path + borrowed read path.
+fn tcp_echo_workload(payload_seed: u8) -> impl FnOnce(&mut Simulator) {
+    move |sim| {
+        let ctx = sim.context();
+        let listener = match AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+            Ok(listener) => listener,
+            Err(_) => {
+                ctx.fail("bind_failed");
+                return;
+            }
+        };
+        let addr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => {
+                ctx.fail("local_addr_failed");
+                return;
+            }
+        };
+        if addr.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) || addr.port() == 0 {
+            ctx.fail("bad_local_addr");
+        }
+        let payload = tcp_echo_payload(payload_seed);
+        let expected = payload.clone();
+        {
+            let ctx = ctx.clone();
+            sim.spawn(async move {
+                let mut listener = listener;
+                let (mut stream, peer) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        ctx.fail("accept_failed");
+                        return;
+                    }
+                };
+                match peer {
+                    Some(peer)
+                        if peer.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                            && peer.port() != 0 => {}
+                    _ => ctx.fail("bad_peer_addr"),
+                }
+                let mut buf = [0u8; 41];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                ctx.fail("echo_write_failed");
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            ctx.fail("echo_read_failed");
+                            break;
+                        }
+                    }
+                }
+                if stream.shutdown_write().await.is_err() {
+                    ctx.fail("echo_shutdown_failed");
+                }
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            sim.spawn(async move {
+                let mut stream = match AsyncTcpStream::connect(addr).await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        ctx.fail("connect_failed");
+                        return;
+                    }
+                };
+                let mut data = Buffer::from_slice(&payload);
+                while !data.is_empty() {
+                    match stream.write_rent(data).await {
+                        Ok((written, returned)) => {
+                            if written == 0 {
+                                ctx.fail("write_zero");
+                                break;
+                            }
+                            data = returned;
+                            data.advance(written);
+                        }
+                        Err(_) => {
+                            ctx.fail("write_failed");
+                            return;
+                        }
+                    }
+                }
+                let mut got = Vec::with_capacity(expected.len());
+                while got.len() < expected.len() {
+                    let mut chunk = [0u8; 37];
+                    match stream.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => got.extend_from_slice(&chunk[..n]),
+                        Err(_) => {
+                            ctx.fail("read_failed");
+                            return;
+                        }
+                    }
+                }
+                if got != expected {
+                    ctx.fail("echo_mismatch");
+                }
+                if stream.shutdown_write().await.is_err() {
+                    ctx.fail("client_shutdown_failed");
+                }
+                let mut tail = [0u8; 8];
+                match stream.read(&mut tail).await {
+                    Ok(0) => {}
+                    _ => ctx.fail("expected_eof"),
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn production_tcp_echo_round_trips_on_simulated_network() {
+    let faults = SimFaults {
+        latency_us: (1, 40),
+        max_io_chunk: 11,
+        short_io_pct: 30,
+        ..SimFaults::default()
+    };
+    for protocol in PROTOCOLS {
+        for seed in 0..2u64 {
+            let config = SimConfig::seeded(seed)
+                .with_faults(faults)
+                .with_protocol(protocol);
+            let report = Simulator::run_scenario(config, tcp_echo_workload(seed as u8));
+            assert!(
+                report.is_ok(),
+                "{protocol:?} seed {seed}: {}",
+                report.failure_detail()
+            );
+            assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
+            assert!(report.counters.connections_established >= 1);
+            assert!(report.counters.tcp_packets_delivered >= 1);
+            assert!(report.counters.short_transfers > 0);
+        }
+    }
+}
+
+#[test]
+fn simulated_tcp_half_close_and_peer_eof() {
+    let faults = SimFaults {
+        latency_us: (1, 30),
+        ..SimFaults::default()
+    };
+    let report = Simulator::run_scenario(SimConfig::seeded(3).with_faults(faults), |sim| {
+        let ctx = sim.context();
+        let listener = match AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+            Ok(listener) => listener,
+            Err(_) => {
+                ctx.fail("bind_failed");
+                return;
+            }
+        };
+        let addr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => {
+                ctx.fail("addr_failed");
+                return;
+            }
+        };
+        {
+            let ctx = ctx.clone();
+            sim.spawn(async move {
+                let mut listener = listener;
+                let (stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        ctx.fail("accept_failed");
+                        return;
+                    }
+                };
+                if stream.shutdown_write().await.is_err() {
+                    ctx.fail("server_shutdown_write");
+                    return;
+                }
+                match stream.read_rent(vec![0u8; 16]).await {
+                    Ok((n, buf)) if buf[..n] == b"late"[..] => {}
+                    Ok(_) => ctx.fail("server_late_payload"),
+                    Err(_) => ctx.fail("server_read_failed"),
+                }
+                drop(stream);
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            sim.spawn(async move {
+                let mut stream = match AsyncTcpStream::connect(addr).await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        ctx.fail("connect_failed");
+                        return;
+                    }
+                };
+                let mut eof = [0u8; 4];
+                match stream.read(&mut eof).await {
+                    Ok(0) => {}
+                    _ => ctx.fail("expected_peer_fin_eof"),
+                }
+                match stream.write_rent(Buffer::from_slice(b"late")).await {
+                    Ok((4, _)) => {}
+                    _ => ctx.fail("write_after_peer_fin_failed"),
+                }
+                let mut eof2 = [0u8; 4];
+                match stream.read(&mut eof2).await {
+                    Ok(0) => {}
+                    _ => ctx.fail("expected_eof_after_server_drop"),
+                }
+                match stream.write_rent(Buffer::from_slice(b"x")).await {
+                    Err(err) if err.raw_os_error() == Some(libc::EPIPE) => {}
+                    _ => ctx.fail("expected_epipe_after_server_close"),
+                }
+            });
+        }
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
+}
+
+#[test]
+fn simulated_tcp_reports_refused_partition_and_bind_conflicts() {
+    let report = Simulator::run_scenario(SimConfig::seeded(5), |sim| {
+        let ctx = sim.context();
+        sim.spawn(async move {
+            let unused = SocketAddr::from(([127, 0, 0, 1], 40999));
+            match AsyncTcpStream::connect(unused).await {
+                Err(err) if err.raw_os_error() == Some(libc::ECONNREFUSED) => {}
+                _ => ctx.fail("expected_econnrefused"),
+            }
+            let listener =
+                match AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+                    Ok(listener) => listener,
+                    Err(_) => {
+                        ctx.fail("bind_failed");
+                        return;
+                    }
+                };
+            let addr = match listener.local_addr() {
+                Ok(addr) => addr,
+                Err(_) => {
+                    ctx.fail("addr_failed");
+                    return;
+                }
+            };
+            match AsyncTcpListener::bind(addr) {
+                Err(err) if err.raw_os_error() == Some(libc::EADDRINUSE) => {}
+                _ => ctx.fail("expected_eaddrinuse"),
+            }
+            let reuse = match AsyncTcpListener::bind_reuse_port(
+                "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            ) {
+                Ok(listener) => listener,
+                Err(_) => {
+                    ctx.fail("reuse_bind_failed");
+                    return;
+                }
+            };
+            let reuse_addr = match reuse.local_addr() {
+                Ok(addr) => addr,
+                Err(_) => {
+                    ctx.fail("reuse_addr_failed");
+                    return;
+                }
+            };
+            match AsyncTcpListener::bind_reuse_port(reuse_addr) {
+                Ok(second) => drop(second),
+                Err(_) => ctx.fail("second_reuse_bind_failed"),
+            }
+            drop(reuse);
+            ctx.set_partitioned(true);
+            match AsyncTcpStream::connect(addr).await {
+                Err(err) if err.raw_os_error() == Some(libc::ENETUNREACH) => {}
+                _ => ctx.fail("expected_enetunreach"),
+            }
+            ctx.set_partitioned(false);
+            let accept = async {
+                let mut listener = listener;
+                match listener.accept().await {
+                    Ok((stream, _)) => Some(stream),
+                    Err(_) => None,
+                }
+            };
+            let connect = async { AsyncTcpStream::connect(addr).await.ok() };
+            let (server, client) = futures::future::join(accept, connect).await;
+            let (server, client) = match (server, client) {
+                (Some(server), Some(client)) => (server, client),
+                _ => {
+                    ctx.fail("post_heal_connect_failed");
+                    return;
+                }
+            };
+            if client.write_rent(Buffer::from_slice(b"z")).await.is_ok() {
+                match server.read_rent(vec![0u8; 4]).await {
+                    Ok((1, buf)) if buf[0] == b'z' => {}
+                    _ => ctx.fail("server_did_not_read"),
+                }
+                if server.write_rent(Buffer::from_slice(b"y")).await.is_ok() {
+                    match client.read_rent(vec![0u8; 4]).await {
+                        Ok((1, buf)) if buf[0] == b'y' => {}
+                        _ => ctx.fail("client_did_not_read"),
+                    }
+                } else {
+                    ctx.fail("server_write_failed");
+                }
+            } else {
+                ctx.fail("client_write_failed");
+            }
+            drop(client);
+            drop(server);
+        });
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
+}
+
+#[test]
+fn production_udp_round_trips_on_simulated_network() {
+    for protocol in PROTOCOLS {
+        let report = Simulator::run_scenario(SimConfig::seeded(4).with_protocol(protocol), |sim| {
+            let ctx = sim.context();
+            let receiver = match AsyncUdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            {
+                Ok(socket) => socket,
+                Err(_) => {
+                    ctx.fail("receiver_bind");
+                    return;
+                }
+            };
+            let sender = match AsyncUdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+                Ok(socket) => socket,
+                Err(_) => {
+                    ctx.fail("sender_bind");
+                    return;
+                }
+            };
+            let receiver_addr = match receiver.local_addr() {
+                Ok(addr) => addr,
+                Err(_) => {
+                    ctx.fail("receiver_addr");
+                    return;
+                }
+            };
+            let sender_addr = match sender.local_addr() {
+                Ok(addr) => addr,
+                Err(_) => {
+                    ctx.fail("sender_addr");
+                    return;
+                }
+            };
+            if receiver_addr == sender_addr || receiver_addr.port() == 0 || sender_addr.port() == 0
+            {
+                ctx.fail("bad_udp_addrs");
+            }
+            {
+                let ctx = ctx.clone();
+                sim.spawn(async move {
+                    let buf = Buffer::with_capacity(32);
+                    match receiver.recv_from_rent(buf).await {
+                        Ok((n, from, buf))
+                            if &buf[..n] == b"datagram-one" && from == sender_addr => {}
+                        _ => ctx.fail("recv_rent_mismatch"),
+                    }
+                    let mut small = [0u8; 16];
+                    match receiver.recv_from(&mut small).await {
+                        Ok((n, from)) if &small[..n] == b"second" && from == sender_addr => {}
+                        _ => ctx.fail("recv_borrowed_mismatch"),
+                    }
+                    if receiver.send_to(b"pong", sender_addr).await.is_err() {
+                        ctx.fail("pong_send_failed");
+                    }
+                });
+            }
+            {
+                let ctx = ctx.clone();
+                sim.spawn(async move {
+                    match sender
+                        .send_to_rent(Buffer::from_slice(b"datagram-one"), receiver_addr)
+                        .await
+                    {
+                        Ok((n, buf)) if n == 12 && buf.as_ref() == b"datagram-one" => {}
+                        _ => ctx.fail("send_rent_mismatch"),
+                    }
+                    if sender.send_to(b"second", receiver_addr).await.is_err() {
+                        ctx.fail("send_second_failed");
+                    }
+                    let mut pong = [0u8; 16];
+                    match sender.recv_from(&mut pong).await {
+                        Ok((n, from)) if &pong[..n] == b"pong" && from == receiver_addr => {}
+                        _ => ctx.fail("pong_mismatch"),
+                    }
+                });
+            }
+        });
+        assert!(report.is_ok(), "{protocol:?}: {}", report.failure_detail());
+        assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
+        assert!(report.counters.udp_datagrams_sent >= 3);
+        assert!(report.counters.udp_datagrams_delivered >= 3);
+    }
+}
+
+const UDP_FAULT_DATAGRAMS: u8 = 12;
+
+fn udp_fault_workload(sim: &mut Simulator) {
+    let ctx = sim.context();
+    let receiver = match AsyncUdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+        Ok(socket) => socket,
+        Err(_) => {
+            ctx.fail("receiver_bind");
+            return;
+        }
+    };
+    let sender = match AsyncUdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+        Ok(socket) => socket,
+        Err(_) => {
+            ctx.fail("sender_bind");
+            return;
+        }
+    };
+    let receiver_addr = match receiver.local_addr() {
+        Ok(addr) => addr,
+        Err(_) => {
+            ctx.fail("receiver_addr");
+            return;
+        }
+    };
+    {
+        let ctx = ctx.clone();
+        sim.spawn(async move {
+            let mut seen = [0u32; UDP_FAULT_DATAGRAMS as usize];
+            loop {
+                let result = rust_miniss::timer::timeout(
+                    Duration::from_millis(20),
+                    receiver.recv_from_rent(Buffer::with_capacity(16)),
+                )
+                .await;
+                match result {
+                    Ok(Ok((n, _from, buf))) => {
+                        if n != 8 {
+                            ctx.fail("udp_fault_length");
+                            break;
+                        }
+                        let value = buf[0];
+                        if buf[..n].iter().any(|byte| *byte != value)
+                            || value >= UDP_FAULT_DATAGRAMS
+                        {
+                            ctx.fail("udp_fault_bytes");
+                            break;
+                        }
+                        let count = &mut seen[value as usize];
+                        *count += 1;
+                        if *count > 2 {
+                            ctx.fail("udp_fault_over_duplicated");
+                            break;
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        ctx.fail("udp_fault_recv_error");
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        sim.spawn(async move {
+            for value in 0..UDP_FAULT_DATAGRAMS {
+                let payload = [value; 8];
+                match sender.send_to(&payload, receiver_addr).await {
+                    Ok(n) if n == payload.len() => {}
+                    Ok(_) => ctx.fail("udp_fault_short_send"),
+                    Err(_) => ctx.fail("udp_fault_send_error"),
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn simulated_network_faults_drop_duplicate_and_delay_packets() {
+    let faults = SimFaults {
+        latency_us: (1, 50),
+        network: SimNetworkFaults {
+            latency_us: (10, 500),
+            loss_pct: 30,
+            dup_pct: 25,
+            retransmit_us: 1_000,
+        },
+        ..SimFaults::default()
+    };
+    let mut total_dropped = 0u64;
+    let mut total_duplicated = 0u64;
+    let mut total_delivered = 0u64;
+    for seed in 0..6u64 {
+        for protocol in PROTOCOLS {
+            let config = SimConfig::seeded(seed)
+                .with_faults(faults)
+                .with_protocol(protocol);
+            let report = Simulator::run_scenario(config, udp_fault_workload);
+            assert!(
+                report.is_ok(),
+                "seed {seed} {protocol:?}: {}",
+                report.failure_detail()
+            );
+            assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
+            assert_eq!(
+                report.counters.udp_datagrams_sent,
+                u64::from(UDP_FAULT_DATAGRAMS)
+            );
+            assert!(
+                report.counters.udp_datagrams_delivered
+                    <= report.counters.udp_datagrams_sent
+                        + report.counters.udp_datagrams_duplicated
+            );
+            total_dropped += report.counters.udp_datagrams_dropped;
+            total_duplicated += report.counters.udp_datagrams_duplicated;
+            total_delivered += report.counters.udp_datagrams_delivered;
+            if seed == 0 && protocol == IoProtocol::Completion {
+                assert!(
+                    report.virtual_time_us >= 20_000,
+                    "timeout must bound the receive loop"
+                );
+                let replay =
+                    Simulator::replay_scenario(config, &report.decisions, udp_fault_workload);
+                assert_eq!(replay.trace_digest, report.trace_digest);
+                assert_eq!(replay.decisions, report.decisions);
+                assert_eq!(replay.counters, report.counters);
+                let other = Simulator::run_scenario(
+                    SimConfig::seeded(seed + 100)
+                        .with_faults(faults)
+                        .with_protocol(protocol),
+                    udp_fault_workload,
+                );
+                assert!(other.is_ok(), "{}", other.failure_detail());
+                assert_ne!(other.trace_digest, report.trace_digest);
+            }
+        }
+    }
+    assert!(total_dropped > 0, "loss_pct must drop some datagrams");
+    assert!(
+        total_duplicated > 0,
+        "dup_pct must duplicate some datagrams"
+    );
+    assert!(total_delivered > 0);
+}
+
+#[test]
+fn simulated_network_partition_holds_tcp_and_drops_udp() {
+    let faults = SimFaults {
+        latency_us: (1, 30),
+        ..SimFaults::default()
+    };
+    let report = Simulator::run_scenario(SimConfig::seeded(6).with_faults(faults), |sim| {
+        let ctx = sim.context();
+        let listener = match AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+            Ok(listener) => listener,
+            Err(_) => {
+                ctx.fail("bind_failed");
+                return;
+            }
+        };
+        let tcp_addr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => {
+                ctx.fail("tcp_addr");
+                return;
+            }
+        };
+        let udp_receiver = match AsyncUdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        {
+            Ok(socket) => socket,
+            Err(_) => {
+                ctx.fail("udp_recv_bind");
+                return;
+            }
+        };
+        let udp_sender = match AsyncUdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+            Ok(socket) => socket,
+            Err(_) => {
+                ctx.fail("udp_send_bind");
+                return;
+            }
+        };
+        let udp_addr = match udp_receiver.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => {
+                ctx.fail("udp_addr");
+                return;
+            }
+        };
+        let received = Rc::new(RefCell::new(Vec::new()));
+        {
+            let ctx = ctx.clone();
+            let received = received.clone();
+            sim.spawn(async move {
+                let mut listener = listener;
+                let (stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        ctx.fail("accept_failed");
+                        return;
+                    }
+                };
+                loop {
+                    match stream.read_rent(vec![0u8; 16]).await {
+                        Ok((0, _)) => break,
+                        Ok((n, buf)) => received.borrow_mut().extend_from_slice(&buf[..n]),
+                        Err(_) => {
+                            ctx.fail("server_read_failed");
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            let received = received.clone();
+            sim.spawn(async move {
+                let client = match AsyncTcpStream::connect(tcp_addr).await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        ctx.fail("connect_failed");
+                        return;
+                    }
+                };
+                if client
+                    .write_rent(Buffer::from_slice(b"aaaaa"))
+                    .await
+                    .is_err()
+                {
+                    ctx.fail("first_write_failed");
+                    return;
+                }
+                let mut waited = 0u32;
+                while received.borrow().len() < 5 && waited < 50 {
+                    rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                    waited += 1;
+                }
+                if received.borrow().as_slice() != b"aaaaa".as_slice() {
+                    ctx.fail("first_chunk_not_received");
+                    return;
+                }
+                ctx.set_partitioned(true);
+                if client
+                    .write_rent(Buffer::from_slice(b"bbbbb"))
+                    .await
+                    .is_err()
+                {
+                    ctx.fail("partitioned_write_failed");
+                    return;
+                }
+                rust_miniss::timer::sleep(Duration::from_millis(5)).await;
+                if received.borrow().as_slice() != b"aaaaa".as_slice() {
+                    ctx.fail("partition_leaked_tcp_data");
+                }
+                if udp_sender.send_to(b"lost", udp_addr).await.is_err() {
+                    ctx.fail("lost_udp_send_failed");
+                }
+                ctx.set_partitioned(false);
+                let mut waited = 0u32;
+                while received.borrow().len() < 10 && waited < 50 {
+                    rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                    waited += 1;
+                }
+                if received.borrow().as_slice() != b"aaaaabbbbb".as_slice() {
+                    ctx.fail("healed_chunk_not_delivered");
+                }
+                drop(client);
+                if udp_sender.send_to(b"kept", udp_addr).await.is_err() {
+                    ctx.fail("kept_udp_send_failed");
+                    return;
+                }
+                let mut buf = [0u8; 16];
+                match udp_receiver.recv_from(&mut buf).await {
+                    Ok((n, _)) if &buf[..n] == b"kept" => {}
+                    _ => ctx.fail("udp_kept_mismatch"),
+                }
+            });
+        }
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
+    assert!(report.counters.udp_datagrams_dropped >= 1);
+}
+
+#[test]
+fn simulated_network_run_is_seed_deterministic_and_replayable() {
+    let faults = SimFaults {
+        latency_us: (1, 80),
+        max_io_chunk: 9,
+        short_io_pct: 30,
+        network: SimNetworkFaults {
+            latency_us: (5, 250),
+            loss_pct: 12,
+            dup_pct: 0,
+            retransmit_us: 800,
+        },
+        ..SimFaults::default()
+    };
+    for protocol in PROTOCOLS {
+        let config = SimConfig::seeded(21)
+            .with_faults(faults)
+            .with_protocol(protocol);
+        let first = Simulator::run_scenario(config, tcp_echo_workload(17));
+        assert!(first.is_ok(), "{protocol:?}: {}", first.failure_detail());
+        assert!(first.snapshot.is_zero(), "{:?}", first.snapshot);
+        assert!(first.counters.tcp_packets_delivered > 0);
+        let second = Simulator::run_scenario(config, tcp_echo_workload(17));
+        assert_eq!(first.trace_digest, second.trace_digest);
+        assert_eq!(first.decisions, second.decisions);
+        assert_eq!(first.counters, second.counters);
+        let replay = Simulator::replay_scenario(config, &first.decisions, tcp_echo_workload(17));
+        assert_eq!(replay.trace_digest, first.trace_digest);
+        assert_eq!(replay.decisions, first.decisions);
+        let other = Simulator::run_scenario(
+            SimConfig::seeded(22)
+                .with_faults(faults)
+                .with_protocol(protocol),
+            tcp_echo_workload(17),
+        );
+        assert!(other.is_ok(), "{}", other.failure_detail());
+        assert_ne!(other.trace_digest, first.trace_digest);
+    }
+}
+
+#[test]
+fn simulated_network_vectored_and_zerocopy_ops_round_trip() {
+    use smallvec::SmallVec;
+    let report = Simulator::run_scenario(SimConfig::seeded(8), |sim| {
+        let ctx = sim.context();
+        let listener = match AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+            Ok(listener) => listener,
+            Err(_) => {
+                ctx.fail("bind_failed");
+                return;
+            }
+        };
+        let tcp_addr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => {
+                ctx.fail("tcp_addr");
+                return;
+            }
+        };
+        let udp_receiver = match AsyncUdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        {
+            Ok(socket) => socket,
+            Err(_) => {
+                ctx.fail("udp_recv");
+                return;
+            }
+        };
+        let udp_sender = match AsyncUdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()) {
+            Ok(socket) => socket,
+            Err(_) => {
+                ctx.fail("udp_send");
+                return;
+            }
+        };
+        let udp_addr = match udp_receiver.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => {
+                ctx.fail("udp_addr");
+                return;
+            }
+        };
+        let sender_addr = match udp_sender.local_addr() {
+            Ok(addr) => addr,
+            Err(_) => {
+                ctx.fail("udp_sender_addr");
+                return;
+            }
+        };
+        {
+            let ctx = ctx.clone();
+            sim.spawn(async move {
+                let mut listener = listener;
+                let (server, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        ctx.fail("accept_failed");
+                        return;
+                    }
+                };
+                let fd = server.as_raw_fd();
+                let buffers: SmallVec<[Buffer; 4]> =
+                    vec![Buffer::new_uninitialized(3), Buffer::new_uninitialized(4)]
+                        .into_iter()
+                        .collect();
+                match submit_op(Op::ReadVectored { fd, buffers }).await {
+                    Ok(CompletionKind::ReadVectored {
+                        bytes_read,
+                        buffers,
+                    }) => {
+                        if bytes_read != 5
+                            || buffers.len() != 2
+                            || &buffers[0][..] != b"abc"
+                            || &buffers[1][..] != b"de"
+                        {
+                            ctx.fail("read_vectored_mismatch");
+                        }
+                    }
+                    _ => ctx.fail("read_vectored_completion"),
+                }
+                match server
+                    .send_zerocopy(Vec::from(b"zc-reply".as_slice()))
+                    .await
+                {
+                    Ok((8, _)) => {}
+                    _ => ctx.fail("send_zerocopy_failed"),
+                }
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            sim.spawn(async move {
+                let client = match AsyncTcpStream::connect(tcp_addr).await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        ctx.fail("connect_failed");
+                        return;
+                    }
+                };
+                match client.send_zerocopy(Vec::from(b"abcde".as_slice())).await {
+                    Ok((5, _)) => {}
+                    _ => ctx.fail("client_send_zerocopy"),
+                }
+                match client.read_rent(vec![0u8; 16]).await {
+                    Ok((n, buf)) if &buf[..n] == b"zc-reply" => {}
+                    _ => ctx.fail("client_zc_reply"),
+                }
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            sim.spawn(async move {
+                let fd = udp_sender.as_raw_fd();
+                let iovecs: SmallVec<[Buffer; 4]> =
+                    vec![Buffer::from_slice(b"ab"), Buffer::from_slice(b"cd")]
+                        .into_iter()
+                        .collect();
+                match submit_op(Op::UdpSendVectored {
+                    fd,
+                    iovecs,
+                    addr: udp_addr,
+                })
+                .await
+                {
+                    Ok(CompletionKind::UdpSendVectored { bytes_written: 4 }) => {}
+                    _ => ctx.fail("udp_send_vectored"),
+                }
+                match submit_op(Op::SendMsgZc {
+                    fd,
+                    data: Buffer::from_slice(b"efg"),
+                    addr: Some(udp_addr),
+                })
+                .await
+                {
+                    Ok(CompletionKind::SendMsgZc {
+                        bytes_written: 3, ..
+                    }) => {}
+                    _ => ctx.fail("udp_send_msg_zc"),
+                }
+                let rfd = udp_receiver.as_raw_fd();
+                match submit_op(Op::PollAdd {
+                    fd: rfd,
+                    events: libc::POLLIN as u32,
+                    multishot: false,
+                })
+                .await
+                {
+                    Ok(CompletionKind::PollAdd { events }) if events & libc::POLLIN as u32 != 0 => {
+                    }
+                    _ => ctx.fail("udp_poll_readable"),
+                }
+                let iovecs: SmallVec<[Buffer; 4]> =
+                    vec![Buffer::new_uninitialized(3), Buffer::new_uninitialized(4)]
+                        .into_iter()
+                        .collect();
+                match submit_op(Op::UdpRecvVectored { fd: rfd, iovecs }).await {
+                    Ok(CompletionKind::UdpRecvVectored {
+                        bytes_read,
+                        addr,
+                        iovecs,
+                    }) => {
+                        if bytes_read != 4
+                            || addr != sender_addr
+                            || iovecs.len() != 2
+                            || &iovecs[0][..] != b"abc"
+                            || &iovecs[1][..] != b"d"
+                        {
+                            ctx.fail("udp_recv_vectored");
+                        }
+                    }
+                    _ => ctx.fail("udp_recv_vectored_completion"),
+                }
+                let mut raw = [0u8; 8];
+                match udp_receiver.recv_from(&mut raw).await {
+                    Ok((3, addr)) if &raw[..3] == b"efg" && addr == sender_addr => {}
+                    _ => ctx.fail("udp_recv_msg_zc"),
+                }
+            });
+        }
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
+}
+
+#[test]
+fn simulated_tcp_bind_async_and_reuse_port_async_serve() {
+    for protocol in PROTOCOLS {
+        let report = Simulator::run_scenario(SimConfig::seeded(9).with_protocol(protocol), |sim| {
+            let ctx = sim.context();
+            sim.spawn(async move {
+                let listener = match AsyncTcpListener::bind_async(
+                    "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+                )
+                .await
+                {
+                    Ok(listener) => listener,
+                    Err(_) => {
+                        ctx.fail("bind_async_failed");
+                        return;
+                    }
+                };
+                let addr = match listener.local_addr() {
+                    Ok(addr) => addr,
+                    Err(_) => {
+                        ctx.fail("addr_failed");
+                        return;
+                    }
+                };
+                if addr.port() == 0 {
+                    ctx.fail("ephemeral_port");
+                }
+                let second = match AsyncTcpListener::bind_reuse_port_async(
+                    "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+                )
+                .await
+                {
+                    Ok(listener) => listener,
+                    Err(_) => {
+                        ctx.fail("bind_reuse_async_failed");
+                        return;
+                    }
+                };
+                if second.local_addr().is_err() {
+                    ctx.fail("reuse_addr_failed");
+                }
+                drop(second);
+                let accept = async {
+                    let mut listener = listener;
+                    match listener.accept().await {
+                        Ok((stream, _)) => Some(stream),
+                        Err(_) => None,
+                    }
+                };
+                let connect = async { AsyncTcpStream::connect(addr).await.ok() };
+                let (server, client) = futures::future::join(accept, connect).await;
+                let (server, client) = match (server, client) {
+                    (Some(server), Some(client)) => (server, client),
+                    _ => {
+                        ctx.fail("async_bind_connect_failed");
+                        return;
+                    }
+                };
+                if client.write_rent(Buffer::from_slice(b"q")).await.is_ok() {
+                    match server.read_rent(vec![0u8; 4]).await {
+                        Ok((1, buf)) if buf[0] == b'q' => {}
+                        _ => ctx.fail("async_bind_payload"),
+                    }
+                } else {
+                    ctx.fail("async_bind_write");
+                }
+                drop(client);
+                drop(server);
+            });
+        });
+        assert!(report.is_ok(), "{protocol:?}: {}", report.failure_detail());
+        assert!(report.snapshot.is_zero(), "{:?}", report.snapshot);
+    }
 }

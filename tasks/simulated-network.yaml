@@ -1,0 +1,100 @@
+id: simulated-network
+title: Simulated TCP/UDP network and production socket facades for the deterministic simulator
+status: active
+baseline: 53ad9b0
+
+# Design / grill
+# - Goal: continue the FoundationDB-style "simulate everything external"
+#   direction by modelling the external network: a simulated TCP/UDP world
+#   inside the deterministic simulator so production AsyncTcpListener,
+#   AsyncTcpStream and AsyncUdpSocket run unmodified without a real kernel,
+#   real sockets or VM.
+# - Scope landed:
+#   * src/sim/kernel.rs: SimNetwork (listeners, connected TCP endpoint pairs
+#     with bounded 256 KiB receive windows and ordered delivery, UDP sockets
+#     with datagram queues, timed packets ordered by (at_us, seq), partitions),
+#     deterministic ephemeral ports 40000..=60000, bind conflict/reuse_port
+#     rules, connect/accept backlog and errors (ECONNREFUSED, ENETUNREACH,
+#     EISCONN), half-close (SHUT_RD/SHUT_WR) + peer EOF/EPIPE teardown,
+#     SimNetworkFaults (latency_us, loss_pct, dup_pct, retransmit_us) in
+#     SimFaults, SimContext::set_partitioned, new counters (connections,
+#     tcp/udp packets), NetworkPacket trace events, stream/UDP invariants.
+#   * New ops: SocketBindListener, Connect, Accept, Shutdown, ReadVectored,
+#     SendZc, SendMsgZc, UdpRecv, UdpSend, UdpRecvVectored, UdpSendVectored;
+#     fd-kind data dispatch across pipes/files/streams/UDP; PollAdd readiness
+#     on sockets; ReadEof/zero-length reads publish an empty buffer.
+#   * src/sim/mod.rs: bridge functions (net_bind_listener, net_bind_udp,
+#     net_connect_socket, net_local_addr, net_release_fd), is_active(),
+#     ActiveSimGuard held for the Simulator lifetime so setup can use the sync
+#     production constructors, SimContext::set_partitioned.
+#   * src/net.rs: simulation-aware branches in AsyncTcpListener/AsyncTcpStream/
+#     AsyncUdpSocket constructors, host fast-path skips, local_addr, Drop
+#     endpoint release; AsyncUdpSocket descriptor becomes Option for Drop while
+#     into_raw_fd still transfers.
+#   * Tests: 9 new pins in tests/deterministic_sim.rs (27 total).
+# - Not in this batch (next external layers): multi-shard/process scheduling
+#   and cross-core routing, TLS/HTTP/gRPC/QUIC facades on the simulator,
+#   crash/restart durability, Splice/Tee, multishot, futex/waitid, TCP RST/MSS.
+# Architecture audit (MUST #8): production changes are sim::is_active()
+# thread-local branches in src/net.rs (host paths unchanged; empty-write fast
+# path returns Ok(0) as write(2) did), bridged constructors, Drop endpoint
+# release, and Option<RegisteredDescriptor> on AsyncUdpSocket. No shared state,
+# locks, atomics, runtime creation, blocking calls, or cross-core traffic
+# added; simulator code stays single-threaded with kernel-owned placeholder fds.
+#
+# Emergent-concept registration (MUST NOT #10) — final:
+# - src/sim/kernel.rs types: `SimNetwork`, `SimStream`, `SimListener`,
+#   `SimUdpSocket`, `SimPacket`, `PacketKind`, `IoAction` (renamed from
+#   `PipeAction` to serve pipes/streams/listeners/UDP), `SimNetworkFaults`;
+#   necessity = simulated network world, no public API additions.
+# - `SimFdKind::{Listener, Stream, Udp}`, `KernOp` network variants,
+#   `SimKernel::execute_connect`, `execute_bind_listener`, `execute_shutdown`,
+#   `send_datagram_from`, `send_tcp_bytes`, `schedule_tcp_data`,
+#   `deliver_due_packets`, `pump_stream`/`pump_listener`/`pump_udp` and their
+#   action helpers, `set_partitioned`, bridge methods: necessity = op coverage
+#   for production net APIs and packet faults on virtual time.
+# - `SimEvent::NetworkPacket`, new `SimCounters` fields: necessity = trace
+#   digest and oracle evidence for packet fate.
+# - `sim::is_active`, net bridge functions, `SimContext::set_partitioned`,
+#   `Simulator._active`: necessity = production wrappers must skip host
+#   syscalls and register/release simulated endpoints without changing the
+#   public API.
+# - Tests: 9 new pins (27 total).
+# - No new cargo dependency, no production API additions.
+
+allowed_files:
+  - tasks/simulated-network.yaml
+  - src/sim/kernel.rs
+  - src/sim/mod.rs
+  - src/net.rs
+  - tests/deterministic_sim.rs
+  - docs/SIMULATOR.md
+  - docs/DECISION_LOG.md
+  - README.md
+  - README_CN.md
+
+validation:
+  - cargo test --test deterministic_sim -- --test-threads=1
+  - just fast
+  - just check
+  - cargo clippy --all-targets --all-features -- -D warnings
+  - ./scripts/check_unsafe_safety.sh
+  - ./scripts/audit_architecture.sh
+  - just docs-audit
+
+## Verification (2026-12-27)
+
+- Host macOS/kqueue `cargo test --test deterministic_sim -- --test-threads=1`:
+  27/27 green (~3.2 s); existing golden digest unchanged
+  (`0x49526f7afecf06cd`).
+- VM Linux kernel (OrbStack ubuntu) io_uring leg: 27/27 green (~3.45 s);
+  epoll leg: 27/27 green (~3.71 s) (CARGO_TARGET_DIR $HOME/lt-target /
+  $HOME/lt-target-epoll, MINISS_IO_BACKEND=io_uring / epoll).
+- `just fast` green; `just check` green (fmt, clippy default, all-features
+  check, backend compile matrix, full regular suite incl. deterministic_sim,
+  docs-audit).
+- `cargo clippy --all-targets --all-features -- -D warnings` clean;
+  `unsafe-audit` CLEAN; `arch-audit` rc=0 (no new unsafe blocks or atomics;
+  only pre-existing needs-justification entries); `docs-audit` clean.
+- No new cargo dependency; host socket paths outside a simulator run are
+  unchanged.

@@ -11,9 +11,17 @@
 //!
 //! * **Pipes** (synthetic fd pairs): bounded byte queues with FIFO waiters,
 //!   partial reads/writes, EOF on writer close and `EPIPE` on reader close.
-//! * **Operations**, a subset of [`Op`]: `Nop`, `Close`, `KernelTimeout`,
-//!   `ReadRent`, `WriteRent`, `WriteStatic`, `PollAdd` (one-shot). Any other
-//!   op is rejected with `EOPNOTSUPP` before a token is allocated.
+//! * **Disk** (`src/sim/fs.rs`): persistent in-memory filesystem behind the
+//!   file/path/xattr/pipe operations.
+//! * **Network**: a simulated TCP/UDP world (listeners, connected byte-stream
+//!   pairs with bounded buffers, UDP sockets with datagram queues) with
+//!   packet latency, loss, duplication and partitions. Every packet is a
+//!   timed kernel event on the virtual timeline; production
+//!   `AsyncTcpListener`/`AsyncTcpStream`/`AsyncUdpSocket` run unmodified over
+//!   the synthetic socket descriptors.
+//! * **Operations**, a subset of [`Op`]: timers, pipes, files, paths, xattrs,
+//!   TCP/UDP socket operations and zero-copy sends. Any other op is rejected
+//!   with `EOPNOTSUPP` before a token is allocated.
 //! * **Two backend protocols** ([`IoProtocol`]): a completion backend
 //!   (`io_uring`-like: `cancel()` publishes an `ECANCELED` terminal completion)
 //!   and a readiness backend (`epoll`/`kqueue`-like: `cancel()` retires the op
@@ -21,8 +29,9 @@
 //!   `CpuIoState::cancel_and_discard`, `IoFuture`, `ReadinessArm`, the event
 //!   loop and the ledger all run unmodified against both.
 //! * **Faults** ([`SimFaults`]): per-op completion latency, submit rejection,
-//!   injected I/O errors, short transfers, chunk caps, and shuffling of
-//!   completions due at the same instant. Each fault draw is a journal entry.
+//!   injected I/O errors, short transfers, chunk caps, shuffling of
+//!   completions due at the same instant, and network packet faults
+//!   ([`SimNetworkFaults`]). Each fault draw is a journal entry.
 //!
 //! # Accounting
 //!
@@ -35,6 +44,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -54,6 +64,14 @@ use crate::sim::SimShared;
 /// 64 KiB pipe capacity; synthetic pipes created with `Simulator::open_pipe`
 /// take an explicit capacity).
 const SIM_PIPE_CAPACITY: usize = 64 * 1024;
+/// Per-direction TCP receive window of a simulated connection (matches the
+/// production socket send/receive buffer size).
+const SIM_TCP_BUFFER_SIZE: usize = 256 * 1024;
+/// Default listen backlog when an operation passes a non-positive value.
+const SIM_DEFAULT_BACKLOG: usize = 128;
+/// Deterministic ephemeral port range used when a bind requests port 0.
+const SIM_EPHEMERAL_PORT_START: u16 = 40000;
+const SIM_EPHEMERAL_PORT_END: u16 = 60000;
 const KNOWN_RESOLVE: u64 = crate::fs::RESOLVE_NO_XDEV
     | crate::fs::RESOLVE_NO_MAGICLINKS
     | crate::fs::RESOLVE_NO_SYMLINKS
@@ -71,6 +89,33 @@ pub enum IoProtocol {
     /// Readiness backend (`epoll`/`kqueue`-like): `cancel()` retires the op
     /// synchronously and publishes no completion.
     Readiness,
+}
+
+/// Network fault-injection knobs: shape the simulated TCP/UDP network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimNetworkFaults {
+    /// Inclusive one-way packet latency range in microseconds. `(0, 0)` means
+    /// instant delivery and consumes no decision draw.
+    pub latency_us: (u64, u64),
+    /// Percent chance a packet is lost. UDP datagrams are dropped; TCP data
+    /// is retransmitted after `retransmit_us` with byte order preserved.
+    pub loss_pct: u8,
+    /// Percent chance a UDP datagram is duplicated (delivered twice).
+    pub dup_pct: u8,
+    /// Retransmission delay after a lost TCP packet (also the drain spacing
+    /// when a partition heals).
+    pub retransmit_us: u64,
+}
+
+impl Default for SimNetworkFaults {
+    fn default() -> Self {
+        Self {
+            latency_us: (0, 0),
+            loss_pct: 0,
+            dup_pct: 0,
+            retransmit_us: 200_000,
+        }
+    }
 }
 
 /// Fault-injection knobs for one simulated run.
@@ -93,6 +138,8 @@ pub struct SimFaults {
     pub short_io_pct: u8,
     /// Shuffle completions that are due at the same simulated instant.
     pub shuffle_ready: bool,
+    /// Simulated network shaping (TCP/UDP packet faults and partitions).
+    pub network: SimNetworkFaults,
 }
 
 impl Default for SimFaults {
@@ -104,6 +151,7 @@ impl Default for SimFaults {
             io_error_pct: 0,
             short_io_pct: 0,
             shuffle_ready: true,
+            network: SimNetworkFaults::default(),
         }
     }
 }
@@ -138,6 +186,22 @@ pub struct SimCounters {
     pub bytes_written: u64,
     /// Bytes moved out of pipes.
     pub bytes_read: u64,
+    /// TCP connections established by `Op::Connect`.
+    pub connections_established: u64,
+    /// TCP data packets queued for delivery.
+    pub tcp_packets_sent: u64,
+    /// TCP data packets delivered into a peer receive buffer.
+    pub tcp_packets_delivered: u64,
+    /// TCP data packets delayed by an injected loss/retransmission.
+    pub tcp_retransmits: u64,
+    /// UDP datagrams accepted by `Send`/`SendMsgZc`.
+    pub udp_datagrams_sent: u64,
+    /// UDP datagrams delivered to a receiver queue.
+    pub udp_datagrams_delivered: u64,
+    /// UDP datagrams dropped (loss, partition, or no bound receiver).
+    pub udp_datagrams_dropped: u64,
+    /// UDP datagrams duplicated by the network.
+    pub udp_datagrams_duplicated: u64,
     /// `park` calls on the simulated backend.
     pub parks: u64,
 }
@@ -185,6 +249,14 @@ enum SimEvent {
         at_us: u64,
         timeout_us: u64,
         ready: usize,
+    },
+    /// One simulated network packet reaching its fate: `status` 1 = delivered,
+    /// 2 = dropped (UDP loss/partition/no receiver).
+    NetworkPacket {
+        at_us: u64,
+        kind: &'static str,
+        bytes: u64,
+        status: u64,
     },
 }
 
@@ -273,6 +345,18 @@ fn digest_event(mut digest: u64, event: &SimEvent) -> u64 {
             digest = digest_u64(digest, *timeout_us);
             digest = digest_u64(digest, *ready as u64);
         }
+        SimEvent::NetworkPacket {
+            at_us,
+            kind,
+            bytes,
+            status,
+        } => {
+            digest = digest_u64(digest, 8);
+            digest = digest_u64(digest, *at_us);
+            digest = digest_bytes(digest, kind.as_bytes());
+            digest = digest_u64(digest, *bytes);
+            digest = digest_u64(digest, *status);
+        }
     }
     digest
 }
@@ -317,6 +401,17 @@ fn completion_label(kind: &CompletionKind) -> &'static str {
         CompletionKind::RemoveXattr => "remove_xattr",
         CompletionKind::ListXattr { .. } => "list_xattr",
         CompletionKind::FixedFdInstall { .. } => "fixed_fd_install",
+        CompletionKind::Accept { .. } => "accept",
+        CompletionKind::Connect => "connect",
+        CompletionKind::Shutdown => "shutdown",
+        CompletionKind::SocketBindListener { .. } => "socket_bind_listener",
+        CompletionKind::ReadVectored { .. } => "read_vectored",
+        CompletionKind::SendZc { .. } => "send_zc",
+        CompletionKind::SendMsgZc { .. } => "send_msg_zc",
+        CompletionKind::UdpRecv { .. } => "udp_recv",
+        CompletionKind::UdpSend { .. } => "udp_send",
+        CompletionKind::UdpRecvVectored { .. } => "udp_recv_vectored",
+        CompletionKind::UdpSendVectored { .. } => "udp_send_vectored",
         _ => "other",
     }
 }
@@ -337,6 +432,15 @@ enum SimFdKind {
         inode: u64,
         access: AccessMode,
         append: bool,
+    },
+    Listener {
+        listener: u32,
+    },
+    Stream {
+        stream: u32,
+    },
+    Udp {
+        socket: u32,
     },
 }
 
@@ -363,6 +467,108 @@ struct SimPipe {
     written: u64,
     /// Bytes ever read out of the pipe.
     read: u64,
+}
+
+/// One endpoint of a simulated TCP connection.
+#[derive(Debug)]
+struct SimStream {
+    local_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    peer: Option<u32>,
+    connected: bool,
+    /// Bytes received from the peer and not yet read by this endpoint.
+    recv_buf: VecDeque<u8>,
+    /// Bytes accepted from this endpoint's writes that have not reached the
+    /// peer's `recv_buf` yet (scheduled or partition-held).
+    in_flight: usize,
+    /// The peer shut down or closed its write side; reads see EOF once
+    /// `recv_buf` and `in_flight` drain.
+    peer_fin: bool,
+    /// This endpoint closed its write side (`SHUT_WR` or descriptor close).
+    write_finished: bool,
+    /// This endpoint closed its read side (`SHUT_RD` or descriptor close).
+    read_closed: bool,
+    /// The endpoint descriptor was released.
+    closed: bool,
+    /// Pending ops waiting on this endpoint, in submission order.
+    waiters: Vec<u64>,
+    /// Ordered delivery horizon for TCP data addressed to this endpoint.
+    next_delivery_us: u64,
+}
+
+#[derive(Debug)]
+struct SimListener {
+    addr: SocketAddr,
+    reuse_port: bool,
+    backlog: usize,
+    /// Established but not yet accepted server endpoint stream ids.
+    accept_queue: VecDeque<u32>,
+    waiters: Vec<u64>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct SimUdpSocket {
+    addr: SocketAddr,
+    reuse_port: bool,
+    recv_queue: VecDeque<(SocketAddr, Vec<u8>)>,
+    waiters: Vec<u64>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+enum PacketKind {
+    TcpData {
+        stream: u32,
+        bytes: Vec<u8>,
+    },
+    UdpDatagram {
+        socket: u32,
+        from: SocketAddr,
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug)]
+struct SimPacket {
+    at_us: u64,
+    seq: u64,
+    kind: PacketKind,
+}
+
+#[derive(Debug)]
+struct SimNetwork {
+    next_listener: u32,
+    next_stream: u32,
+    next_udp: u32,
+    next_ephemeral_port: u16,
+    listeners: BTreeMap<u32, SimListener>,
+    streams: BTreeMap<u32, SimStream>,
+    udp_sockets: BTreeMap<u32, SimUdpSocket>,
+    packets: Vec<SimPacket>,
+    next_packet_seq: u64,
+    /// TCP data accepted while the network is partitioned, per destination
+    /// endpoint, released in order when the partition heals.
+    partitioned_tcp: BTreeMap<u32, VecDeque<Vec<u8>>>,
+    partitioned: bool,
+}
+
+impl SimNetwork {
+    fn new() -> Self {
+        Self {
+            next_listener: 1,
+            next_stream: 1,
+            next_udp: 1,
+            next_ephemeral_port: SIM_EPHEMERAL_PORT_START,
+            listeners: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            udp_sockets: BTreeMap::new(),
+            packets: Vec::new(),
+            next_packet_seq: 0,
+            partitioned_tcp: BTreeMap::new(),
+            partitioned: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -522,6 +728,53 @@ enum KernOp {
         fd: i32,
         no_cloexec: bool,
     },
+    Accept {
+        fd: i32,
+    },
+    Connect {
+        fd: i32,
+        addr: SocketAddr,
+    },
+    Shutdown {
+        fd: i32,
+        how: i32,
+    },
+    SocketBindListener {
+        addr: SocketAddr,
+        backlog: i32,
+        reuse_port: bool,
+    },
+    ReadVectored {
+        fd: i32,
+        buffers: Vec<Buffer>,
+    },
+    SendZc {
+        fd: i32,
+        data: Buffer,
+    },
+    SendMsgZc {
+        fd: i32,
+        data: Buffer,
+        addr: Option<SocketAddr>,
+    },
+    UdpRecv {
+        fd: i32,
+        buffer: Buffer,
+    },
+    UdpSend {
+        fd: i32,
+        data: Buffer,
+        addr: SocketAddr,
+    },
+    UdpRecvVectored {
+        fd: i32,
+        iovecs: Vec<Buffer>,
+    },
+    UdpSendVectored {
+        fd: i32,
+        iovecs: Vec<Buffer>,
+        addr: SocketAddr,
+    },
 }
 
 impl KernOp {
@@ -561,6 +814,37 @@ impl KernOp {
             Self::SetXattrAt { .. } => "set_xattr_at",
             Self::GetXattrAt { .. } => "get_xattr_at",
             Self::FixedFdInstall { .. } => "fixed_fd_install",
+            Self::Accept { .. } => "accept",
+            Self::Connect { .. } => "connect",
+            Self::Shutdown { .. } => "shutdown",
+            Self::SocketBindListener { .. } => "socket_bind_listener",
+            Self::ReadVectored { .. } => "read_vectored",
+            Self::SendZc { .. } => "send_zc",
+            Self::SendMsgZc { .. } => "send_msg_zc",
+            Self::UdpRecv { .. } => "udp_recv",
+            Self::UdpSend { .. } => "udp_send",
+            Self::UdpRecvVectored { .. } => "udp_recv_vectored",
+            Self::UdpSendVectored { .. } => "udp_send_vectored",
+        }
+    }
+
+    /// File descriptor a data-moving operation names, if any.
+    fn data_fd(&self) -> Option<i32> {
+        match self {
+            Self::ReadRent { fd, .. }
+            | Self::WriteRent { fd, .. }
+            | Self::WriteStatic { fd, .. }
+            | Self::PollAdd { fd, .. }
+            | Self::Read { fd, .. }
+            | Self::ReadFile { fd, .. }
+            | Self::WriteFile { fd, .. }
+            | Self::WriteVectored { fd, .. }
+            | Self::ReadVectored { fd, .. }
+            | Self::SendZc { fd, .. }
+            | Self::SendMsgZc { fd, .. }
+            | Self::UdpRecv { fd, .. }
+            | Self::UdpRecvVectored { fd, .. } => Some(*fd),
+            _ => None,
         }
     }
 }
@@ -587,13 +871,15 @@ struct OpEntry {
 }
 
 #[derive(Debug)]
-enum PipeAction {
+enum IoAction {
     Read { available: usize, cap: usize },
     ReadEof,
     Write { space: usize },
     WriteEpipe,
     Poll { events: u32 },
     Err(i32),
+    Accept { stream: u32 },
+    Datagram,
 }
 
 #[derive(Debug)]
@@ -617,6 +903,8 @@ pub(crate) struct SimKernel {
     /// Simulated persistent filesystem ("disk") shared by every descriptor and
     /// op of this shard's world.
     fs: SimFs,
+    /// Simulated TCP/UDP network world.
+    network: SimNetwork,
     /// Next canonical fd id for OS-backed placeholder descriptors (trace only).
     next_canonical_fd: u64,
 }
@@ -646,6 +934,7 @@ impl SimKernel {
             digest: DIGEST_SEED,
             events: 0,
             fs: SimFs::new(),
+            network: SimNetwork::new(),
             next_canonical_fd: 1_000_000,
         }
     }
@@ -696,11 +985,24 @@ impl SimKernel {
         self.decisions.range_inclusive(lo, hi)
     }
 
+    fn draw_network_delay_us(&mut self) -> u64 {
+        let (lo, hi) = self.faults.network.latency_us;
+        self.decisions.range_inclusive(lo, hi)
+    }
+
     fn next_event_us(&self) -> Option<u64> {
-        self.ops
+        let op_next = self
+            .ops
             .values()
             .filter_map(|entry| entry.ready_at_us.or(entry.deadline_us))
-            .min()
+            .min();
+        let packet_next = self.network.packets.iter().map(|packet| packet.at_us).min();
+        match (op_next, packet_next) {
+            (Some(op), Some(packet)) => Some(op.min(packet)),
+            (Some(op), None) => Some(op),
+            (None, Some(packet)) => Some(packet),
+            (None, None) => None,
+        }
     }
 
     fn ready_count(&self) -> usize {
@@ -908,6 +1210,35 @@ impl SimKernel {
                 buf_len,
             },
             Op::FixedFdInstall { fd, no_cloexec } => KernOp::FixedFdInstall { fd, no_cloexec },
+            Op::Accept { fd } => KernOp::Accept { fd },
+            Op::Connect { fd, addr } => KernOp::Connect { fd, addr },
+            Op::Shutdown { fd, how } => KernOp::Shutdown { fd, how },
+            Op::SocketBindListener {
+                addr,
+                backlog,
+                reuse_port,
+            } => KernOp::SocketBindListener {
+                addr,
+                backlog,
+                reuse_port,
+            },
+            Op::ReadVectored { fd, buffers } => KernOp::ReadVectored {
+                fd,
+                buffers: buffers.into_iter().collect(),
+            },
+            Op::SendZc { fd, data } => KernOp::SendZc { fd, data },
+            Op::SendMsgZc { fd, data, addr } => KernOp::SendMsgZc { fd, data, addr },
+            Op::UdpRecv { fd, buffer } => KernOp::UdpRecv { fd, buffer },
+            Op::UdpSend { fd, data, addr } => KernOp::UdpSend { fd, data, addr },
+            Op::UdpRecvVectored { fd, iovecs } => KernOp::UdpRecvVectored {
+                fd,
+                iovecs: iovecs.into_iter().collect(),
+            },
+            Op::UdpSendVectored { fd, iovecs, addr } => KernOp::UdpSendVectored {
+                fd,
+                iovecs: iovecs.into_iter().collect(),
+                addr,
+            },
             _ => return Err(io_error(libc::EOPNOTSUPP)),
         };
 
@@ -989,36 +1320,81 @@ impl SimKernel {
                     self.finish(entry);
                 }
             }
-            KernOp::ReadRent { fd, buffer } => {
-                self.start_pipe_wait(entry, KernOp::ReadRent { fd, buffer }, fd);
+            KernOp::ReadRent { .. }
+            | KernOp::WriteRent { .. }
+            | KernOp::WriteStatic { .. }
+            | KernOp::PollAdd { .. }
+            | KernOp::ReadFile { .. }
+            | KernOp::WriteFile { .. }
+            | KernOp::WriteVectored { .. }
+            | KernOp::Read { .. }
+            | KernOp::ReadVectored { .. }
+            | KernOp::SendZc { .. }
+            | KernOp::SendMsgZc { .. } => self.start_data_op(entry, op),
+            KernOp::Accept { fd } => self.start_accept(entry, fd),
+            KernOp::UdpRecv { fd, buffer } => {
+                self.start_udp_recv(entry, KernOp::UdpRecv { fd, buffer }, fd)
             }
-            KernOp::WriteRent { fd, data } => {
-                self.start_pipe_wait(entry, KernOp::WriteRent { fd, data }, fd);
+            KernOp::UdpRecvVectored { fd, iovecs } => {
+                self.start_udp_recv(entry, KernOp::UdpRecvVectored { fd, iovecs }, fd)
             }
-            KernOp::WriteStatic { fd, data } => {
-                self.start_pipe_wait(entry, KernOp::WriteStatic { fd, data }, fd);
+            KernOp::Connect { fd, addr } => {
+                let result = self.execute_connect(fd, addr);
+                entry.op = KernOp::Connect { fd, addr };
+                self.schedule_completion(entry, result);
             }
-            KernOp::PollAdd { fd, events } => {
-                self.start_pipe_wait(entry, KernOp::PollAdd { fd, events }, fd);
-            }
-            KernOp::ReadFile { fd, offset, buffer } => {
-                self.start_read_file(entry, fd, offset, buffer);
-            }
-            KernOp::WriteFile { fd, offset, data } => {
-                self.start_write_file(entry, fd, offset, data);
-            }
-            KernOp::WriteVectored { fd, offset, shards } => {
-                let result = self.execute_write_vectored(fd, offset, shards);
-                entry.op = KernOp::WriteVectored {
-                    fd,
-                    offset,
-                    shards: Vec::new(),
+            KernOp::SocketBindListener {
+                addr,
+                backlog,
+                reuse_port,
+            } => {
+                let result = self.execute_bind_listener(addr, backlog, reuse_port);
+                entry.op = KernOp::SocketBindListener {
+                    addr,
+                    backlog,
+                    reuse_port,
                 };
                 self.schedule_completion(entry, result);
             }
-            KernOp::Read { fd, offset, len } => {
-                let result = self.execute_read_legacy(fd, offset, len);
-                entry.op = KernOp::Read { fd, offset, len };
+            KernOp::Shutdown { fd, how } => {
+                let result = self.execute_shutdown(fd, how);
+                entry.op = KernOp::Shutdown { fd, how };
+                self.schedule_completion(entry, result);
+            }
+            KernOp::UdpSend { fd, data, addr } => {
+                let payload_len = data.len();
+                let payload = data.as_ref().to_vec();
+                let result = match self.send_datagram_from(fd, &payload, addr) {
+                    Ok(()) => Ok(CompletionKind::UdpSend {
+                        bytes_written: payload_len,
+                        data,
+                    }),
+                    Err(err) => Err(err),
+                };
+                entry.op = KernOp::UdpSend {
+                    fd,
+                    data: Buffer::empty(),
+                    addr,
+                };
+                self.schedule_completion(entry, result);
+            }
+            KernOp::UdpSendVectored { fd, iovecs, addr } => {
+                let mut payload = Vec::new();
+                for buffer in &iovecs {
+                    payload.extend_from_slice(buffer.as_ref());
+                }
+                let payload_len = payload.len();
+                let result = match self.send_datagram_from(fd, &payload, addr) {
+                    Ok(()) => Ok(CompletionKind::UdpSendVectored {
+                        bytes_written: payload_len,
+                    }),
+                    Err(err) => Err(err),
+                };
+                entry.op = KernOp::UdpSendVectored {
+                    fd,
+                    iovecs: Vec::new(),
+                    addr,
+                };
                 self.schedule_completion(entry, result);
             }
             other => {
@@ -1029,20 +1405,143 @@ impl SimKernel {
         }
     }
 
-    fn start_pipe_wait(&mut self, mut entry: OpEntry, op: KernOp, fd: i32) {
-        entry.op = op;
+    fn start_data_op(&mut self, mut entry: OpEntry, op: KernOp) {
+        let Some(fd) = op.data_fd() else {
+            entry.op = op;
+            self.schedule_completion(entry, Err(io_error(libc::EINVAL)));
+            return;
+        };
         let Some(sim_fd) = self.fds.get(&fd).copied() else {
+            entry.op = op;
             self.schedule_completion(entry, Err(io_error(libc::EBADF)));
             return;
         };
         if !sim_fd.open {
+            entry.op = op;
             self.schedule_completion(entry, Err(io_error(libc::EBADF)));
             return;
         }
-        let SimFdKind::Pipe { pipe, .. } = sim_fd.kind else {
-            self.schedule_completion(entry, Err(io_error(libc::EOPNOTSUPP)));
-            return;
-        };
+        match sim_fd.kind {
+            SimFdKind::Pipe { pipe, .. } => match op {
+                KernOp::ReadRent { .. }
+                | KernOp::WriteRent { .. }
+                | KernOp::WriteStatic { .. }
+                | KernOp::ReadFile { .. }
+                | KernOp::WriteFile { .. }
+                | KernOp::PollAdd { .. } => self.park_pipe_waiter(entry, op, pipe),
+                KernOp::Read { .. } | KernOp::WriteVectored { .. } => {
+                    entry.op = op;
+                    self.schedule_completion(entry, Err(io_error(libc::EINVAL)));
+                }
+                other => {
+                    entry.op = other;
+                    self.schedule_completion(entry, Err(io_error(libc::EOPNOTSUPP)));
+                }
+            },
+            SimFdKind::File {
+                inode,
+                access,
+                append,
+            } => match op {
+                KernOp::ReadFile { offset, buffer, .. } => {
+                    let result = self.execute_read_file(inode, access, offset, buffer);
+                    entry.op = KernOp::ReadFile {
+                        fd,
+                        offset,
+                        buffer: Buffer::empty(),
+                    };
+                    self.schedule_completion(entry, result);
+                }
+                KernOp::WriteFile { offset, data, .. } => {
+                    let result = self.execute_write_file(inode, access, append, offset, data);
+                    entry.op = KernOp::WriteFile {
+                        fd,
+                        offset,
+                        data: Buffer::empty(),
+                    };
+                    self.schedule_completion(entry, result);
+                }
+                KernOp::WriteVectored { offset, shards, .. } => {
+                    let result = self.execute_write_vectored(fd, offset, shards);
+                    entry.op = KernOp::WriteVectored {
+                        fd,
+                        offset,
+                        shards: Vec::new(),
+                    };
+                    self.schedule_completion(entry, result);
+                }
+                KernOp::Read { offset, len, .. } => {
+                    let result = self.execute_read_legacy(fd, offset, len);
+                    entry.op = KernOp::Read { fd, offset, len };
+                    self.schedule_completion(entry, result);
+                }
+                other => {
+                    entry.op = other;
+                    self.schedule_completion(entry, Err(io_error(libc::EOPNOTSUPP)));
+                }
+            },
+            SimFdKind::Stream { stream } => match op {
+                KernOp::ReadRent { .. }
+                | KernOp::WriteRent { .. }
+                | KernOp::WriteStatic { .. }
+                | KernOp::PollAdd { .. }
+                | KernOp::Read { .. }
+                | KernOp::ReadFile { .. }
+                | KernOp::WriteFile { .. }
+                | KernOp::WriteVectored { .. }
+                | KernOp::ReadVectored { .. }
+                | KernOp::SendZc { .. }
+                | KernOp::SendMsgZc { .. } => self.park_stream_waiter(entry, op, stream),
+                other => {
+                    entry.op = other;
+                    self.schedule_completion(entry, Err(io_error(libc::EOPNOTSUPP)));
+                }
+            },
+            SimFdKind::Udp { socket } => match op {
+                KernOp::SendMsgZc {
+                    data,
+                    addr: Some(addr),
+                    ..
+                } => {
+                    let payload_len = data.len();
+                    let payload = data.as_ref().to_vec();
+                    let result = match self.send_datagram_from(fd, &payload, addr) {
+                        Ok(()) => Ok(CompletionKind::SendMsgZc {
+                            bytes_written: payload_len,
+                            data,
+                        }),
+                        Err(err) => Err(err),
+                    };
+                    entry.op = KernOp::SendMsgZc {
+                        fd,
+                        data: Buffer::empty(),
+                        addr: Some(addr),
+                    };
+                    self.schedule_completion(entry, result);
+                }
+                KernOp::SendMsgZc { addr: None, .. } => {
+                    entry.op = KernOp::SendMsgZc {
+                        fd,
+                        data: Buffer::empty(),
+                        addr: None,
+                    };
+                    self.schedule_completion(entry, Err(io_error(libc::EDESTADDRREQ)));
+                }
+                KernOp::PollAdd { .. } => self.park_udp_waiter(entry, op, socket),
+                other => {
+                    entry.op = other;
+                    self.schedule_completion(entry, Err(io_error(libc::EOPNOTSUPP)));
+                }
+            },
+            SimFdKind::Listener { .. } => {
+                entry.op = op;
+                self.schedule_completion(entry, Err(io_error(libc::EOPNOTSUPP)));
+            }
+        }
+    }
+
+    fn park_pipe_waiter(&mut self, mut entry: OpEntry, op: KernOp, pipe: u32) {
+        entry.op = op;
         let id = entry.token.id();
         self.ops.insert(id, entry);
         let Some(pipe_state) = self.pipes.get_mut(&pipe) else {
@@ -1055,82 +1554,91 @@ impl SimKernel {
         self.pump_pipe(pipe);
     }
 
-    fn start_read_file(&mut self, mut entry: OpEntry, fd: i32, offset: u64, buffer: Buffer) {
-        let Some(sim_fd) = self.fds.get(&fd).copied() else {
-            entry.op = KernOp::ReadFile { fd, offset, buffer };
-            self.schedule_completion(entry, Err(io_error(libc::EBADF)));
+    fn park_stream_waiter(&mut self, mut entry: OpEntry, op: KernOp, stream: u32) {
+        entry.op = op;
+        let id = entry.token.id();
+        self.ops.insert(id, entry);
+        let Some(stream_state) = self.network.streams.get_mut(&stream) else {
+            if let Some(entry) = self.ops.remove(&id) {
+                self.schedule_completion(entry, Err(io_error(libc::EBADF)));
+            }
             return;
         };
-        if !sim_fd.open {
-            entry.op = KernOp::ReadFile { fd, offset, buffer };
-            self.schedule_completion(entry, Err(io_error(libc::EBADF)));
-            return;
-        }
-        match sim_fd.kind {
-            SimFdKind::Pipe { pipe, .. } => {
-                entry.op = KernOp::ReadFile { fd, offset, buffer };
-                let id = entry.token.id();
-                self.ops.insert(id, entry);
-                let Some(pipe_state) = self.pipes.get_mut(&pipe) else {
-                    if let Some(entry) = self.ops.remove(&id) {
-                        self.schedule_completion(entry, Err(io_error(libc::EBADF)));
-                    }
-                    return;
-                };
-                pipe_state.waiters.push(id);
-                self.pump_pipe(pipe);
-            }
-            SimFdKind::File { inode, access, .. } => {
-                let result = self.execute_read_file(inode, access, offset, buffer);
-                entry.op = KernOp::ReadFile {
-                    fd,
-                    offset,
-                    buffer: Buffer::empty(),
-                };
-                self.schedule_completion(entry, result);
-            }
-        }
+        stream_state.waiters.push(id);
+        self.pump_stream(stream);
     }
 
-    fn start_write_file(&mut self, mut entry: OpEntry, fd: i32, offset: u64, data: Buffer) {
+    fn park_udp_waiter(&mut self, mut entry: OpEntry, op: KernOp, socket: u32) {
+        entry.op = op;
+        let id = entry.token.id();
+        self.ops.insert(id, entry);
+        let Some(socket_state) = self.network.udp_sockets.get_mut(&socket) else {
+            if let Some(entry) = self.ops.remove(&id) {
+                self.schedule_completion(entry, Err(io_error(libc::EBADF)));
+            }
+            return;
+        };
+        socket_state.waiters.push(id);
+        self.pump_udp(socket);
+    }
+
+    fn start_accept(&mut self, mut entry: OpEntry, fd: i32) {
+        let op = KernOp::Accept { fd };
         let Some(sim_fd) = self.fds.get(&fd).copied() else {
-            entry.op = KernOp::WriteFile { fd, offset, data };
+            entry.op = op;
             self.schedule_completion(entry, Err(io_error(libc::EBADF)));
             return;
         };
         if !sim_fd.open {
-            entry.op = KernOp::WriteFile { fd, offset, data };
+            entry.op = op;
             self.schedule_completion(entry, Err(io_error(libc::EBADF)));
             return;
         }
-        match sim_fd.kind {
-            SimFdKind::Pipe { pipe, .. } => {
-                entry.op = KernOp::WriteFile { fd, offset, data };
-                let id = entry.token.id();
-                self.ops.insert(id, entry);
-                let Some(pipe_state) = self.pipes.get_mut(&pipe) else {
-                    if let Some(entry) = self.ops.remove(&id) {
-                        self.schedule_completion(entry, Err(io_error(libc::EBADF)));
-                    }
-                    return;
-                };
-                pipe_state.waiters.push(id);
-                self.pump_pipe(pipe);
+        let SimFdKind::Listener { listener } = sim_fd.kind else {
+            entry.op = op;
+            self.schedule_completion(entry, Err(io_error(libc::EINVAL)));
+            return;
+        };
+        entry.op = op;
+        let id = entry.token.id();
+        self.ops.insert(id, entry);
+        let Some(listener_state) = self.network.listeners.get_mut(&listener) else {
+            if let Some(entry) = self.ops.remove(&id) {
+                self.schedule_completion(entry, Err(io_error(libc::EBADF)));
             }
-            SimFdKind::File {
-                inode,
-                access,
-                append,
-            } => {
-                let result = self.execute_write_file(inode, access, append, offset, data);
-                entry.op = KernOp::WriteFile {
-                    fd,
-                    offset,
-                    data: Buffer::empty(),
-                };
-                self.schedule_completion(entry, result);
-            }
+            return;
+        };
+        listener_state.waiters.push(id);
+        self.pump_listener(listener);
+    }
+
+    fn start_udp_recv(&mut self, mut entry: OpEntry, op: KernOp, fd: i32) {
+        let Some(sim_fd) = self.fds.get(&fd).copied() else {
+            entry.op = op;
+            self.schedule_completion(entry, Err(io_error(libc::EBADF)));
+            return;
+        };
+        if !sim_fd.open {
+            entry.op = op;
+            self.schedule_completion(entry, Err(io_error(libc::EBADF)));
+            return;
         }
+        let SimFdKind::Udp { socket } = sim_fd.kind else {
+            entry.op = op;
+            self.schedule_completion(entry, Err(io_error(libc::ENOTSOCK)));
+            return;
+        };
+        entry.op = op;
+        let id = entry.token.id();
+        self.ops.insert(id, entry);
+        let Some(socket_state) = self.network.udp_sockets.get_mut(&socket) else {
+            if let Some(entry) = self.ops.remove(&id) {
+                self.schedule_completion(entry, Err(io_error(libc::EBADF)));
+            }
+            return;
+        };
+        socket_state.waiters.push(id);
+        self.pump_udp(socket);
     }
 
     fn execute_read_file(
@@ -1573,7 +2081,10 @@ impl SimKernel {
                 access,
                 append,
             } => Ok((inode, access, append)),
-            SimFdKind::Pipe { .. } => Err(libc::EINVAL),
+            SimFdKind::Pipe { .. }
+            | SimFdKind::Listener { .. }
+            | SimFdKind::Stream { .. }
+            | SimFdKind::Udp { .. } => Err(libc::EINVAL),
         }
     }
 
@@ -1675,10 +2186,17 @@ impl SimKernel {
                 }
             }
             self.pump_pipe(pipe);
+        } else {
+            match sim_fd.kind {
+                SimFdKind::Listener { listener } => self.close_listener(listener),
+                SimFdKind::Stream { stream } => self.close_stream_endpoint(stream),
+                SimFdKind::Udp { socket } => self.close_udp_socket(socket),
+                SimFdKind::File { .. } | SimFdKind::Pipe { .. } => {}
+            }
         }
     }
 
-    fn next_pipe_action(&self, pipe_id: u32) -> Option<(u64, PipeAction)> {
+    fn next_pipe_action(&self, pipe_id: u32) -> Option<(u64, IoAction)> {
         let pipe = self.pipes.get(&pipe_id)?;
         let readable = !pipe.buf.is_empty() || !pipe.writer_open;
         let writable = pipe.buf.len() < pipe.capacity || !pipe.reader_open;
@@ -1690,7 +2208,7 @@ impl SimKernel {
             match &entry.op {
                 KernOp::ReadRent { fd, buffer } | KernOp::ReadFile { fd, buffer, .. } => {
                     let Some(sim_fd) = self.fds.get(fd).copied() else {
-                        return Some((token_id, PipeAction::Err(libc::EBADF)));
+                        return Some((token_id, IoAction::Err(libc::EBADF)));
                     };
                     let SimFdKind::Pipe {
                         pipe: waiter_pipe, ..
@@ -1702,26 +2220,26 @@ impl SimKernel {
                         continue;
                     }
                     if !sim_fd.open {
-                        return Some((token_id, PipeAction::Err(libc::EBADF)));
+                        return Some((token_id, IoAction::Err(libc::EBADF)));
                     }
                     if !pipe.buf.is_empty() {
                         return Some((
                             token_id,
-                            PipeAction::Read {
+                            IoAction::Read {
                                 available: pipe.buf.len(),
                                 cap: buffer.read_window(),
                             },
                         ));
                     }
                     if !pipe.writer_open {
-                        return Some((token_id, PipeAction::ReadEof));
+                        return Some((token_id, IoAction::ReadEof));
                     }
                 }
                 KernOp::WriteRent { fd, .. }
                 | KernOp::WriteFile { fd, .. }
                 | KernOp::WriteStatic { fd, .. } => {
                     let Some(sim_fd) = self.fds.get(fd).copied() else {
-                        return Some((token_id, PipeAction::Err(libc::EBADF)));
+                        return Some((token_id, IoAction::Err(libc::EBADF)));
                     };
                     let SimFdKind::Pipe {
                         pipe: waiter_pipe, ..
@@ -1733,18 +2251,18 @@ impl SimKernel {
                         continue;
                     }
                     if !sim_fd.open {
-                        return Some((token_id, PipeAction::Err(libc::EBADF)));
+                        return Some((token_id, IoAction::Err(libc::EBADF)));
                     }
                     if !pipe.reader_open {
-                        return Some((token_id, PipeAction::WriteEpipe));
+                        return Some((token_id, IoAction::WriteEpipe));
                     }
                     if space > 0 {
-                        return Some((token_id, PipeAction::Write { space }));
+                        return Some((token_id, IoAction::Write { space }));
                     }
                 }
                 KernOp::PollAdd { fd, events } => {
                     let Some(sim_fd) = self.fds.get(fd).copied() else {
-                        return Some((token_id, PipeAction::Err(libc::EBADF)));
+                        return Some((token_id, IoAction::Err(libc::EBADF)));
                     };
                     let SimFdKind::Pipe {
                         pipe: waiter_pipe,
@@ -1757,7 +2275,7 @@ impl SimKernel {
                         continue;
                     }
                     if !sim_fd.open {
-                        return Some((token_id, PipeAction::Err(libc::EBADF)));
+                        return Some((token_id, IoAction::Err(libc::EBADF)));
                     }
                     let mut ready = 0u32;
                     match role {
@@ -1774,7 +2292,7 @@ impl SimKernel {
                     }
                     let hit = ready & *events;
                     if hit != 0 {
-                        return Some((token_id, PipeAction::Poll { events: hit }));
+                        return Some((token_id, IoAction::Poll { events: hit }));
                     }
                 }
                 _ => {}
@@ -1801,23 +2319,25 @@ impl SimKernel {
         &mut self,
         pipe_id: u32,
         op: KernOp,
-        action: PipeAction,
+        action: IoAction,
     ) -> Result<CompletionKind, IoError> {
         match action {
-            PipeAction::Err(errno) => Err(io_error(errno)),
-            PipeAction::ReadEof => match op {
-                KernOp::ReadRent { fd: _, buffer } => Ok(CompletionKind::ReadRent { buffer }),
+            IoAction::Err(errno) => Err(io_error(errno)),
+            IoAction::ReadEof => match op {
+                KernOp::ReadRent { fd: _, buffer } => {
+                    fill_read_buffer(buffer, &[]).map(|buffer| CompletionKind::ReadRent { buffer })
+                }
                 KernOp::ReadFile {
                     fd: _,
                     offset: _,
                     buffer,
-                } => Ok(CompletionKind::ReadFile {
+                } => fill_read_buffer(buffer, &[]).map(|data| CompletionKind::ReadFile {
                     bytes_read: 0,
-                    data: buffer,
+                    data,
                 }),
                 other => Err(io_error_for_op(other)),
             },
-            PipeAction::Read { available, cap } => {
+            IoAction::Read { available, cap } => {
                 let is_file = matches!(op, KernOp::ReadFile { .. });
                 let buffer = match op {
                     KernOp::ReadRent { fd: _, buffer }
@@ -1852,13 +2372,13 @@ impl SimKernel {
                     Ok(CompletionKind::ReadRent { buffer })
                 }
             }
-            PipeAction::WriteEpipe => match op {
+            IoAction::WriteEpipe => match op {
                 KernOp::WriteRent { .. }
                 | KernOp::WriteFile { .. }
                 | KernOp::WriteStatic { .. } => Err(io_error(libc::EPIPE)),
                 other => Err(io_error_for_op(other)),
             },
-            PipeAction::Write { space } => {
+            IoAction::Write { space } => {
                 let is_file = matches!(op, KernOp::WriteFile { .. });
                 if let KernOp::WriteStatic { fd: _, data } = op {
                     if self.inject_io_error() {
@@ -1908,14 +2428,1368 @@ impl SimKernel {
                     })
                 }
             }
-            PipeAction::Poll { events } => match op {
+            IoAction::Poll { events } => match op {
                 KernOp::PollAdd { .. } => Ok(CompletionKind::PollAdd { events }),
                 other => Err(io_error_for_op(other)),
             },
+            IoAction::Accept { .. } | IoAction::Datagram => Err(io_error_for_op(op)),
         }
     }
 
+    fn ip_port_in_use(&self, ip: IpAddr, port: u16, udp: bool) -> bool {
+        if udp {
+            self.network.udp_sockets.values().any(|socket| {
+                !socket.closed && socket.addr.port() == port && ip_overlaps(socket.addr.ip(), ip)
+            })
+        } else {
+            self.network.listeners.values().any(|listener| {
+                !listener.closed
+                    && listener.addr.port() == port
+                    && ip_overlaps(listener.addr.ip(), ip)
+            }) || self.network.streams.values().any(|stream| {
+                !stream.closed
+                    && stream.connected
+                    && stream.local_addr.port() == port
+                    && ip_overlaps(stream.local_addr.ip(), ip)
+            })
+        }
+    }
+
+    fn alloc_ephemeral_port(&mut self, ip: IpAddr, udp: bool) -> Result<u16, IoError> {
+        let start = self.network.next_ephemeral_port;
+        let mut port = start;
+        loop {
+            if !self.ip_port_in_use(ip, port, udp) {
+                self.network.next_ephemeral_port = if port >= SIM_EPHEMERAL_PORT_END {
+                    SIM_EPHEMERAL_PORT_START
+                } else {
+                    port + 1
+                };
+                return Ok(port);
+            }
+            port = if port >= SIM_EPHEMERAL_PORT_END {
+                SIM_EPHEMERAL_PORT_START
+            } else {
+                port + 1
+            };
+            if port == start {
+                return Err(io_error(libc::EADDRINUSE));
+            }
+        }
+    }
+
+    fn resolve_bind_addr(
+        &mut self,
+        mut addr: SocketAddr,
+        udp: bool,
+    ) -> Result<SocketAddr, IoError> {
+        if addr.port() == 0 {
+            let port = self.alloc_ephemeral_port(addr.ip(), udp)?;
+            addr.set_port(port);
+        }
+        Ok(addr)
+    }
+
+    fn bind_listener(
+        &mut self,
+        addr: SocketAddr,
+        backlog: i32,
+        reuse_port: bool,
+    ) -> Result<(u32, SocketAddr), IoError> {
+        let addr = self.resolve_bind_addr(addr, false)?;
+        for listener in self.network.listeners.values() {
+            if listener.closed {
+                continue;
+            }
+            if listener.addr.port() == addr.port()
+                && ip_overlaps(listener.addr.ip(), addr.ip())
+                && !(listener.reuse_port && reuse_port)
+            {
+                return Err(io_error(libc::EADDRINUSE));
+            }
+        }
+        let listener = self.network.next_listener;
+        self.network.next_listener += 1;
+        let backlog = if backlog > 0 {
+            backlog as usize
+        } else {
+            SIM_DEFAULT_BACKLOG
+        };
+        self.network.listeners.insert(
+            listener,
+            SimListener {
+                addr,
+                reuse_port,
+                backlog,
+                accept_queue: VecDeque::new(),
+                waiters: Vec::new(),
+                closed: false,
+            },
+        );
+        Ok((listener, addr))
+    }
+
+    fn execute_bind_listener(
+        &mut self,
+        addr: SocketAddr,
+        backlog: i32,
+        reuse_port: bool,
+    ) -> Result<CompletionKind, IoError> {
+        let (listener, _bound) = self.bind_listener(addr, backlog, reuse_port)?;
+        match self.alloc_placeholder_fd(SimFdKind::Listener { listener }) {
+            Ok((owned, _)) => Ok(CompletionKind::SocketBindListener { fd: owned }),
+            Err(err) => {
+                self.network.listeners.remove(&listener);
+                Err(err)
+            }
+        }
+    }
+
+    fn bind_udp_raw(
+        &mut self,
+        addr: SocketAddr,
+        reuse_port: bool,
+    ) -> Result<(u32, SocketAddr), IoError> {
+        let addr = self.resolve_bind_addr(addr, true)?;
+        for socket in self.network.udp_sockets.values() {
+            if socket.closed {
+                continue;
+            }
+            if socket.addr.port() == addr.port()
+                && ip_overlaps(socket.addr.ip(), addr.ip())
+                && !(socket.reuse_port && reuse_port)
+            {
+                return Err(io_error(libc::EADDRINUSE));
+            }
+        }
+        let socket = self.network.next_udp;
+        self.network.next_udp += 1;
+        self.network.udp_sockets.insert(
+            socket,
+            SimUdpSocket {
+                addr,
+                reuse_port,
+                recv_queue: VecDeque::new(),
+                waiters: Vec::new(),
+                closed: false,
+            },
+        );
+        Ok((socket, addr))
+    }
+
+    fn find_listener(&self, addr: SocketAddr) -> Option<u32> {
+        self.network.listeners.iter().find_map(|(&id, listener)| {
+            (!listener.closed
+                && listener.addr.port() == addr.port()
+                && ip_overlaps(listener.addr.ip(), addr.ip()))
+            .then_some(id)
+        })
+    }
+
+    fn find_udp_socket(&self, addr: SocketAddr) -> Option<u32> {
+        self.network.udp_sockets.iter().find_map(|(&id, socket)| {
+            (!socket.closed
+                && socket.addr.port() == addr.port()
+                && ip_overlaps(socket.addr.ip(), addr.ip()))
+            .then_some(id)
+        })
+    }
+
+    fn execute_connect(&mut self, fd: i32, addr: SocketAddr) -> Result<CompletionKind, IoError> {
+        let SimFdKind::Stream { stream } = self.fd_kind(fd).map_err(io_error)? else {
+            return Err(io_error(libc::EOPNOTSUPP));
+        };
+        {
+            let Some(state) = self.network.streams.get(&stream) else {
+                return Err(io_error(libc::EBADF));
+            };
+            if state.closed {
+                return Err(io_error(libc::EBADF));
+            }
+            if state.connected {
+                return Err(io_error(libc::EISCONN));
+            }
+        }
+        if self.network.partitioned {
+            return Err(io_error(libc::ENETUNREACH));
+        }
+        let Some(listener_id) = self.find_listener(addr) else {
+            return Err(io_error(libc::ECONNREFUSED));
+        };
+        let (backlog_full, listener_local) = {
+            let Some(listener) = self.network.listeners.get(&listener_id) else {
+                return Err(io_error(libc::ECONNREFUSED));
+            };
+            (
+                listener.accept_queue.len() >= listener.backlog,
+                listener.addr,
+            )
+        };
+        if backlog_full {
+            return Err(io_error(libc::ECONNREFUSED));
+        }
+        let local_ip = match addr {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        let local_port = self.alloc_ephemeral_port(local_ip, false)?;
+        let local_addr = SocketAddr::new(local_ip, local_port);
+        let server_local = if listener_local.ip().is_unspecified() {
+            SocketAddr::new(addr.ip(), listener_local.port())
+        } else {
+            listener_local
+        };
+        let server_stream = self.network.next_stream;
+        self.network.next_stream += 1;
+        {
+            let Some(client) = self.network.streams.get_mut(&stream) else {
+                return Err(io_error(libc::EBADF));
+            };
+            client.local_addr = local_addr;
+            client.peer_addr = addr;
+            client.peer = Some(server_stream);
+            client.connected = true;
+        }
+        self.network.streams.insert(
+            server_stream,
+            SimStream {
+                local_addr: server_local,
+                peer_addr: local_addr,
+                peer: Some(stream),
+                connected: true,
+                recv_buf: VecDeque::new(),
+                in_flight: 0,
+                peer_fin: false,
+                write_finished: false,
+                read_closed: false,
+                closed: false,
+                waiters: Vec::new(),
+                next_delivery_us: 0,
+            },
+        );
+        if let Some(listener) = self.network.listeners.get_mut(&listener_id) {
+            listener.accept_queue.push_back(server_stream);
+        }
+        self.counters.connections_established += 1;
+        self.pump_listener(listener_id);
+        self.pump_stream(stream);
+        Ok(CompletionKind::Connect)
+    }
+
+    fn execute_shutdown(&mut self, fd: i32, how: i32) -> Result<CompletionKind, IoError> {
+        let SimFdKind::Stream { stream } = self.fd_kind(fd).map_err(io_error)? else {
+            return Err(io_error(libc::ENOTSOCK));
+        };
+        if how != libc::SHUT_RD && how != libc::SHUT_WR && how != libc::SHUT_RDWR {
+            return Err(io_error(libc::EINVAL));
+        }
+        let shut_read = how == libc::SHUT_RD || how == libc::SHUT_RDWR;
+        let shut_write = how == libc::SHUT_WR || how == libc::SHUT_RDWR;
+        let peer = match self.network.streams.get_mut(&stream) {
+            Some(state) => {
+                if shut_read {
+                    state.read_closed = true;
+                }
+                if shut_write {
+                    state.write_finished = true;
+                }
+                state.peer
+            }
+            None => return Err(io_error(libc::EBADF)),
+        };
+        if shut_write {
+            if let Some(peer_id) = peer {
+                if let Some(peer_state) = self.network.streams.get_mut(&peer_id) {
+                    peer_state.peer_fin = true;
+                }
+            }
+        }
+        self.pump_stream(stream);
+        if let Some(peer_id) = peer {
+            self.pump_stream(peer_id);
+        }
+        Ok(CompletionKind::Shutdown)
+    }
+
+    fn send_datagram_from(
+        &mut self,
+        fd: i32,
+        payload: &[u8],
+        addr: SocketAddr,
+    ) -> Result<(), IoError> {
+        let SimFdKind::Udp { socket } = self.fd_kind(fd).map_err(io_error)? else {
+            return Err(io_error(libc::ENOTSOCK));
+        };
+        let src_addr = match self.network.udp_sockets.get(&socket) {
+            Some(state) if !state.closed => state.addr,
+            _ => return Err(io_error(libc::EBADF)),
+        };
+        if self.inject_io_error() {
+            return Err(io_error(libc::EIO));
+        }
+        self.counters.udp_datagrams_sent += 1;
+        let bytes_len = payload.len() as u64;
+        let Some(dest) = self.find_udp_socket(addr) else {
+            self.counters.udp_datagrams_dropped += 1;
+            self.record(SimEvent::NetworkPacket {
+                at_us: self.now_us,
+                kind: "udp",
+                bytes: bytes_len,
+                status: 2,
+            });
+            return Ok(());
+        };
+        if self.network.partitioned {
+            self.counters.udp_datagrams_dropped += 1;
+            self.record(SimEvent::NetworkPacket {
+                at_us: self.now_us,
+                kind: "udp",
+                bytes: bytes_len,
+                status: 2,
+            });
+            return Ok(());
+        }
+        if self.decisions.chance_pct(self.faults.network.loss_pct) {
+            self.counters.udp_datagrams_dropped += 1;
+            self.record(SimEvent::NetworkPacket {
+                at_us: self.now_us,
+                kind: "udp",
+                bytes: bytes_len,
+                status: 2,
+            });
+            return Ok(());
+        }
+        let mut copies = 1u32;
+        if self.decisions.chance_pct(self.faults.network.dup_pct) {
+            copies = 2;
+            self.counters.udp_datagrams_duplicated += 1;
+        }
+        for _ in 0..copies {
+            let delay = self.draw_network_delay_us();
+            let at_us = self.now_us.saturating_add(delay);
+            let seq = self.network.next_packet_seq;
+            self.network.next_packet_seq += 1;
+            self.network.packets.push(SimPacket {
+                at_us,
+                seq,
+                kind: PacketKind::UdpDatagram {
+                    socket: dest,
+                    from: src_addr,
+                    bytes: payload.to_vec(),
+                },
+            });
+        }
+        Ok(())
+    }
+
+    fn send_tcp_bytes(&mut self, stream_id: u32, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(peer_id) = self
+            .network
+            .streams
+            .get(&stream_id)
+            .and_then(|stream| stream.peer)
+        else {
+            return;
+        };
+        let Some(peer) = self.network.streams.get_mut(&peer_id) else {
+            return;
+        };
+        peer.in_flight += bytes.len();
+        self.counters.tcp_packets_sent += 1;
+        self.schedule_tcp_data(peer_id, bytes);
+    }
+
+    fn schedule_tcp_data(&mut self, target_stream: u32, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.network.partitioned {
+            self.network
+                .partitioned_tcp
+                .entry(target_stream)
+                .or_default()
+                .push_back(bytes);
+            return;
+        }
+        let mut delay = self.draw_network_delay_us();
+        if self.decisions.chance_pct(self.faults.network.loss_pct) {
+            delay = delay.saturating_add(self.faults.network.retransmit_us);
+            self.counters.tcp_retransmits += 1;
+        }
+        let base = self.now_us.saturating_add(delay);
+        let at_us = match self.network.streams.get_mut(&target_stream) {
+            Some(stream) => {
+                let at_us = base.max(stream.next_delivery_us);
+                stream.next_delivery_us = at_us;
+                at_us
+            }
+            None => base,
+        };
+        let seq = self.network.next_packet_seq;
+        self.network.next_packet_seq += 1;
+        self.network.packets.push(SimPacket {
+            at_us,
+            seq,
+            kind: PacketKind::TcpData {
+                stream: target_stream,
+                bytes,
+            },
+        });
+    }
+
+    pub(crate) fn set_partitioned(&mut self, partitioned: bool) {
+        if self.network.partitioned == partitioned {
+            return;
+        }
+        self.network.partitioned = partitioned;
+        if partitioned {
+            return;
+        }
+        let held = std::mem::take(&mut self.network.partitioned_tcp);
+        for (stream, chunks) in held {
+            for bytes in chunks {
+                let delay = self.draw_network_delay_us();
+                let base = self.now_us.saturating_add(delay);
+                let at_us = match self.network.streams.get_mut(&stream) {
+                    Some(state) => {
+                        let at_us = base.max(state.next_delivery_us);
+                        state.next_delivery_us = at_us;
+                        at_us
+                    }
+                    None => base,
+                };
+                let seq = self.network.next_packet_seq;
+                self.network.next_packet_seq += 1;
+                self.network.packets.push(SimPacket {
+                    at_us,
+                    seq,
+                    kind: PacketKind::TcpData { stream, bytes },
+                });
+            }
+        }
+    }
+
+    fn deliver_due_packets(&mut self) {
+        loop {
+            let mut best: Option<(usize, (u64, u64))> = None;
+            for (index, packet) in self.network.packets.iter().enumerate() {
+                if packet.at_us <= self.now_us {
+                    let key = (packet.at_us, packet.seq);
+                    if best.is_none_or(|(_, current)| key < current) {
+                        best = Some((index, key));
+                    }
+                }
+            }
+            let Some((index, _)) = best else {
+                break;
+            };
+            let packet = self.network.packets.remove(index);
+            self.deliver_packet(packet);
+        }
+    }
+
+    fn deliver_packet(&mut self, packet: SimPacket) {
+        match packet.kind {
+            PacketKind::TcpData { stream, bytes } => {
+                let bytes_len = bytes.len() as u64;
+                if self.network.partitioned {
+                    self.network
+                        .partitioned_tcp
+                        .entry(stream)
+                        .or_default()
+                        .push_back(bytes);
+                    return;
+                }
+                let delivered = match self.network.streams.get_mut(&stream) {
+                    Some(state) => {
+                        state.in_flight = state.in_flight.saturating_sub(bytes.len());
+                        state.recv_buf.extend(bytes.iter().copied());
+                        true
+                    }
+                    None => false,
+                };
+                if delivered {
+                    self.counters.tcp_packets_delivered += 1;
+                    self.record(SimEvent::NetworkPacket {
+                        at_us: self.now_us,
+                        kind: "tcp",
+                        bytes: bytes_len,
+                        status: 1,
+                    });
+                    self.pump_stream(stream);
+                }
+            }
+            PacketKind::UdpDatagram {
+                socket,
+                from,
+                bytes,
+            } => {
+                let bytes_len = bytes.len() as u64;
+                if self.network.partitioned {
+                    self.counters.udp_datagrams_dropped += 1;
+                    self.record(SimEvent::NetworkPacket {
+                        at_us: self.now_us,
+                        kind: "udp",
+                        bytes: bytes_len,
+                        status: 2,
+                    });
+                    return;
+                }
+                let delivered = match self.network.udp_sockets.get_mut(&socket) {
+                    Some(state) if !state.closed => {
+                        state.recv_queue.push_back((from, bytes));
+                        true
+                    }
+                    _ => false,
+                };
+                if delivered {
+                    self.counters.udp_datagrams_delivered += 1;
+                    self.record(SimEvent::NetworkPacket {
+                        at_us: self.now_us,
+                        kind: "udp",
+                        bytes: bytes_len,
+                        status: 1,
+                    });
+                    self.pump_udp(socket);
+                } else {
+                    self.counters.udp_datagrams_dropped += 1;
+                    self.record(SimEvent::NetworkPacket {
+                        at_us: self.now_us,
+                        kind: "udp",
+                        bytes: bytes_len,
+                        status: 2,
+                    });
+                }
+            }
+        }
+    }
+
+    fn close_stream_endpoint(&mut self, stream_id: u32) {
+        let peer = match self.network.streams.get_mut(&stream_id) {
+            Some(state) => {
+                if state.closed {
+                    return;
+                }
+                state.closed = true;
+                state.read_closed = true;
+                state.write_finished = true;
+                state.peer
+            }
+            None => return,
+        };
+        if let Some(peer_id) = peer {
+            if let Some(peer_state) = self.network.streams.get_mut(&peer_id) {
+                peer_state.peer_fin = true;
+            }
+        }
+        self.pump_stream(stream_id);
+        if let Some(peer_id) = peer {
+            self.pump_stream(peer_id);
+        }
+    }
+
+    fn close_listener(&mut self, listener_id: u32) {
+        let queued: Vec<u32> = match self.network.listeners.get_mut(&listener_id) {
+            Some(listener) => {
+                if listener.closed {
+                    return;
+                }
+                listener.closed = true;
+                listener.accept_queue.drain(..).collect()
+            }
+            None => return,
+        };
+        for stream in queued {
+            self.close_stream_endpoint(stream);
+        }
+        self.pump_listener(listener_id);
+    }
+
+    fn close_udp_socket(&mut self, socket_id: u32) {
+        let Some(socket) = self.network.udp_sockets.get_mut(&socket_id) else {
+            return;
+        };
+        if socket.closed {
+            return;
+        }
+        socket.closed = true;
+        socket.recv_queue.clear();
+        self.pump_udp(socket_id);
+    }
+
+    fn next_listener_action(&self, listener_id: u32) -> Option<(u64, IoAction)> {
+        let listener = self.network.listeners.get(&listener_id)?;
+        let queued = listener.accept_queue.front().copied();
+        for &token_id in &listener.waiters {
+            let Some(entry) = self.ops.get(&token_id) else {
+                continue;
+            };
+            let KernOp::Accept { fd } = &entry.op else {
+                continue;
+            };
+            let fd = *fd;
+            let Some(sim_fd) = self.fds.get(&fd).copied() else {
+                return Some((token_id, IoAction::Err(libc::EBADF)));
+            };
+            if !sim_fd.open {
+                return Some((token_id, IoAction::Err(libc::EBADF)));
+            }
+            if let Some(stream) = queued {
+                return Some((token_id, IoAction::Accept { stream }));
+            }
+            if listener.closed {
+                return Some((token_id, IoAction::Err(libc::EBADF)));
+            }
+        }
+        None
+    }
+
+    fn pump_listener(&mut self, listener_id: u32) {
+        while let Some((token_id, action)) = self.next_listener_action(listener_id) {
+            if let Some(listener) = self.network.listeners.get_mut(&listener_id) {
+                listener.waiters.retain(|&token| token != token_id);
+            }
+            let Some(mut entry) = self.ops.remove(&token_id) else {
+                continue;
+            };
+            let op = std::mem::replace(&mut entry.op, KernOp::Nop);
+            let (result, stored) = self.apply_listener_action(listener_id, op, action);
+            entry.op = stored;
+            self.schedule_completion(entry, result);
+        }
+    }
+
+    fn apply_listener_action(
+        &mut self,
+        listener_id: u32,
+        op: KernOp,
+        action: IoAction,
+    ) -> (Result<CompletionKind, IoError>, KernOp) {
+        match action {
+            IoAction::Err(errno) => (Err(io_error(errno)), op),
+            IoAction::Accept { stream } => {
+                if let Some(listener) = self.network.listeners.get_mut(&listener_id) {
+                    if listener.accept_queue.front() == Some(&stream) {
+                        listener.accept_queue.pop_front();
+                    } else {
+                        listener.accept_queue.retain(|&queued| queued != stream);
+                    }
+                }
+                let peer_addr = self
+                    .network
+                    .streams
+                    .get(&stream)
+                    .map(|state| state.peer_addr);
+                match self.alloc_placeholder_fd(SimFdKind::Stream { stream }) {
+                    Ok((owned, _)) => match peer_addr {
+                        Some(addr) => (
+                            Ok(CompletionKind::Accept {
+                                fd: owned,
+                                addr: Some(addr),
+                            }),
+                            op,
+                        ),
+                        None => {
+                            drop(owned);
+                            (Err(io_error(libc::EBADF)), op)
+                        }
+                    },
+                    Err(err) => (Err(err), op),
+                }
+            }
+            _ => (Err(io_error(libc::EOPNOTSUPP)), op),
+        }
+    }
+
+    fn next_stream_action(&self, stream_id: u32) -> Option<(u64, IoAction)> {
+        let stream = self.network.streams.get(&stream_id)?;
+        for &token_id in &stream.waiters {
+            let Some(entry) = self.ops.get(&token_id) else {
+                continue;
+            };
+            let Some(fd) = entry.op.data_fd() else {
+                continue;
+            };
+            let Some(sim_fd) = self.fds.get(&fd).copied() else {
+                return Some((token_id, IoAction::Err(libc::EBADF)));
+            };
+            if !sim_fd.open {
+                return Some((token_id, IoAction::Err(libc::EBADF)));
+            }
+            if !matches!(sim_fd.kind, SimFdKind::Stream { stream: owner } if owner == stream_id) {
+                continue;
+            }
+            match &entry.op {
+                KernOp::ReadRent { .. }
+                | KernOp::ReadFile { .. }
+                | KernOp::Read { .. }
+                | KernOp::ReadVectored { .. } => {
+                    if !stream.connected {
+                        return Some((token_id, IoAction::Err(libc::ENOTCONN)));
+                    }
+                    if !stream.recv_buf.is_empty() {
+                        return Some((
+                            token_id,
+                            IoAction::Read {
+                                available: stream.recv_buf.len(),
+                                cap: stream_read_cap(&entry.op),
+                            },
+                        ));
+                    }
+                    let eof = stream.read_closed || (stream.peer_fin && stream.in_flight == 0);
+                    if eof {
+                        return Some((token_id, IoAction::ReadEof));
+                    }
+                }
+                KernOp::WriteRent { .. }
+                | KernOp::WriteFile { .. }
+                | KernOp::WriteStatic { .. }
+                | KernOp::WriteVectored { .. }
+                | KernOp::SendZc { .. }
+                | KernOp::SendMsgZc { .. } => {
+                    if !stream.connected {
+                        return Some((token_id, IoAction::Err(libc::ENOTCONN)));
+                    }
+                    if stream.write_finished || stream.closed {
+                        return Some((token_id, IoAction::Err(libc::EPIPE)));
+                    }
+                    let Some(peer_id) = stream.peer else {
+                        return Some((token_id, IoAction::Err(libc::ENOTCONN)));
+                    };
+                    let Some(peer) = self.network.streams.get(&peer_id) else {
+                        return Some((token_id, IoAction::Err(libc::EPIPE)));
+                    };
+                    if peer.read_closed || peer.closed {
+                        return Some((token_id, IoAction::Err(libc::EPIPE)));
+                    }
+                    let pending = peer.recv_buf.len() + peer.in_flight;
+                    let space = SIM_TCP_BUFFER_SIZE.saturating_sub(pending);
+                    if space > 0 {
+                        return Some((token_id, IoAction::Write { space }));
+                    }
+                }
+                KernOp::PollAdd { events, .. } => {
+                    let readable = stream.connected
+                        && (!stream.recv_buf.is_empty()
+                            || stream.read_closed
+                            || (stream.peer_fin && stream.in_flight == 0));
+                    let writable = stream.connected
+                        && match stream.peer.and_then(|peer| self.network.streams.get(&peer)) {
+                            Some(peer) => {
+                                stream.write_finished
+                                    || peer.read_closed
+                                    || peer.closed
+                                    || SIM_TCP_BUFFER_SIZE
+                                        .saturating_sub(peer.recv_buf.len() + peer.in_flight)
+                                        > 0
+                            }
+                            None => stream.write_finished,
+                        };
+                    let mut ready = 0u32;
+                    if readable {
+                        ready |= libc::POLLIN as u32;
+                    }
+                    if writable {
+                        ready |= libc::POLLOUT as u32;
+                    }
+                    let hit = ready & *events;
+                    if hit != 0 {
+                        return Some((token_id, IoAction::Poll { events: hit }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn pump_stream(&mut self, stream_id: u32) {
+        while let Some((token_id, action)) = self.next_stream_action(stream_id) {
+            if let Some(stream) = self.network.streams.get_mut(&stream_id) {
+                stream.waiters.retain(|&token| token != token_id);
+            }
+            let Some(mut entry) = self.ops.remove(&token_id) else {
+                continue;
+            };
+            let op = std::mem::replace(&mut entry.op, KernOp::Nop);
+            let (result, stored) = self.apply_stream_action(stream_id, op, action);
+            entry.op = stored;
+            self.schedule_completion(entry, result);
+        }
+    }
+
+    fn plan_stream_write(&mut self, total: usize, space: usize) -> Result<usize, IoError> {
+        if self.inject_io_error() {
+            return Err(io_error(libc::EIO));
+        }
+        let full = total.min(space);
+        Ok(self.shape_transfer(full))
+    }
+
+    fn read_stream_bytes(
+        &mut self,
+        stream_id: u32,
+        cap: usize,
+        available: usize,
+    ) -> Result<Vec<u8>, IoError> {
+        if self.inject_io_error() {
+            return Err(io_error(libc::EIO));
+        }
+        let full = cap.min(available);
+        let want = self.shape_transfer(full);
+        let bytes: Vec<u8> = match self.network.streams.get_mut(&stream_id) {
+            Some(stream) => stream.recv_buf.drain(..want).collect(),
+            None => return Err(io_error(libc::EBADF)),
+        };
+        let peer = self
+            .network
+            .streams
+            .get(&stream_id)
+            .and_then(|stream| stream.peer);
+        if let Some(peer_id) = peer {
+            self.pump_stream(peer_id);
+        }
+        Ok(bytes)
+    }
+
+    fn apply_stream_action(
+        &mut self,
+        stream_id: u32,
+        op: KernOp,
+        action: IoAction,
+    ) -> (Result<CompletionKind, IoError>, KernOp) {
+        match action {
+            IoAction::Err(errno) => (Err(io_error(errno)), op),
+            IoAction::ReadEof => match op {
+                KernOp::ReadRent { fd, buffer } => {
+                    let outcome = fill_read_buffer(buffer, &[])
+                        .map(|buffer| CompletionKind::ReadRent { buffer });
+                    (
+                        outcome,
+                        KernOp::ReadRent {
+                            fd,
+                            buffer: Buffer::empty(),
+                        },
+                    )
+                }
+                KernOp::ReadFile { fd, offset, buffer } => {
+                    let outcome =
+                        fill_read_buffer(buffer, &[]).map(|data| CompletionKind::ReadFile {
+                            bytes_read: 0,
+                            data,
+                        });
+                    (
+                        outcome,
+                        KernOp::ReadFile {
+                            fd,
+                            offset,
+                            buffer: Buffer::empty(),
+                        },
+                    )
+                }
+                KernOp::Read { fd, offset, len } => (
+                    Ok(CompletionKind::Read {
+                        bytes_read: 0,
+                        data: Buffer::empty(),
+                    }),
+                    KernOp::Read { fd, offset, len },
+                ),
+                KernOp::ReadVectored { fd, buffers } => {
+                    let mut filled: smallvec::SmallVec<[Buffer; 4]> = smallvec::SmallVec::new();
+                    let mut error = None;
+                    for buffer in buffers {
+                        match fill_read_buffer(buffer, &[]) {
+                            Ok(buffer) => filled.push(buffer),
+                            Err(err) => {
+                                error = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    let outcome = match error {
+                        Some(err) => Err(err),
+                        None => Ok(CompletionKind::ReadVectored {
+                            bytes_read: 0,
+                            buffers: filled,
+                        }),
+                    };
+                    (
+                        outcome,
+                        KernOp::ReadVectored {
+                            fd,
+                            buffers: Vec::new(),
+                        },
+                    )
+                }
+                other => (Err(io_error(libc::EOPNOTSUPP)), other),
+            },
+            IoAction::Read { available, cap } => match op {
+                KernOp::ReadRent { fd, buffer } => {
+                    let outcome = match self.read_stream_bytes(stream_id, cap, available) {
+                        Ok(bytes) => fill_read_buffer(buffer, &bytes)
+                            .map(|buffer| CompletionKind::ReadRent { buffer }),
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::ReadRent {
+                            fd,
+                            buffer: Buffer::empty(),
+                        },
+                    )
+                }
+                KernOp::ReadFile { fd, offset, buffer } => {
+                    let outcome = match self.read_stream_bytes(stream_id, cap, available) {
+                        Ok(bytes) => {
+                            let bytes_read = bytes.len();
+                            fill_read_buffer(buffer, &bytes)
+                                .map(|data| CompletionKind::ReadFile { bytes_read, data })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::ReadFile {
+                            fd,
+                            offset,
+                            buffer: Buffer::empty(),
+                        },
+                    )
+                }
+                KernOp::Read { fd, offset, len } => {
+                    let outcome = match self.read_stream_bytes(stream_id, cap, available) {
+                        Ok(bytes) => {
+                            let bytes_read = bytes.len();
+                            Ok(CompletionKind::Read {
+                                bytes_read,
+                                data: Buffer::from_slice(&bytes),
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (outcome, KernOp::Read { fd, offset, len })
+                }
+                KernOp::ReadVectored { fd, buffers } => {
+                    let outcome = match self.read_stream_bytes(stream_id, cap, available) {
+                        Ok(bytes) => {
+                            let mut offset = 0usize;
+                            let mut filled: smallvec::SmallVec<[Buffer; 4]> =
+                                smallvec::SmallVec::new();
+                            let mut error = None;
+                            for buffer in buffers {
+                                let take =
+                                    buffer.read_window().min(bytes.len().saturating_sub(offset));
+                                match fill_read_buffer(buffer, &bytes[offset..offset + take]) {
+                                    Ok(buffer) => {
+                                        offset += take;
+                                        filled.push(buffer);
+                                    }
+                                    Err(err) => {
+                                        error = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            match error {
+                                Some(err) => Err(err),
+                                None => Ok(CompletionKind::ReadVectored {
+                                    bytes_read: offset,
+                                    buffers: filled,
+                                }),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::ReadVectored {
+                            fd,
+                            buffers: Vec::new(),
+                        },
+                    )
+                }
+                other => (Err(io_error(libc::EOPNOTSUPP)), other),
+            },
+            IoAction::Write { space } => match op {
+                KernOp::WriteRent { fd, data } => {
+                    let outcome = match self.plan_stream_write(data.len(), space) {
+                        Ok(want) => {
+                            let payload = data.as_ref()[..want].to_vec();
+                            self.send_tcp_bytes(stream_id, payload);
+                            Ok(CompletionKind::WriteRent {
+                                bytes_written: want,
+                                data,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::WriteRent {
+                            fd,
+                            data: Buffer::empty(),
+                        },
+                    )
+                }
+                KernOp::WriteFile { fd, offset, data } => {
+                    let outcome = match self.plan_stream_write(data.len(), space) {
+                        Ok(want) => {
+                            let payload = data.as_ref()[..want].to_vec();
+                            self.send_tcp_bytes(stream_id, payload);
+                            Ok(CompletionKind::WriteFile {
+                                bytes_written: want,
+                                data,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::WriteFile {
+                            fd,
+                            offset,
+                            data: Buffer::empty(),
+                        },
+                    )
+                }
+                KernOp::WriteStatic { fd, data } => {
+                    let outcome = match self.plan_stream_write(data.len(), space) {
+                        Ok(want) => {
+                            let payload = data[..want].to_vec();
+                            self.send_tcp_bytes(stream_id, payload);
+                            Ok(CompletionKind::Write {
+                                bytes_written: want,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (outcome, KernOp::WriteStatic { fd, data })
+                }
+                KernOp::WriteVectored { fd, offset, shards } => {
+                    let total: usize = shards.iter().map(Buffer::len).sum();
+                    let outcome = match self.plan_stream_write(total, space) {
+                        Ok(want) => {
+                            let mut payload = Vec::with_capacity(want);
+                            for shard in &shards {
+                                if payload.len() >= want {
+                                    break;
+                                }
+                                let take = (want - payload.len()).min(shard.len());
+                                payload.extend_from_slice(&shard.as_ref()[..take]);
+                            }
+                            self.send_tcp_bytes(stream_id, payload);
+                            Ok(CompletionKind::WriteVectored {
+                                bytes_written: want,
+                                shards: shards.into_iter().collect(),
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::WriteVectored {
+                            fd,
+                            offset,
+                            shards: Vec::new(),
+                        },
+                    )
+                }
+                KernOp::SendZc { fd, data } => {
+                    let outcome = match self.plan_stream_write(data.len(), space) {
+                        Ok(want) => {
+                            let payload = data.as_ref()[..want].to_vec();
+                            self.send_tcp_bytes(stream_id, payload);
+                            Ok(CompletionKind::SendZc {
+                                bytes_written: want,
+                                data,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::SendZc {
+                            fd,
+                            data: Buffer::empty(),
+                        },
+                    )
+                }
+                KernOp::SendMsgZc { fd, data, addr } => {
+                    let outcome = match self.plan_stream_write(data.len(), space) {
+                        Ok(want) => {
+                            let payload = data.as_ref()[..want].to_vec();
+                            self.send_tcp_bytes(stream_id, payload);
+                            Ok(CompletionKind::SendMsgZc {
+                                bytes_written: want,
+                                data,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::SendMsgZc {
+                            fd,
+                            data: Buffer::empty(),
+                            addr,
+                        },
+                    )
+                }
+                other => (Err(io_error(libc::EOPNOTSUPP)), other),
+            },
+            IoAction::WriteEpipe => (Err(io_error(libc::EPIPE)), op),
+            IoAction::Poll { events } => (Ok(CompletionKind::PollAdd { events }), op),
+            IoAction::Accept { .. } | IoAction::Datagram => (Err(io_error(libc::EOPNOTSUPP)), op),
+        }
+    }
+
+    fn next_udp_action(&self, socket_id: u32) -> Option<(u64, IoAction)> {
+        let socket = self.network.udp_sockets.get(&socket_id)?;
+        for &token_id in &socket.waiters {
+            let Some(entry) = self.ops.get(&token_id) else {
+                continue;
+            };
+            let Some(fd) = entry.op.data_fd() else {
+                continue;
+            };
+            let Some(sim_fd) = self.fds.get(&fd).copied() else {
+                return Some((token_id, IoAction::Err(libc::EBADF)));
+            };
+            if !sim_fd.open {
+                return Some((token_id, IoAction::Err(libc::EBADF)));
+            }
+            if !matches!(sim_fd.kind, SimFdKind::Udp { socket: owner } if owner == socket_id) {
+                continue;
+            }
+            match &entry.op {
+                KernOp::UdpRecv { .. } | KernOp::UdpRecvVectored { .. } => {
+                    if !socket.recv_queue.is_empty() {
+                        return Some((token_id, IoAction::Datagram));
+                    }
+                    if socket.closed {
+                        return Some((token_id, IoAction::Err(libc::EBADF)));
+                    }
+                }
+                KernOp::PollAdd { events, .. } => {
+                    let mut ready = libc::POLLOUT as u32;
+                    if !socket.recv_queue.is_empty() {
+                        ready |= libc::POLLIN as u32;
+                    }
+                    let hit = ready & *events;
+                    if hit != 0 {
+                        return Some((token_id, IoAction::Poll { events: hit }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn pump_udp(&mut self, socket_id: u32) {
+        while let Some((token_id, action)) = self.next_udp_action(socket_id) {
+            if let Some(socket) = self.network.udp_sockets.get_mut(&socket_id) {
+                socket.waiters.retain(|&token| token != token_id);
+            }
+            let Some(mut entry) = self.ops.remove(&token_id) else {
+                continue;
+            };
+            let op = std::mem::replace(&mut entry.op, KernOp::Nop);
+            let (result, stored) = self.apply_udp_action(socket_id, op, action);
+            entry.op = stored;
+            self.schedule_completion(entry, result);
+        }
+    }
+
+    fn apply_udp_action(
+        &mut self,
+        socket_id: u32,
+        op: KernOp,
+        action: IoAction,
+    ) -> (Result<CompletionKind, IoError>, KernOp) {
+        match action {
+            IoAction::Err(errno) => (Err(io_error(errno)), op),
+            IoAction::Poll { events } => (Ok(CompletionKind::PollAdd { events }), op),
+            IoAction::Datagram => match op {
+                KernOp::UdpRecv { fd, buffer } => {
+                    let outcome = match self.pop_datagram(socket_id) {
+                        Ok((from, bytes)) => {
+                            let take = bytes.len().min(buffer.read_window());
+                            fill_read_buffer(buffer, &bytes[..take]).map(|buffer| {
+                                CompletionKind::UdpRecv {
+                                    bytes_read: take,
+                                    buffer,
+                                    addr: from,
+                                }
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::UdpRecv {
+                            fd,
+                            buffer: Buffer::empty(),
+                        },
+                    )
+                }
+                KernOp::UdpRecvVectored { fd, iovecs } => {
+                    let outcome = match self.pop_datagram(socket_id) {
+                        Ok((from, bytes)) => {
+                            let mut offset = 0usize;
+                            let mut filled: smallvec::SmallVec<[Buffer; 4]> =
+                                smallvec::SmallVec::new();
+                            let mut error = None;
+                            for buffer in iovecs {
+                                let take =
+                                    buffer.read_window().min(bytes.len().saturating_sub(offset));
+                                match fill_read_buffer(buffer, &bytes[offset..offset + take]) {
+                                    Ok(buffer) => {
+                                        offset += take;
+                                        filled.push(buffer);
+                                    }
+                                    Err(err) => {
+                                        error = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            match error {
+                                Some(err) => Err(err),
+                                None => Ok(CompletionKind::UdpRecvVectored {
+                                    bytes_read: offset,
+                                    addr: from,
+                                    iovecs: filled,
+                                }),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (
+                        outcome,
+                        KernOp::UdpRecvVectored {
+                            fd,
+                            iovecs: Vec::new(),
+                        },
+                    )
+                }
+                other => (Err(io_error(libc::EOPNOTSUPP)), other),
+            },
+            _ => (Err(io_error(libc::EOPNOTSUPP)), op),
+        }
+    }
+
+    fn pop_datagram(&mut self, socket_id: u32) -> Result<(SocketAddr, Vec<u8>), IoError> {
+        if self.inject_io_error() {
+            return Err(io_error(libc::EIO));
+        }
+        match self.network.udp_sockets.get_mut(&socket_id) {
+            Some(socket) => socket
+                .recv_queue
+                .pop_front()
+                .ok_or_else(|| io_error(libc::EBADF)),
+            None => Err(io_error(libc::EBADF)),
+        }
+    }
+
+    pub(crate) fn net_bind_listener(
+        &mut self,
+        addr: SocketAddr,
+        backlog: i32,
+        reuse_port: bool,
+    ) -> Result<(OwnedFd, SocketAddr), IoError> {
+        let (listener, bound) = self.bind_listener(addr, backlog, reuse_port)?;
+        match self.alloc_placeholder_fd(SimFdKind::Listener { listener }) {
+            Ok((owned, _)) => Ok((owned, bound)),
+            Err(err) => {
+                self.network.listeners.remove(&listener);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn net_bind_udp(
+        &mut self,
+        addr: SocketAddr,
+        reuse_port: bool,
+    ) -> Result<(OwnedFd, SocketAddr), IoError> {
+        let (socket, bound) = self.bind_udp_raw(addr, reuse_port)?;
+        match self.alloc_placeholder_fd(SimFdKind::Udp { socket }) {
+            Ok((owned, _)) => Ok((owned, bound)),
+            Err(err) => {
+                self.network.udp_sockets.remove(&socket);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn net_connect_socket(&mut self) -> Result<OwnedFd, IoError> {
+        let stream = self.network.next_stream;
+        self.network.next_stream += 1;
+        let any = SocketAddr::from(([0, 0, 0, 0], 0));
+        self.network.streams.insert(
+            stream,
+            SimStream {
+                local_addr: any,
+                peer_addr: any,
+                peer: None,
+                connected: false,
+                recv_buf: VecDeque::new(),
+                in_flight: 0,
+                peer_fin: false,
+                write_finished: false,
+                read_closed: false,
+                closed: false,
+                waiters: Vec::new(),
+                next_delivery_us: 0,
+            },
+        );
+        match self.alloc_placeholder_fd(SimFdKind::Stream { stream }) {
+            Ok((owned, _)) => Ok(owned),
+            Err(err) => {
+                self.network.streams.remove(&stream);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn net_local_addr(&self, fd: i32) -> Result<SocketAddr, IoError> {
+        let sim_fd = self.fds.get(&fd).ok_or_else(|| io_error(libc::EBADF))?;
+        if !sim_fd.open {
+            return Err(io_error(libc::EBADF));
+        }
+        match sim_fd.kind {
+            SimFdKind::Listener { listener } => self
+                .network
+                .listeners
+                .get(&listener)
+                .map(|state| state.addr)
+                .ok_or_else(|| io_error(libc::EBADF)),
+            SimFdKind::Stream { stream } => self
+                .network
+                .streams
+                .get(&stream)
+                .map(|state| state.local_addr)
+                .ok_or_else(|| io_error(libc::EBADF)),
+            SimFdKind::Udp { socket } => self
+                .network
+                .udp_sockets
+                .get(&socket)
+                .map(|state| state.addr)
+                .ok_or_else(|| io_error(libc::EBADF)),
+            _ => Err(io_error(libc::ENOTSOCK)),
+        }
+    }
+
+    pub(crate) fn net_release_fd(&mut self, fd: i32) {
+        self.close_fd(fd);
+    }
+
     fn drain_ready(&mut self, limit: usize) -> Vec<(IoToken, Result<CompletionKind, IoError>)> {
+        self.deliver_due_packets();
         let mut due: Vec<(u64, u64, u64)> = self
             .ops
             .iter()
@@ -2035,6 +3909,15 @@ impl SimKernel {
         for pipe in self.pipes.values_mut() {
             pipe.waiters.retain(|&token| token != id);
         }
+        for stream in self.network.streams.values_mut() {
+            stream.waiters.retain(|&token| token != id);
+        }
+        for listener in self.network.listeners.values_mut() {
+            listener.waiters.retain(|&token| token != id);
+        }
+        for socket in self.network.udp_sockets.values_mut() {
+            socket.waiters.retain(|&token| token != id);
+        }
     }
 
     fn expire_timeouts(&mut self) {
@@ -2069,6 +3952,7 @@ impl SimKernel {
             self.now_us = target;
         }
         self.expire_timeouts();
+        self.deliver_due_packets();
         let ready = self.ready_count();
         self.record(SimEvent::Parked {
             at_us: self.now_us,
@@ -2116,6 +4000,15 @@ impl SimKernel {
             CompletionKind::OpenAt2 { fd } => self.trace_fd(fd.as_raw_fd()),
             CompletionKind::FixedFdInstall { fd } => self.trace_fd(fd.as_raw_fd()),
             CompletionKind::Pipe { read, .. } => self.trace_fd(read.as_raw_fd()),
+            CompletionKind::Accept { fd, .. } => self.trace_fd(fd.as_raw_fd()),
+            CompletionKind::SocketBindListener { fd } => self.trace_fd(fd.as_raw_fd()),
+            CompletionKind::ReadVectored { bytes_read, .. } => *bytes_read as u64,
+            CompletionKind::SendZc { bytes_written, .. }
+            | CompletionKind::SendMsgZc { bytes_written, .. } => *bytes_written as u64,
+            CompletionKind::UdpRecv { bytes_read, .. }
+            | CompletionKind::UdpRecvVectored { bytes_read, .. } => *bytes_read as u64,
+            CompletionKind::UdpSend { bytes_written, .. }
+            | CompletionKind::UdpSendVectored { bytes_written } => *bytes_written as u64,
             CompletionKind::GetXattr { value } | CompletionKind::ListXattr { value } => {
                 value.len() as u64
             }
@@ -2168,7 +4061,102 @@ impl SimKernel {
             }
         }
         self.fs.check_invariants()?;
+        for (stream_id, stream) in &self.network.streams {
+            if stream.recv_buf.len() > SIM_TCP_BUFFER_SIZE {
+                return Err("stream_buffer_overflow");
+            }
+            if stream.connected && stream.peer.is_none() {
+                return Err("stream_peer_missing");
+            }
+            if let Some(peer_id) = stream.peer {
+                match self.network.streams.get(&peer_id) {
+                    Some(peer) if peer.peer == Some(*stream_id) => {}
+                    _ => return Err("stream_peer_asymmetry"),
+                }
+            }
+            let scheduled: usize = self
+                .network
+                .packets
+                .iter()
+                .filter_map(|packet| match &packet.kind {
+                    PacketKind::TcpData {
+                        stream: target,
+                        bytes,
+                    } if target == stream_id => Some(bytes.len()),
+                    _ => None,
+                })
+                .sum();
+            let held: usize = self
+                .network
+                .partitioned_tcp
+                .get(stream_id)
+                .map(|chunks| chunks.iter().map(Vec::len).sum())
+                .unwrap_or(0);
+            if scheduled + held != stream.in_flight {
+                return Err("stream_inflight_mismatch");
+            }
+        }
+        for listener in self.network.listeners.values() {
+            for stream_id in &listener.accept_queue {
+                if !self.network.streams.contains_key(stream_id) {
+                    return Err("listener_queue_dangling");
+                }
+            }
+        }
+        for packet in &self.network.packets {
+            match &packet.kind {
+                PacketKind::TcpData { stream, .. } => {
+                    if !self.network.streams.contains_key(stream) {
+                        return Err("packet_stream_dangling");
+                    }
+                }
+                PacketKind::UdpDatagram { socket, .. } => {
+                    if !self.network.udp_sockets.contains_key(socket) {
+                        return Err("packet_socket_dangling");
+                    }
+                }
+            }
+        }
+        for sim_fd in self.fds.values() {
+            match sim_fd.kind {
+                SimFdKind::Listener { listener } => {
+                    if !self.network.listeners.contains_key(&listener) {
+                        return Err("fd_listener_dangling");
+                    }
+                }
+                SimFdKind::Stream { stream } => {
+                    if !self.network.streams.contains_key(&stream) {
+                        return Err("fd_stream_dangling");
+                    }
+                }
+                SimFdKind::Udp { socket } => {
+                    if !self.network.udp_sockets.contains_key(&socket) {
+                        return Err("fd_udp_dangling");
+                    }
+                }
+                SimFdKind::File { .. } | SimFdKind::Pipe { .. } => {}
+            }
+        }
         Ok(())
+    }
+}
+
+fn ip_overlaps(a: IpAddr, b: IpAddr) -> bool {
+    if a == b {
+        return true;
+    }
+    let same_family = a.is_ipv4() == b.is_ipv4();
+    same_family && (a.is_unspecified() || b.is_unspecified())
+}
+
+fn stream_read_cap(op: &KernOp) -> usize {
+    match op {
+        KernOp::ReadRent { buffer, .. } | KernOp::ReadFile { buffer, .. } => buffer.read_window(),
+        KernOp::Read { len, .. } => *len,
+        KernOp::ReadVectored { buffers, .. } => {
+            buffers.iter().map(|buffer| buffer.read_window()).sum()
+        }
+        _ => 0,
     }
 }
 

@@ -4,12 +4,13 @@
 //! (`CpuCore::run_one_turn`: task arena, ready/owner queues, waker delivery,
 //! `IoFuture`/`ReadinessArm` slot protocol, timer wheel, `ResourceLedger`)
 //! against a simulated kernel ([`SimIoProvider`] + [`SimDriver`]) on a virtual
-//! timeline. The simulated kernel models a persistent in-memory filesystem,
-//! pipes, synthetic streams, timers and both cancellation protocols; no real
-//! kernel I/O, sockets, filesystem writes, threads or wall-clock reads happen
-//! in a run (an `OwnedFd`-returning completion carries an OS `/dev/null`
-//! placeholder descriptor purely as a token because the production API hands
-//! back `OwnedFd`; the simulated disk itself never touches the host):
+//! timeline. The simulated kernel models a persistent in-memory filesystem, a
+//! TCP/UDP network world, pipes, synthetic streams, timers and both
+//! cancellation protocols; no real kernel I/O, sockets, filesystem writes,
+//! threads or wall-clock reads happen in a run (an `OwnedFd`-returning
+//! completion carries an OS `/dev/null` placeholder descriptor purely as a
+//! token because the production API hands back `OwnedFd`; the simulated disk
+//! and network never touch the host):
 //!
 //! * **Virtual time.** The kernel owns a microsecond clock; the production
 //!   timer path reads it through `crate::clock::now()`, installed per turn with
@@ -65,6 +66,12 @@
 //! | `AsyncFile::pipe` works over a simulated pipe | `Op::Pipe` creates a bounded simulated pipe with placeholder fds | none | `simulated_async_file_pipe_round_trips` |
 //! | a simulated task panic fails the run | `CpuCore` panic-isolation hook records [`SimFailure::TaskPanic`] | none | `task_panic_is_reported_as_failure` |
 //! | filesystem runs replay deterministically | every fs op draw is journaled; canonical fd ids keep the digest host-independent | none | `simulated_filesystem_run_is_seed_deterministic_and_replayable` |
+//! | production TCP listener/stream APIs run on the simulated network | listener/connection endpoints over synthetic descriptors; `AsyncTcpListener`/`AsyncTcpStream` skip their host fast paths under simulation | none | `production_tcp_echo_round_trips_on_simulated_network`, `simulated_tcp_half_close_and_peer_eof` |
+//! | UDP datagrams preserve boundaries and sender addresses | per-socket datagram queues with deterministic ephemeral ports; `AsyncUdpSocket` sends to bound receivers only | none | `production_udp_round_trips_on_simulated_network` |
+//! | packet faults are legal, deterministic and replayable | latency/loss/dup/jitter via the decision journal; TCP data stays ordered, UDP may reorder; partitions hold TCP and drop UDP | virtual time | `simulated_network_faults_drop_duplicate_and_delay_packets`, `simulated_network_partition_holds_tcp_and_loses_udp` |
+//! | network runs replay deterministically | every network fault draw is journaled; canonical fd ids keep the digest host-independent | none | `simulated_network_run_is_seed_deterministic_and_replayable` |
+//! | socket bind/connect errors follow socket semantics | `EADDRINUSE` without shared `reuse_port`, `ECONNREFUSED` without a listener or with a full backlog, `ENETUNREACH` under partition, `EISCONN` on re-connect | none | `simulated_tcp_reports_refused_partition_and_bind_conflicts`, `simulated_tcp_bind_async_and_reuse_port_async_serve` |
+//! | vectored and zero-copy ops move exact payloads | `ReadVectored`/`SendZc`/`SendMsgZc`/`UdpSendVectored`/`UdpRecvVectored` share the stream/datagram transfer paths | none | `simulated_network_vectored_and_zerocopy_ops_round_trip` |
 //!
 //! # Example
 //!
@@ -87,10 +94,13 @@ mod rng;
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::os::unix::io::RawFd;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-pub use kernel::{IoProtocol, SimCounters, SimFaults};
+pub use kernel::{IoProtocol, SimCounters, SimFaults, SimNetworkFaults};
 use kernel::{SimDriver, SimIoProvider};
 
 use crate::clock::VirtualClockGuard;
@@ -134,6 +144,70 @@ impl Drop for ActiveSimGuard {
     fn drop(&mut self) {
         ACTIVE_SIM.with(|slot| *slot.borrow_mut() = self.0.take());
     }
+}
+
+/// Whether a simulated world is active on this thread.
+///
+/// Production APIs use this seam (through `crate::sim` only) to skip host
+/// syscalls when their descriptors belong to the simulated kernel: the
+/// socket wrappers in `net.rs` and the simulated clock. It is a thread-local
+/// read and false outside a [`Simulator`]'s lifetime.
+pub(crate) fn is_active() -> bool {
+    ACTIVE_SIM.with(|slot| slot.borrow().is_some())
+}
+
+fn active_shared() -> Option<Rc<SimShared>> {
+    ACTIVE_SIM.with(|slot| slot.borrow().clone())
+}
+
+fn bridge_io<R>(
+    f: impl FnOnce(&mut kernel::SimKernel) -> Result<R, crate::io::IoError>,
+) -> std::io::Result<R> {
+    let shared = active_shared()
+        .ok_or_else(|| std::io::Error::other("simulator is not active on this thread"))?;
+    let mut kernel = shared.kernel.borrow_mut();
+    f(&mut kernel).map_err(std::io::Error::from)
+}
+
+/// Synchronously binds a simulated TCP listener and returns its placeholder
+/// descriptor (production `AsyncTcpListener::bind` path).
+pub(crate) fn net_bind_listener(
+    addr: SocketAddr,
+    backlog: i32,
+    reuse_port: bool,
+) -> std::io::Result<OwnedFd> {
+    bridge_io(|kernel| {
+        kernel
+            .net_bind_listener(addr, backlog, reuse_port)
+            .map(|(fd, _)| fd)
+    })
+}
+
+/// Synchronously binds a simulated UDP socket and returns its placeholder
+/// descriptor (production `AsyncUdpSocket::bind` path).
+pub(crate) fn net_bind_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<OwnedFd> {
+    bridge_io(|kernel| kernel.net_bind_udp(addr, reuse_port).map(|(fd, _)| fd))
+}
+
+/// Creates an unconnected simulated TCP endpoint descriptor for
+/// `AsyncTcpStream::connect`; the following `Op::Connect` links it.
+pub(crate) fn net_connect_socket() -> std::io::Result<OwnedFd> {
+    bridge_io(|kernel| kernel.net_connect_socket())
+}
+
+/// Queries the bound local address of a simulated listener/stream/UDP socket.
+pub(crate) fn net_local_addr(fd: RawFd) -> std::io::Result<SocketAddr> {
+    bridge_io(|kernel| kernel.net_local_addr(fd))
+}
+
+/// Releases a simulated network endpoint when production drops its wrapper
+/// (the placeholder descriptor carries no kernel close of its own).
+pub(crate) fn net_release_fd(fd: RawFd) {
+    let Some(shared) = active_shared() else {
+        return;
+    };
+    let mut kernel = shared.kernel.borrow_mut();
+    kernel.net_release_fd(fd);
 }
 
 /// Configuration for one simulated run.
@@ -324,6 +398,15 @@ impl SimContext {
         self.shared.kernel.borrow_mut().open_pipe(capacity)
     }
 
+    /// Cuts or heals the simulated network partition.
+    ///
+    /// While partitioned, TCP data accepted by a write is held and delivered
+    /// in order once healed; UDP datagrams are dropped; new connects fail
+    /// with `ENETUNREACH`.
+    pub fn set_partitioned(&self, partitioned: bool) {
+        self.shared.kernel.borrow_mut().set_partitioned(partitioned);
+    }
+
     /// Records the first workload oracle failure. The run stops at the next
     /// turn boundary with [`SimFailure::Oracle`] naming `tag`.
     pub fn fail(&self, tag: &'static str) {
@@ -347,6 +430,10 @@ pub struct Simulator {
     core: CpuCore,
     driver: SimDriver,
     next_task_sequence: u32,
+    /// Keeps this simulator's world active on its thread for the whole
+    /// lifetime (not only while [`Simulator::run`] turns execute) so scenario
+    /// setup may call the synchronous production constructors.
+    _active: ActiveSimGuard,
 }
 
 impl Simulator {
@@ -372,6 +459,7 @@ impl Simulator {
             failure: RefCell::new(None),
             task_panic: Cell::new(false),
         });
+        let active = ActiveSimGuard::enter(shared.clone());
         let provider = SimIoProvider::new(shared.clone());
         let driver = SimDriver::new(shared.clone());
         // Install the virtual clock around core construction so the production
@@ -386,6 +474,7 @@ impl Simulator {
             core,
             driver,
             next_task_sequence: 0,
+            _active: active,
         }
     }
 

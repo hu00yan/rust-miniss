@@ -24,6 +24,15 @@ pub use fault::{
 
 const TCP_BUFFER_SIZE: usize = 256 * 1024;
 
+/// Whether production net wrappers are running inside a deterministic
+/// simulator world. Under simulation the descriptors are placeholder tokens
+/// owned by `crate::sim`'s kernel, so host socket syscalls and fast paths are
+/// skipped and the kernel's network model handles the operations.
+#[inline]
+fn sim_active() -> bool {
+    crate::sim::is_active()
+}
+
 /// An asynchronous TCP listener.
 #[derive(Debug)]
 pub struct AsyncTcpListener {
@@ -37,7 +46,19 @@ pub struct AsyncTcpListener {
 impl AsyncTcpListener {
     /// Binds to the specified address to listen for incoming connections.
     pub fn bind<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
-        let listener = bind_tcp_listener(addr.into(), false)?;
+        let addr = addr.into();
+        if sim_active() {
+            let fd = crate::sim::net_bind_listener(
+                addr,
+                crate::io::ACCEPT_BACKLOG_CAPACITY as i32,
+                false,
+            )?;
+            return Ok(Self {
+                descriptor: RegisteredDescriptor::from_owned(fd),
+                accept_token: None,
+            });
+        }
+        let listener = bind_tcp_listener(addr, false)?;
         Ok(Self {
             descriptor: RegisteredDescriptor::from_owned(OwnedFd::from(listener)),
             accept_token: None,
@@ -47,7 +68,19 @@ impl AsyncTcpListener {
     /// Accepts a new incoming connection from this listener.
     /// Bind with SO_REUSEPORT so one listener can be created per worker core.
     pub fn bind_reuse_port<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
-        let listener = bind_tcp_listener(addr.into(), true)?;
+        let addr = addr.into();
+        if sim_active() {
+            let fd = crate::sim::net_bind_listener(
+                addr,
+                crate::io::ACCEPT_BACKLOG_CAPACITY as i32,
+                true,
+            )?;
+            return Ok(Self {
+                descriptor: RegisteredDescriptor::from_owned(fd),
+                accept_token: None,
+            });
+        }
+        let listener = bind_tcp_listener(addr, true)?;
         Ok(Self {
             descriptor: RegisteredDescriptor::from_owned(OwnedFd::from(listener)),
             accept_token: None,
@@ -126,7 +159,7 @@ impl AsyncTcpListener {
 
     pub async fn accept(&mut self) -> io::Result<(AsyncTcpStream, Option<SocketAddr>)> {
         loop {
-            if self.accept_token.is_none() {
+            if self.accept_token.is_none() && !sim_active() {
                 // Synchronous fast path: borrow the descriptor as a listener
                 // for one `accept(2)`; `accept` only creates a fresh
                 // descriptor for the returned stream.
@@ -209,7 +242,7 @@ impl AsyncTcpListener {
                     // `CompletionKind::Accept` owns the descriptor until this
                     // conversion; TcpStream takes ownership exactly once.
                     let stream = std::net::TcpStream::from(fd);
-                    if accepted_stream_was_aborted(&stream) {
+                    if !sim_active() && accepted_stream_was_aborted(&stream) {
                         tracing::trace!(
                             "Discarding accepted stream the peer already reset before delivery"
                         );
@@ -243,6 +276,9 @@ impl AsyncTcpListener {
 
     /// Returns the local socket address of this listener.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        if sim_active() {
+            return crate::sim::net_local_addr(self.descriptor.as_raw_fd());
+        }
         // SAFETY: the fd is owned by the descriptor lease and remains open;
         // `ManuallyDrop` ensures the borrow never closes it.
         let borrowed = std::mem::ManuallyDrop::new(unsafe {
@@ -291,14 +327,16 @@ impl AsRawFd for AsyncTcpListener {
 
 impl Drop for AsyncTcpListener {
     fn drop(&mut self) {
-        let Some(token) = self.accept_token.take() else {
-            return;
-        };
-        let _ = try_with_io_state(|state| {
-            if state.io_backend.cancel(token) {
-                state.io_backend.flush();
-            }
-        });
+        if let Some(token) = self.accept_token.take() {
+            let _ = try_with_io_state(|state| {
+                if state.io_backend.cancel(token) {
+                    state.io_backend.flush();
+                }
+            });
+        }
+        if sim_active() {
+            crate::sim::net_release_fd(self.descriptor.as_raw_fd());
+        }
     }
 }
 
@@ -372,29 +410,33 @@ impl AsyncTcpStream {
 
     /// Creates a new AsyncTcpStream from a TcpStream.
     pub fn new(stream: TcpStream) -> io::Result<Self> {
-        stream.set_nonblocking(true)?;
+        if !sim_active() {
+            stream.set_nonblocking(true)?;
+        }
         Self::from_nonblocking(stream)
     }
 
     /// Creates a new AsyncTcpStream from a TcpStream that is already non-blocking.
     fn from_nonblocking(stream: TcpStream) -> io::Result<Self> {
-        stream.set_nodelay(true)?;
-        #[cfg(target_os = "macos")]
-        {
-            let enabled: libc::c_int = 1;
-            // SAFETY: `stream` owns a live socket and `enabled` is valid for
-            // the duration of this setsockopt call.
-            let result = unsafe {
-                libc::setsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_NOSIGPIPE,
-                    &enabled as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&enabled) as libc::socklen_t,
-                )
-            };
-            if result < 0 {
-                return Err(io::Error::last_os_error());
+        if !sim_active() {
+            stream.set_nodelay(true)?;
+            #[cfg(target_os = "macos")]
+            {
+                let enabled: libc::c_int = 1;
+                // SAFETY: `stream` owns a live socket and `enabled` is valid for
+                // the duration of this setsockopt call.
+                let result = unsafe {
+                    libc::setsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_NOSIGPIPE,
+                        &enabled as *const _ as *const libc::c_void,
+                        std::mem::size_of_val(&enabled) as libc::socklen_t,
+                    )
+                };
+                if result < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
         }
         let descriptor = RegisteredDescriptor::from_owned(OwnedFd::from(stream));
@@ -453,38 +495,38 @@ impl AsyncTcpStream {
         // return immediately with zero SQE/CQE overhead. The read length is the
         // buffer's read window — the same bound the queued slow path and the
         // io_uring backend use, so all paths publish identically.
-        let window = buffer.read_window();
-        // Raw-pointer syscall: the buffer's tail may be uninitialized
-        // (`Buffer::new_uninitialized`), so no `&mut [u8]` may be formed
-        // over the window.
-        match try_read_uninit(fd, buffer.as_mut_ptr(), window) {
-            Ok(bytes_read) => {
-                // The slice handed to `try_read` was exactly the read window,
-                // so the kernel cannot have reported more than that.
-                assert!(
-                    buffer.publish_read_len(bytes_read),
-                    "sync read cannot exceed the read window it was given"
-                );
-                Ok((bytes_read, T::from(buffer)))
-            }
-            Err(err) if is_wouldblock(&err) => {
-                let op = crate::io::Op::ReadRent { fd, buffer };
-                let descriptor = self.descriptor_lease();
-                let token =
-                    with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
-                let future = crate::io::future::IoFuture::new(token);
-                match future.await? {
-                    crate::io::CompletionKind::ReadRent { buffer } => {
-                        let n = buffer.len();
-                        Ok((n, T::from(buffer)))
-                    }
-                    other => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Unexpected completion for read_rent: {other:?}"),
-                    )),
+        if !sim_active() {
+            let window = buffer.read_window();
+            // Raw-pointer syscall: the buffer's tail may be uninitialized
+            // (`Buffer::new_uninitialized`), so no `&mut [u8]` may be formed
+            // over the window.
+            match try_read_uninit(fd, buffer.as_mut_ptr(), window) {
+                Ok(bytes_read) => {
+                    // The slice handed to `try_read` was exactly the read window,
+                    // so the kernel cannot have reported more than that.
+                    assert!(
+                        buffer.publish_read_len(bytes_read),
+                        "sync read cannot exceed the read window it was given"
+                    );
+                    return Ok((bytes_read, T::from(buffer)));
                 }
+                Err(err) if is_wouldblock(&err) => {}
+                Err(err) => return Err(err),
             }
-            Err(err) => Err(err),
+        }
+        let op = crate::io::Op::ReadRent { fd, buffer };
+        let descriptor = self.descriptor_lease();
+        let token = with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
+        let future = crate::io::future::IoFuture::new(token);
+        match future.await? {
+            crate::io::CompletionKind::ReadRent { buffer } => {
+                let n = buffer.len();
+                Ok((n, T::from(buffer)))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unexpected completion for read_rent: {other:?}"),
+            )),
         }
     }
 
@@ -624,34 +666,34 @@ impl AsyncTcpStream {
     {
         let fd = self.as_raw_fd();
         let data: Buffer = data.into();
-        match try_write(fd, &data) {
-            Ok(bytes_written) => {
-                if bytes_written == 0 && !data.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write_rent wrote zero bytes",
-                    ));
+        if !sim_active() {
+            match try_write(fd, &data) {
+                Ok(bytes_written) => {
+                    if bytes_written == 0 && !data.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write_rent wrote zero bytes",
+                        ));
+                    }
+                    return Ok((bytes_written, T::from(data)));
                 }
-                Ok((bytes_written, T::from(data)))
+                Err(err) if is_wouldblock(&err) => {}
+                Err(err) => return Err(err),
             }
-            Err(err) if is_wouldblock(&err) => {
-                let op = crate::io::Op::WriteRent { fd, data };
-                let descriptor = self.descriptor_lease();
-                let token =
-                    with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
-                let future = crate::io::future::IoFuture::new(token);
-                match future.await? {
-                    crate::io::CompletionKind::WriteRent {
-                        bytes_written,
-                        data,
-                    } => Ok((bytes_written, T::from(data))),
-                    _ => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Unexpected completion",
-                    )),
-                }
-            }
-            Err(err) => Err(err),
+        }
+        let op = crate::io::Op::WriteRent { fd, data };
+        let descriptor = self.descriptor_lease();
+        let token = with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
+        let future = crate::io::future::IoFuture::new(token);
+        match future.await? {
+            crate::io::CompletionKind::WriteRent {
+                bytes_written,
+                data,
+            } => Ok((bytes_written, T::from(data))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unexpected completion",
+            )),
         }
     }
 
@@ -794,7 +836,7 @@ impl AsyncTcpStream {
             // nonblocking fast path first to avoid an avoidable SQE/CQE round
             // trip; EAGAIN still falls back to the owner-thread io_uring path.
             // Set MINISS_NO_STATIC_TRY_WRITE=1 for controlled comparison.
-            if std::env::var_os("MINISS_NO_STATIC_TRY_WRITE").is_none() {
+            if !sim_active() && std::env::var_os("MINISS_NO_STATIC_TRY_WRITE").is_none() {
                 match try_write(self.as_raw_fd(), data) {
                     Ok(bytes_written) if bytes_written > 0 => {
                         data = &data[bytes_written..];
@@ -907,6 +949,27 @@ impl AsyncTcpStream {
         let resolved = addr.to_socket_addrs()?.next().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "could not resolve address")
         })?;
+
+        if sim_active() {
+            let owned = crate::sim::net_connect_socket()?;
+            let std_stream = std::net::TcpStream::from(owned);
+            let stream = Self::new(std_stream)?;
+            let op = crate::io::Op::Connect {
+                fd: stream.as_raw_fd(),
+                addr: resolved,
+            };
+            let descriptor = stream.descriptor_lease();
+            let token =
+                with_io_state(|state| state.io_backend.submit_with_descriptor(op, descriptor));
+            let future = crate::io::future::IoFuture::new(token);
+            return match future.await? {
+                crate::io::CompletionKind::Connect => Ok(stream),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Unexpected completion",
+                )),
+            };
+        }
 
         let domain = if resolved.is_ipv4() {
             libc::AF_INET
@@ -1043,6 +1106,11 @@ impl Drop for AsyncTcpStream {
                 state.cancel_and_discard(token);
             }
         });
+        if sim_active() {
+            if let Some(descriptor) = self.descriptor.as_ref() {
+                crate::sim::net_release_fd(descriptor.as_raw_fd());
+            }
+        }
     }
 }
 
@@ -1286,10 +1354,12 @@ pub mod borrowed {
                 }
             }
 
-            match try_read(fd, dst) {
-                Ok(bytes) => return Poll::Ready(Ok(bytes)),
-                Err(err) if is_wouldblock(&err) => {}
-                Err(err) => return Poll::Ready(Err(err)),
+            if !crate::sim::is_active() {
+                match try_read(fd, dst) {
+                    Ok(bytes) => return Poll::Ready(Ok(bytes)),
+                    Err(err) if is_wouldblock(&err) => {}
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
             }
 
             match self.arm_read(state, fd, lease, cx, dst.len()) {
@@ -1338,10 +1408,12 @@ pub mod borrowed {
                 }
             }
 
-            match try_read_vectored(fd, dsts) {
-                Ok(bytes) => return Poll::Ready(Ok(bytes)),
-                Err(err) if is_wouldblock(&err) => {}
-                Err(err) => return Poll::Ready(Err(err)),
+            if !crate::sim::is_active() {
+                match try_read_vectored(fd, dsts) {
+                    Ok(bytes) => return Poll::Ready(Ok(bytes)),
+                    Err(err) if is_wouldblock(&err) => {}
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
             }
 
             match self.arm_read(state, fd, lease, cx, total) {
@@ -1435,7 +1507,10 @@ pub mod borrowed {
                 };
                 match state.io_backend.submit_with_descriptor(op, lease) {
                     Ok(token) => self.shutdown_wait = Some(IoFuture::new(token)),
-                    Err(_) => {
+                    Err(err) => {
+                        if crate::sim::is_active() {
+                            return Poll::Ready(Err(err.into()));
+                        }
                         // SAFETY: the descriptor lease keeps `fd` live for
                         // this call; `shutdown` is the pre-existing inline
                         // fallback, preserved verbatim.
@@ -1553,11 +1628,16 @@ pub mod borrowed {
                     Poll::Ready(result) => return Poll::Ready(result),
                 }
             }
+            if src.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
 
-            match try_write(fd, src) {
-                Ok(bytes) => return Poll::Ready(Ok(bytes)),
-                Err(err) if is_wouldblock(&err) => {}
-                Err(err) => return Poll::Ready(Err(err)),
+            if !crate::sim::is_active() {
+                match try_write(fd, src) {
+                    Ok(bytes) => return Poll::Ready(Ok(bytes)),
+                    Err(err) if is_wouldblock(&err) => {}
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
             }
 
             self.arm_write(state, fd, lease, cx, Buffer::from_slice(src))
@@ -1581,14 +1661,19 @@ pub mod borrowed {
                     Poll::Ready(result) => return Poll::Ready(result),
                 }
             }
-
-            match try_write_vectored(fd, srcs) {
-                Ok(bytes) => return Poll::Ready(Ok(bytes)),
-                Err(err) if is_wouldblock(&err) => {}
-                Err(err) => return Poll::Ready(Err(err)),
+            let total: usize = srcs.iter().map(|src| src.len()).sum();
+            if total == 0 {
+                return Poll::Ready(Ok(0));
             }
 
-            let total: usize = srcs.iter().map(|src| src.len()).sum();
+            if !crate::sim::is_active() {
+                match try_write_vectored(fd, srcs) {
+                    Ok(bytes) => return Poll::Ready(Ok(bytes)),
+                    Err(err) if is_wouldblock(&err) => {}
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
+            }
+
             let mut contiguous = Vec::with_capacity(total);
             for src in srcs {
                 contiguous.extend_from_slice(src);
@@ -1779,12 +1864,19 @@ impl HyperWrite for AsyncTcpStream {
 /// creation, blocking calls, or cross-core traffic; the lease is cloned into
 /// the submitting shard's slot table exactly as the stream descriptor is.
 pub struct AsyncUdpSocket {
-    descriptor: RegisteredDescriptor,
+    descriptor: Option<RegisteredDescriptor>,
 }
 
 impl AsyncUdpSocket {
     pub fn bind<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
-        let socket = UdpSocket::bind(addr.into())?;
+        let addr = addr.into();
+        if sim_active() {
+            let fd = crate::sim::net_bind_udp(addr, false)?;
+            return Ok(Self {
+                descriptor: Some(RegisteredDescriptor::from_owned(fd)),
+            });
+        }
+        let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
         let fd = socket.as_raw_fd();
         // SAFETY: setsockopt only reads the provided size value during the
@@ -1807,13 +1899,21 @@ impl AsyncUdpSocket {
             );
         }
         let descriptor = RegisteredDescriptor::from_owned(OwnedFd::from(socket));
-        Ok(Self { descriptor })
+        Ok(Self {
+            descriptor: Some(descriptor),
+        })
     }
 
     /// Bind a UDP socket with SO_REUSEPORT enabled, permitting multiple worker
     /// cores to bind to the same UDP port for kernel-level packet distribution.
     pub fn bind_reuse_port<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
         let addr = addr.into();
+        if sim_active() {
+            let fd = crate::sim::net_bind_udp(addr, true)?;
+            return Ok(Self {
+                descriptor: Some(RegisteredDescriptor::from_owned(fd)),
+            });
+        }
         let domain = if addr.is_ipv4() {
             Domain::IPV4
         } else {
@@ -1828,16 +1928,24 @@ impl AsyncUdpSocket {
         let _ = socket.set_recv_buffer_size(size);
         socket.bind(&addr.into())?;
         let descriptor = RegisteredDescriptor::from_owned(OwnedFd::from(socket));
-        Ok(Self { descriptor })
+        Ok(Self {
+            descriptor: Some(descriptor),
+        })
     }
 
     #[inline]
     fn descriptor_lease(&self) -> DescriptorLease {
-        self.descriptor.lease()
+        self.descriptor
+            .as_ref()
+            .expect("live udp socket must own its descriptor")
+            .lease()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        let fd = self.descriptor.as_raw_fd();
+        let fd = self.as_raw_fd();
+        if sim_active() {
+            return crate::sim::net_local_addr(fd);
+        }
         // SAFETY: `fd` is owned by `self.descriptor` and remains valid; ManuallyDrop
         // ensures the descriptor is not closed when `sock` drops.
         let sock = std::mem::ManuallyDrop::new(unsafe { std::net::UdpSocket::from_raw_fd(fd) });
@@ -1846,7 +1954,7 @@ impl AsyncUdpSocket {
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let op = crate::io::Op::UdpRecv {
-            fd: self.descriptor.as_raw_fd(),
+            fd: self.as_raw_fd(),
             // Kernel writes into this owned buffer, so zero-fill is wasted work.
             buffer: Buffer::new_uninitialized(buf.len()),
         };
@@ -1877,7 +1985,7 @@ impl AsyncUdpSocket {
         T: RentBuffer,
     {
         let op = crate::io::Op::UdpRecv {
-            fd: self.descriptor.as_raw_fd(),
+            fd: self.as_raw_fd(),
             buffer: buffer.into(),
         };
         let descriptor = self.descriptor_lease();
@@ -1908,7 +2016,7 @@ impl AsyncUdpSocket {
         T: RentBuffer,
     {
         let op = crate::io::Op::UdpSend {
-            fd: self.descriptor.as_raw_fd(),
+            fd: self.as_raw_fd(),
             data: data.into(),
             addr: target,
         };
@@ -1940,18 +2048,33 @@ impl AsyncUdpSocket {
 
 impl AsRawFd for AsyncUdpSocket {
     fn as_raw_fd(&self) -> RawFd {
-        self.descriptor.as_raw_fd()
+        self.descriptor
+            .as_ref()
+            .expect("live udp socket must own its descriptor")
+            .as_raw_fd()
     }
 }
 
 impl IntoRawFd for AsyncUdpSocket {
-    fn into_raw_fd(self) -> RawFd {
+    fn into_raw_fd(mut self) -> RawFd {
         // Same contract as `AsyncTcpStream::into_raw_fd`: the trait is
         // infallible, so a failed shared-lease `dup` aborts loudly instead of
         // handing back a raw fd number the caller does not own.
         self.descriptor
+            .take()
+            .expect("live udp socket must own its descriptor")
             .into_raw_fd()
             .expect("failed to transfer socket descriptor")
+    }
+}
+
+impl Drop for AsyncUdpSocket {
+    fn drop(&mut self) {
+        if sim_active() {
+            if let Some(descriptor) = self.descriptor.as_ref() {
+                crate::sim::net_release_fd(descriptor.as_raw_fd());
+            }
+        }
     }
 }
 

@@ -12,13 +12,13 @@ one), so the same input always produces the same trace.
 The design borrows four ideas from TigerBeetle's VOPR, not its code:
 
 1. **Simulation, not mocking**: the production loop and futures run unmodified;
-   only the kernel boundary (`IoProvider`/`EventLoopDriver`) and the clock are
-   simulated.
+   only the kernel boundary (`IoProvider`/`EventLoopDriver`), the clock and the
+   host-syscall fast paths of the socket wrappers are simulation-aware.
 2. **One seeded decision stream** drives every nondeterministic choice (latency,
    faults, shuffles, workload draws). Same seed + same scenario = same run.
-3. **Fault injection** models legal kernel behaviours (rejections, errors, short
-   transfers, reordering, latency) so the runtime is exercised where unit tests
-   cannot reach.
+3. **Fault injection** models legal kernel and network behaviours (rejections,
+   errors, short transfers, reordering, latency, packet loss/duplication,
+   partitions) so the runtime is exercised where unit tests cannot reach.
 4. **Oracles and replay**: liveness (no stuck task), quiescence (no leaked
    resource), accounting invariants and workload oracles run on every boundary.
    A failure is a journal that can be replayed and shrunk.
@@ -26,7 +26,8 @@ The design borrows four ideas from TigerBeetle's VOPR, not its code:
 Scope note: this is a runtime simulator, not a database state-machine
 simulator. The QUIC protocol layer keeps its own deterministic world in
 `tests/common/quic_sim`; the two are complementary (the simulator models the
-kernel below the runtime, the QUIC harness models IP/UDP below quinn-proto).
+kernel and network below the runtime, the QUIC harness models IP/UDP below
+quinn-proto).
 
 ## Files
 
@@ -34,9 +35,10 @@ kernel below the runtime, the QUIC harness models IP/UDP below quinn-proto).
 |---|---|
 | `src/clock.rs` | Timer-path clock seam: `clock::now()` is `Instant::now()` in production and the current virtual instant while a `VirtualClockGuard` is installed. Used by `SleepFuture`, `Interval` and `TimerWheel`. |
 | `src/sim/rng.rs` | Self-contained xoshiro256** PRNG seeded by splitmix64 plus `DecisionSource` (record / replay / shrink journal). No dependency on `rand`'s stream stability. |
-| `src/sim/kernel.rs` | Simulated kernel: pipes, synthetic fd table (pipes, files, placeholder descriptors), op machine, file/path op dispatch, both backend protocols, fault injection, trace digest, `SimIoProvider`, `SimDriver`, counters, invariants. |
+| `src/sim/kernel.rs` | Simulated kernel: pipes, synthetic fd table (pipes, files, network endpoints, placeholder descriptors), simulated TCP/UDP network (listeners, connections, UDP sockets, timed packets, partitions), op machine, file/path/network op dispatch, both backend protocols, fault injection, trace digest, `SimIoProvider`, `SimDriver`, counters, invariants. |
 | `src/sim/fs.rs` | Simulated persistent filesystem ("disk"): inode tree, directories/symlinks/hard links, file data, metadata, xattrs, namespace ops, path resolution and `RESOLVE_*` handling. |
-| `src/sim/mod.rs` | Public API: `Simulator`, `SimContext`, `SimConfig`, `SimFaults`, `IoProtocol`, `SimFailure`, `SimReport`, `SimCounters`; run loop, oracles, replay, shrink; semantics mapping table. |
+| `src/sim/mod.rs` | Public API: `Simulator`, `SimContext`, `SimConfig`, `SimFaults`, `SimNetworkFaults`, `IoProtocol`, `SimFailure`, `SimReport`, `SimCounters`; run loop, oracles, replay, shrink; the synchronous bridge the socket wrappers use for simulated endpoints; semantics mapping table. |
+| `src/net.rs` | Production `AsyncTcpListener`/`AsyncTcpStream`/`AsyncUdpSocket`. Under simulation (`sim::is_active()`) their host fast paths (direct socket syscalls, `set_nonblocking`/`set_nodelay`, `local_addr`, sync `accept`) are skipped and the wrappers use the kernel's endpoints. Outside simulation the code path is unchanged. |
 | `src/multicore.rs` | Simulator-only `pub(crate)` seams: `CpuCore::new_for_sim`, `sim_spawn_local`, `sim_termination_snapshot`; the task-panic isolation arms call `sim::note_task_panic()` (a no-op outside a simulated run). Production startup, spawn and snapshot paths are unchanged. |
 | `tests/deterministic_sim.rs` | Tier-2 integration pins (see below). |
 
@@ -47,30 +49,44 @@ kernel below the runtime, the QUIC harness models IP/UDP below quinn-proto).
   instant through `clock::VirtualClockGuard`, so production timer deadlines and
   the timer wheel's idle fast-forward read the same timeline that
   `SimDriver::now()` returns. Time advances only inside `SimKernel::park` (to
-  the next timed event or by the park timeout, default 1 ms = the timer wheel's
-  resolution). Wall-clock reads that feed metrics (`Instant::now()` around a
-  park/flush) do not affect behaviour and stay real.
+  the next timed event — op completion/timeout or packet delivery — or by the
+  park timeout, default 1 ms = the timer wheel's resolution). Wall-clock reads
+  that feed metrics (`Instant::now()` around a park/flush) do not affect
+  behaviour and stay real.
 * **Decision journal.** Every draw goes through `DecisionSource`: op latency
-  ranges, fault probabilities, short-transfer sizes, completion shuffles, and
-  workload draws via `SimContext::random_*` / `next_decision`. Recording mode
-  appends each `u64`; replay mode serves the saved journal before falling back
-  to the seeded stream. There is no other randomness source.
+  ranges, fault probabilities, short-transfer sizes, completion shuffles,
+  network packet latency/loss/duplication, and workload draws via
+  `SimContext::random_*` / `next_decision`. Recording mode appends each `u64`;
+  replay mode serves the saved journal before falling back to the seeded
+  stream. There is no other randomness source.
 * **Stable iteration.** Kernel state lives in `BTreeMap`/`Vec`; op dispatch is
-  ordered by submission sequence; nothing depends on hash iteration order.
+  ordered by submission sequence; packets are ordered by `(at_us, seq)`;
+  nothing depends on hash iteration order.
 * **Trace digest.** Every kernel event (pipe opened, submit/reject/complete/
-  cancel/close/park) is folded into a 64-bit FNV-style digest in order.
-  `SimReport::trace_digest` is a pure function of the seed, scenario and
-  simulator code, and `same_seed_replays_identically_and_the_digest_is_pinned`
+  cancel/close/park, packet delivery/drop) is folded into a 64-bit FNV-style
+  digest in order. `SimReport::trace_digest` is a pure function of the seed,
+  scenario and simulator code, and `same_seed_replays_identically_and_the_digest_is_pinned`
   pins a golden value (`0x49526f7afecf06cd` for seed 7 + the randomised pipe
   workload). Changing simulator behaviour requires a deliberate golden update.
 * **No kernel I/O in the loop.** No threads, sockets, filesystem I/O, sleeps,
   or wall-clock comparisons. Synthetic pipes use integer fds the kernel owns;
-  completed `Op::OpenAt`/`OpenAt2`/`Pipe`/`FixedFdInstall` results carry an OS
-  `/dev/null` placeholder descriptor purely as a token because the production
-  API returns `OwnedFd` — the simulated disk never touches the host. Trace
+  completions that return an `OwnedFd` (`OpenAt`, `OpenAt2`, `Pipe`,
+  `SocketBindListener`, `Accept`, `FixedFdInstall`) carry an OS `/dev/null`
+  placeholder descriptor purely as a token because the production API returns
+  `OwnedFd` — the simulated disk and network never touch the host. Trace
   events use a canonical fd id assigned in creation order, so the digest never
   depends on the host process's fd numbering. A `Simulator` is single-threaded
-  and `!Send` by construction.
+  and `!Send` by construction; it keeps its simulated world active on its
+  thread for its whole lifetime (not only during `run`), which is what lets
+  scenario setup call the synchronous production constructors.
+* **Simulation-aware socket wrappers.** `AsyncTcpListener::bind`/`bind_reuse_port`,
+  `AsyncUdpSocket::bind`/`bind_reuse_port` and `AsyncTcpStream::connect` call
+  the simulator's synchronous bridge to obtain a kernel-registered placeholder
+  descriptor; their read/write paths skip direct `read`/`write`/`readv`/
+  `writev` syscalls and submit the corresponding ops instead. Dropping a
+  wrapper releases its simulated endpoint (`net_release_fd`): a dropped stream
+  or listener closes its connection/listener and wakes the peer with EOF/`EPIPE`,
+  a dropped UDP socket discards queued datagrams.
 
 ## Kernel model
 
@@ -79,17 +95,25 @@ kernel below the runtime, the QUIC harness models IP/UDP below quinn-proto).
 | `Op` | model | completion |
 |---|---|---|
 | `Nop` | always satisfiable | `Ok(CompletionKind::Nop)` |
-| `Close { fd }` | marks the fd closed and propagates EOF/`EPIPE` to waiters (double close → `EBADF`) | `Ok(CompletionKind::Close)` |
+| `Close { fd }` | closes the pipe/file/socket descriptor and propagates EOF/`EPIPE`/reset to waiters and peers (double close → `EBADF`) | `Ok(CompletionKind::Close)` |
 | `KernelTimeout { duration }` | exact virtual deadline; cancel before expiry retires per protocol | `Err(ETIME)` |
-| `ReadRent { fd, buffer }` | bounded pipe read up to `buffer.read_window()`; waits for data or writer EOF | `Ok(CompletionKind::ReadRent { buffer })` (empty = EOF) |
-| `WriteRent { fd, data }` | bounded pipe write up to free capacity; waits for space; `EPIPE` when the reader closed | `Ok(CompletionKind::WriteRent { bytes_written, data })` (buffer returned unmodified) |
+| `ReadRent { fd, buffer }` | bounded pipe read, or waiting stream read up to `buffer.read_window()`; waits for data/EOF | `Ok(CompletionKind::ReadRent { buffer })` (empty = EOF) |
+| `WriteRent { fd, data }` | bounded pipe write, or stream write accepted into the peer's receive window; waits for space; `EPIPE` after the peer closed its read side | `Ok(CompletionKind::WriteRent { bytes_written, data })` (buffer returned unmodified) |
 | `WriteStatic { fd, data }` | same as `WriteRent` without a returned buffer | `Ok(CompletionKind::Write { bytes_written })` |
-| `PollAdd { fd, events, .. }` | one-shot readiness: reader → `POLLIN` on data/writer closed; writer → `POLLOUT` on space/reader closed | `Ok(CompletionKind::PollAdd { events })` |
+| `PollAdd { fd, events, .. }` | one-shot readiness on pipes, streams and UDP sockets (`POLLIN`/`POLLOUT`) | `Ok(CompletionKind::PollAdd { events })` |
 | `OpenAt` / `OpenAt2` | simulated filesystem open (create/truncate/append/directory access modes, `RESOLVE_*` subset) | `Ok(CompletionKind::OpenAt/OpenAt2 { fd })` |
-| `ReadFile { fd, offset, buffer }` | positioned read from a file inode, or waiting pipe read when the fd is a pipe | `Ok(CompletionKind::ReadFile { bytes_read, data })` (0 = EOF) |
-| `WriteFile { fd, offset, data }` | positioned write to a file inode (append aware), or waiting pipe write | `Ok(CompletionKind::WriteFile { bytes_written, data })` |
-| `WriteVectored { fd, offset, shards }` | writes the shard prefix at `offset` | `Ok(CompletionKind::WriteVectored { bytes_written, shards })` |
-| `Read { fd, offset, len }` | legacy positioned read returning an owned buffer | `Ok(CompletionKind::Read { bytes_read, data })` |
+| `ReadFile { fd, offset, buffer }` | positioned read from a file inode, or waiting pipe/stream read | `Ok(CompletionKind::ReadFile { bytes_read, data })` (0 = EOF) |
+| `WriteFile { fd, offset, data }` | positioned write to a file inode (append aware), or waiting pipe/stream write | `Ok(CompletionKind::WriteFile { bytes_written, data })` |
+| `WriteVectored { fd, offset, shards }` | writes the shard prefix at `offset` for files, or the prefix into the socket send window for streams | `Ok(CompletionKind::WriteVectored { bytes_written, shards })` |
+| `ReadVectored { fd, buffers }` | stream read distributed across the buffers' read windows | `Ok(CompletionKind::ReadVectored { bytes_read, buffers })` |
+| `Read { fd, offset, len }` | legacy positioned file read, or stream read returning an owned buffer | `Ok(CompletionKind::Read { bytes_read, data })` |
+| `SendZc { fd, data }` / `SendMsgZc { fd, data, addr }` | stream write (zero-copy send shape); on a UDP socket `SendMsgZc` with `addr: Some(..)` sends one datagram (`addr: None` → `EDESTADDRREQ`) | `Ok(CompletionKind::SendZc/SendMsgZc { bytes_written, data })` |
+| `SocketBindListener { addr, backlog, reuse_port }` | binds a simulated TCP listener (port 0 gets a deterministic ephemeral port; conflicts → `EADDRINUSE` unless both listeners set `reuse_port`; backlog overflow on connect → `ECONNREFUSED`) | `Ok(CompletionKind::SocketBindListener { fd })` |
+| `Connect { fd, addr }` | links a stream endpoint to a listening endpoint (wildcard binds match; no listener → `ECONNREFUSED`; partition → `ENETUNREACH`; already connected → `EISCONN`) | `Ok(CompletionKind::Connect)` |
+| `Accept { fd }` | waits for an established connection on a listener; cancellation detaches the waiter | `Ok(CompletionKind::Accept { fd, addr })` |
+| `Shutdown { fd, how }` | half-closes a stream (`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`); write half-close lets the peer drain buffered data then see EOF; read half-close makes peer writes `EPIPE`; non-socket → `ENOTSOCK`, bad `how` → `EINVAL` | `Ok(CompletionKind::Shutdown)` |
+| `UdpRecv { fd, buffer }` / `UdpRecvVectored { fd, iovecs }` | waits for one datagram on a UDP socket; payload is truncated to the buffer window(s) and excess discarded; sender address returned | `Ok(CompletionKind::UdpRecv/UdpRecvVectored { .. })` |
+| `UdpSend { fd, data, addr }` / `UdpSendVectored { fd, iovecs, addr }` | sends one datagram from a bound UDP socket to a bound receiver (or drops it when no receiver is bound / partitioned); completes with bytes accepted even when the network later drops it | `Ok(CompletionKind::UdpSend/UdpSendVectored { .. })` |
 | `Fsync` / `Fdatasync` | validate file descriptor; data is already durable in memory | `Ok(CompletionKind::Fsync/Fdatasync)` |
 | `Fallocate` | mode 0 grows/zero-fills; `PUNCH_HOLE\|KEEP_SIZE` zeroes the range and keeps size; `len == 0` → `EINVAL`; unknown mode → `EOPNOTSUPP` | `Ok(CompletionKind::Fallocate)` |
 | `Ftruncate` | cut or zero-extend the inode | `Ok(CompletionKind::Ftruncate)` |
@@ -99,15 +123,13 @@ kernel below the runtime, the QUIC harness models IP/UDP below quinn-proto).
 | `Madvise` | validates the documented `MADV_*` advice set (`EINVAL` otherwise); memory is not touched | `Ok(CompletionKind::Madvise)` |
 | `UnlinkAt` / `MkdirAt` / `RenameAt` / `LinkAt` / `SymlinkAt` | namespace tree operations with POSIX-style errno mapping (`ENOENT`/`EEXIST`/`EISDIR`/`ENOTDIR`/`ENOTEMPTY`/`EPERM`) | corresponding completion |
 | `Pipe` | creates a bounded simulated pipe (64 KiB) and two placeholder fds | `Ok(CompletionKind::Pipe { read, write })` |
-| `Close` | closes a pipe/file/synthetic descriptor and wakes waiters with EOF/`EPIPE` | `Ok(CompletionKind::Close)` |
 | `SetXattr`/`GetXattr`/`RemoveXattr`/`ListXattr` (+ path `*At` forms) | inode extended attributes; Linux-style flags `1` create / `2` replace; `buf_len == 0` returns a zero-filled size probe, small buffer → `ERANGE`, absent → `ENODATA` | corresponding completion |
 | `FixedFdInstall` | duplicates the open file description behind a fresh placeholder fd | `Ok(CompletionKind::FixedFdInstall { fd })` |
 
-Any other `Op` (currently TCP `Accept`/`Connect`/`SocketBindListener`/`Shutdown`,
-UDP ops, `Splice`/`Tee`, multishot ops, `SendZc`/`SendMsgZc`, `WaitId`,
-futex ops, `ReadVectored`) is refused at submit with `EOPNOTSUPP` before a
-token is allocated. `PollAdd` is modelled as one-shot even if `multishot` is
-set.
+Any other `Op` (currently `Splice`/`Tee`, multishot ops (`RecvMultishot`,
+`ReadMultishot`), `WaitId`, futex ops) is refused at submit with
+`EOPNOTSUPP` before a token is allocated. `PollAdd` is modelled as one-shot
+even if `multishot` is set. `ReadVectored` is not modelled on files.
 
 ### Backend protocols
 
@@ -174,31 +196,100 @@ Semantics and limits:
   `WriteFile` on pipe fds do work (`AsyncFile::pipe` round-trips with
   `write_rent_at`/`read_rent_at`).
 
+### Simulated network (TCP/UDP)
+
+The external network is a simulated world inside the kernel (`SimNetwork`):
+listeners, connected TCP byte-stream endpoint pairs, UDP sockets and timed
+packets. Production `AsyncTcpListener`, `AsyncTcpStream` and `AsyncUdpSocket`
+run unmodified on top: their descriptors are kernel-registered placeholder
+`OwnedFd` tokens, and each wrapper skips its host-only fast paths while
+`sim::is_active()` is true.
+
+Semantics and limits:
+
+* **Addresses:** IPv4 and IPv6 addresses are stored as given. Port `0` on a
+  bind allocates a deterministic ephemeral port from `40000..=60000` (never
+  reused by a live endpoint of the same protocol). A listener/socket bound to
+  an unspecified address (`0.0.0.0`/`::`) accepts traffic for any address of
+  the same family on that port. Binding a live port without shared
+  `reuse_port` on both endpoints is `EADDRINUSE`; multiple listeners/sockets
+  with `reuse_port` may share the port, and lookups choose the lowest-id live
+  endpoint deterministically.
+* **TCP connections:** `SocketBindListener` creates a listener (backlog
+  defaults to 128 when non-positive). `Connect` links a fresh client stream to
+  a new server stream queued on the matching listener (`ECONNREFUSED` when no
+  listener exists or the accept queue is at backlog; `ENETUNREACH` while
+  partitioned). `Accept` dequeues one connection and returns a fresh
+  placeholder descriptor for the server endpoint plus the client's loopback
+  ephemeral address. `connections_established` counts successful connects.
+* **TCP byte stream:** each direction has a 256 KiB receive window (matching
+  `TCP_BUFFER_SIZE`). Writes accept bytes up to the peer's free window and
+  schedule a timed data packet; reads drain buffered bytes up to the caller's
+  buffer window. Byte order is preserved even under latency jitter and loss
+  (delivery times are ordered per stream). Closing a stream or `SHUT_WR`
+  delivers EOF only after all buffered/in-flight bytes drain; writes after the
+  peer's read side closed return `EPIPE`. There is no TCP RST modelling:
+  dropping an endpoint is a graceful FIN-style close (`EPIPE` on the peer's
+  next write).
+* **UDP datagrams:** each bound socket has a datagram queue; `UdpSend` accepts
+  one datagram and completes with its length, then the packet is scheduled for
+  delivery to the matching bound receiver. A datagram sent to an unbound
+  address (or while partitioned, or drawn as lost) is silently dropped; a
+  duplicated datagram is delivered twice. Receives are truncated to the buffer
+  window(s); sender addresses are preserved. Datagram boundaries are preserved
+  (one recv per datagram), and independent per-packet latency draws can reorder
+  datagrams.
+* **Faults and partitions:** every packet draws a one-way latency from
+  `SimNetworkFaults::latency_us`. TCP loss (`loss_pct`) delays the packet by
+  `retransmit_us` (head-of-line, order preserved) and counts
+  `tcp_retransmits`; UDP loss drops (`udp_datagrams_dropped`) and `dup_pct`
+  duplicates (`udp_datagrams_duplicated`). `SimContext::set_partitioned(true)`
+  holds TCP data in order and drops UDP datagrams; healing schedules the held
+  TCP data and drops the UDP; new connects during a partition fail with
+  `ENETUNREACH`.
+* **Descriptors and teardown:** placeholder descriptors for network endpoints
+  use the same canonical-id/digest rules as file placeholder descriptors, and
+  in-flight ops retain the production `DescriptorLease`. Dropping a listener
+  closes queued unaccepted connections and fails pending accepts with `EBADF`;
+  dropping a stream closes its endpoint (peer sees EOF/`EPIPE`); dropping a UDP
+  socket discards its queued datagrams.
+* **Host-only constructors:** `AsyncTcpListener::from_std`, `AsyncTcpStream::new`
+  with a caller-built `std::net::TcpStream`, and `into_raw_fd` transfer of a
+  simulated endpoint to the host are not part of the simulated network (the
+  wrapper skips its syscalls, so a host-owned descriptor is not registered in
+  the kernel). Use `bind`/`bind_async`/`bind_reuse_port*`, `connect` and
+  `AsyncUdpSocket::bind*` inside the simulation.
+
 ### Faults (`SimFaults`)
 
 | knob | effect | counter |
 |---|---|---|
 | `latency_us` | inclusive per-op completion latency range (drawn when the result is scheduled); `KernelTimeout` fires at its exact deadline | — |
-| `max_io_chunk` | cap on bytes per read/write completion (`0` = unlimited) for pipes and file data ops; forces partial I/O and backpressure | `short_transfers` |
+| `max_io_chunk` | cap on bytes per read/write completion (`0` = unlimited) for pipes, files and stream reads/writes; forces partial I/O and backpressure | `short_transfers` |
 | `reject_submit_pct` | submit returns `ENOMEM` before admission (no token, no ledger entry) | `rejected_submits` |
-| `io_error_pct` | a satisfiable pipe or file read/write completes with `EIO` instead of moving bytes | `injected_io_errors` |
+| `io_error_pct` | a satisfiable pipe/file/stream/datagram transfer completes with `EIO` instead of moving bytes | `injected_io_errors` |
 | `short_io_pct` | a transfer that could move more than one byte moves a drawn shorter prefix | `short_transfers` |
 | `shuffle_ready` | completions due at the same instant are delivered in a drawn permutation | — |
+| `network.latency_us` | inclusive one-way packet latency range in microseconds (`(0,0)` is instant and draws nothing) | — |
+| `network.loss_pct` | packet loss chance: UDP drops; TCP delays delivery by `retransmit_us` | `udp_datagrams_dropped`, `tcp_retransmits` |
+| `network.dup_pct` | UDP datagram duplication chance | `udp_datagrams_duplicated` |
+| `network.retransmit_us` | retransmission/order delay for lost TCP data | — |
 
 Faults are only injected at legal points: an error is drawn when a transfer
 executes, never as a lost completion or a duplicated CQE. A rejected submit
-leaves no token and no ledger entry.
+leaves no token and no ledger entry. Network faults act on packets after the
+sending operation has been accepted; the sender observes success and the
+receiver observes the legal consequence (loss, duplication, delay).
 
 ### Not modelled (yet)
 
 Single shard only (no cross-core messages/retire mailbox or multi-shard
-scheduler), no TCP/UDP network simulation (no `Accept`/`Connect`/
-`SocketBindListener`/`Shutdown`/UDP ops, no `AsyncTcpListener`/`AsyncTcpStream`/
-`AsyncUdpSocket` on simulated descriptors), no `Splice`/`Tee`, multishot ops,
-fixed buffers or futex/waitid ops, no TLS/HTTP/gRPC/QUIC facades on top (those
-need the runtime/network layers), no crash/restart, no task-poll-order
-randomisation beyond completion ordering. Only the core timer path
-(`SleepFuture`/`Interval`/`TimerWheel`) is virtualised; wall-clock reads in
+scheduler), no TLS/HTTP/gRPC/QUIC facades on top (they need the runtime/network
+layers), no `Splice`/`Tee`, multishot ops, fixed buffers or futex/waitid ops,
+no crash/restart, no TCP reset/partial-close timing beyond graceful FIN/`EPIPE`,
+no packet fragmentation/MSS or congestion control, no DNS resolution, no
+task-poll-order randomisation beyond completion ordering. Only the core timer
+path (`SleepFuture`/`Interval`/`TimerWheel`) is virtualised; wall-clock reads in
 metrics, gRPC/HTTP readiness helpers, signal timers and QUIC's `MinissSleep`
 stay real (they run only inside those layers, which the simulator does not
 model yet).
@@ -210,9 +301,9 @@ Checked at every turn boundary before the next turn runs:
 | oracle | detection | failure |
 |---|---|---|
 | workload | `SimContext::fail(tag)` (first tag wins); failure is delivered as a value, not a panic — production `CpuCore` isolates task panics, and a `'static` tag is what shrink compares | `SimFailure::Oracle(tag)` |
-| kernel invariant | `SimKernel::check_invariants`: `submitted == terminal_delivered + live_ops`, `terminal_delivered == ok + err + readiness_retirements`, pending-op and descriptor-lease ledger live/acquire/release match, pipe `written - read == buffered`, `buf.len() <= capacity`, simulated filesystem structural invariants (root/name/inode consistency) | `SimFailure::Invariant(tag)` |
+| kernel invariant | `SimKernel::check_invariants`: `submitted == terminal_delivered + live_ops`, `terminal_delivered == ok + err + readiness_retirements`, pending-op and descriptor-lease ledger live/acquire/release match, pipe `written - read == buffered`, `buf.len() <= capacity`, simulated filesystem structural invariants (root/name/inode consistency), stream peer symmetry, `scheduled + partition-held == in_flight` per stream, listener queues/packets/fds reference live objects | `SimFailure::Invariant(tag)` |
 | residue | no tasks remain (`task_arena_len == 0`) but the production `CoreTerminationSnapshot` is not zero (tasks/timers/ops/messages/resources) | `SimFailure::Residue` |
-| stuck (liveness) | tasks remain, yet no ready/owner work, no timer, no inbox message and no timed kernel event (ready op or timeout) exists — a lost wakeup or deadlock instead of a hang | `SimFailure::Stuck` |
+| stuck (liveness) | tasks remain, yet no ready/owner work, no timer, no inbox message and no timed kernel event (ready op, timeout or scheduled packet) exists — a lost wakeup or deadlock instead of a hang | `SimFailure::Stuck` |
 | budget | `max_steps` turns elapsed without reaching one of the above | `SimFailure::BudgetExhausted` |
 | task panic | production `CpuCore` isolates task/recipe panics; its isolation arms call `sim::note_task_panic()`, which sets the active run's flag | `SimFailure::TaskPanic` |
 
@@ -244,15 +335,17 @@ cargo test --lib sim::rng                 # pure PRNG/journal unit tests (Tier 1
 ```
 
 The integration target is Tier 2 (`test-regular` runs it): it is deterministic
-and takes ~1 s, but AGENTS.md's Tier-1 rule excludes protocol-sim style tests
-from `just fast`. The only Tier-1 part is the pure RNG/journal unit test in
-`src/sim/rng.rs`.
+and takes a few seconds, but AGENTS.md's Tier-1 rule excludes protocol-sim
+style tests from `just fast`. The only Tier-1 part is the pure RNG/journal unit
+test in `src/sim/rng.rs`.
 
 ## Adding a workload
 
 1. Build fresh state inside the `build(&mut Simulator)` closure (or a setup
-   function) from `sim.context()`, `sim.open_pipe`, and `sim.spawn`. Nothing may
-   rely on captured mutable state so `shrink` can rebuild the scenario.
+   function) from `sim.context()`, `sim.open_pipe`, the production
+   `AsyncFile`/`fs::*_at`/`AsyncTcpListener`/`AsyncUdpSocket` constructors, and
+   `sim.spawn`. Nothing may rely on captured mutable state so `shrink` can
+   rebuild the scenario.
 2. Draw every random choice through `SimContext` (`random_below`,
    `random_range`, `next_decision`) so it is journaled and shrinkable.
 3. Report oracle failures with `ctx.fail("tag")`. A task panic is reported as
@@ -263,8 +356,11 @@ from `just fast`. The only Tier-1 part is the pure RNG/journal unit test in
 4. Close simulated fds you create (retry a submit rejection — `ENOMEM` is a
    legal injected fault) and let dropped futures retire before the task ends; a
    stray timer or pending op after all tasks finish is reported as residue.
+   Dropping production `AsyncTcpStream`/listeners/UDP sockets releases their
+   simulated endpoints.
 5. Keep all waits bounded by the simulator's step budget / virtual time; never
-   use wall-clock sleeps or threads in the scenario.
+   use wall-clock sleeps or threads in the scenario. Bound a receive loop that
+   may legitimately see lost packets with `timer::timeout`.
 
 ## Pinning tests (`tests/deterministic_sim.rs`)
 
@@ -288,3 +384,12 @@ from `just fast`. The only Tier-1 part is the pure RNG/journal unit test in
 | `simulated_filesystem_under_faults_preserves_bytes_and_balances_leases` | 6 seeds × both protocols under rejection/error/short faults: byte-exact data and balanced descriptor-lease accounting |
 | `simulated_filesystem_run_is_seed_deterministic_and_replayable` | filesystem workload seed reproducibility, journal replay and seed divergence |
 | `task_panic_is_reported_as_failure` | a panicking simulated task fails the run with `SimFailure::TaskPanic` |
+| `production_tcp_echo_round_trips_on_simulated_network` | production `AsyncTcpListener::bind`/`accept` + `AsyncTcpStream::connect`/rent write/borrowed read/`shutdown_write` echo bytes across 2 seeds × both protocols under short/chunk faults, with zero residue |
+| `simulated_tcp_half_close_and_peer_eof` | `shutdown_write` sends EOF while reads stay open; peer drop produces EOF then `EPIPE` on the next write |
+| `simulated_tcp_reports_refused_partition_and_bind_conflicts` | unbound connect → `ECONNREFUSED`, duplicate bind → `EADDRINUSE`, shared `reuse_port` binds, partition → `ENETUNREACH`, post-heal connect/accept |
+| `simulated_tcp_bind_async_and_reuse_port_async_serve` | async `SocketBindListener` constructors bind, report `local_addr`, and serve a connection |
+| `production_udp_round_trips_on_simulated_network` | production `AsyncUdpSocket` send/recv (borrowed and rent), sender addresses, both protocols |
+| `simulated_network_faults_drop_duplicate_and_delay_packets` | 6 seeds × both protocols with latency/loss/duplication: bounded receive loop via `timer::timeout`, intact datagram bytes, at most one duplicate per datagram, counters and replay/seed divergence |
+| `simulated_network_partition_holds_tcp_and_drops_udp` | TCP data accepted during a partition is held and delivered in order on heal; UDP datagrams sent while partitioned are dropped |
+| `simulated_network_run_is_seed_deterministic_and_replayable` | TCP echo with network faults: same-seed digest/decisions/counters, exact replay, different-seed divergence, both protocols |
+| `simulated_network_vectored_and_zerocopy_ops_round_trip` | `ReadVectored`, `SendZc`/`SendMsgZc`, `UdpSendVectored`, `UdpRecvVectored`, `PollAdd` on UDP, plus `AsyncTcpStream::send_zerocopy` |
