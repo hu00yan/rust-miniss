@@ -1833,10 +1833,8 @@ pub(crate) mod test_support {
     pub(crate) fn socket_pair() -> (OwnedFd, OwnedFd) {
         let mut fds = [-1; 2];
         // SAFETY: `fds` points to two writable `RawFd` slots for `socketpair` to fill.
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
-            0
-        );
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0);
         // SAFETY: `socketpair` returned two fresh descriptors owned by this function.
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
     }

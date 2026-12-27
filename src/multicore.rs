@@ -442,7 +442,14 @@ impl OwnerMailbox {
     }
 
     /// Enqueue a token using its prior reservation. The reservation already
-    /// owns the slot credit, so this post cannot fail for lack of capacity.
+    /// owns the slot credit, so a live owner's bounded channel cannot be full.
+    ///
+    /// A disconnected receiver (the owner already exited, so a late foreign
+    /// drop can no longer be processed) consumes the reservation and reports
+    /// success: the retirement is moot once the shard is gone, matching the
+    /// pre-unification dedicated queue, which still accepted a push after its
+    /// consumer stopped. Leaving the reservation's slot credit held would
+    /// leak it into any later accounting.
     fn retire_io_token(&self, token: IoToken) -> bool {
         self.queued_retirements.fetch_add(1, Ordering::AcqRel);
         match self.sender.try_send(CoreMessage::CancelIoToken {
@@ -450,7 +457,15 @@ impl OwnerMailbox {
             reserved: true,
         }) {
             Ok(()) => true,
-            Err(_) => {
+            Err(TrySendError::Disconnected(_)) => {
+                let previous = self.queued_retirements.fetch_sub(1, Ordering::AcqRel);
+                debug_assert!(previous > 0, "queued retirement underflow");
+                let previous = self.reservations.fetch_sub(1, Ordering::AcqRel);
+                debug_assert!(previous > 0, "retirement reservation underflow");
+                self.release_slot();
+                true
+            }
+            Err(TrySendError::Full(_)) => {
                 let previous = self.queued_retirements.fetch_sub(1, Ordering::AcqRel);
                 debug_assert!(previous > 0, "queued retirement underflow");
                 false
@@ -2389,6 +2404,7 @@ impl CpuCore {
                     if let Err(payload) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(release))
                     {
+                        crate::sim::note_task_panic();
                         tracing::error!(
                             core = self.id,
                             "owner-affine release panicked on the owning shard"
@@ -2423,6 +2439,7 @@ impl CpuCore {
         let future = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory)) {
             Ok(future) => Box::pin(DetachedTaskFuture::new(future)),
             Err(payload) => {
+                crate::sim::note_task_panic();
                 tracing::error!(?id, core = self.id, "task recipe construction panicked");
                 drop(payload);
                 return;
@@ -2521,6 +2538,7 @@ impl CpuCore {
                         false // stays in task_queue
                     }
                     Err(payload) => {
+                        crate::sim::note_task_panic();
                         self.local_task_count = self.local_task_count.saturating_sub(1);
                         self.metrics.tasks_completed += 1;
                         tracing::error!("Task {:?} panicked on core {}", task_id, self.id);

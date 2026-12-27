@@ -1,0 +1,119 @@
+id: simulated-filesystem
+title: Simulated persistent filesystem and task-panic oracle for the deterministic simulator
+status: active
+baseline: 3dab84d
+
+# Design / grill
+# - Goal: continue the FoundationDB-style "simulate everything external" direction
+#   by modelling the disk: an in-memory persistent filesystem inside the
+#   deterministic simulator so production AsyncFile / fs namespace APIs run on
+#   the simulator without a real filesystem, VM or backend.
+# - Scope landed:
+#   * src/sim/fs.rs: inode tree (files/dirs/symlinks), name table, path
+#     normalization + symlink resolution (depth limit 40, RESOLVE_NO_SYMLINKS,
+#     RESOLVE_BENEATH), open/create/truncate/append/access modes, positioned
+#     read/write, vectored write, ftruncate, fallocate allocate/punch-hole,
+#     statx metadata from virtual time, fadvise validation, unlink/mkdir/
+#     rename/link/symlink, xattr get/set/remove/list with Linux flags,
+#     structural invariants. Data and links persist across close/reopen.
+#   * src/sim/kernel.rs: SimFdKind::{Pipe, File, ...}, 27 new file/path/xattr
+#     kernel ops dispatched from Op, ReadFile/WriteFile on simulated pipes
+#     (Op::Pipe), placeholder OwnedFd tokens for OpenAt/OpenAt2/Pipe/
+#     FixedFdInstall, canonical fd ids in the trace digest, descriptor lease
+#     retention per in-flight op + production ResourceLedger descriptor
+#     accounting, aligned-buffer-safe read fills via as_mut_ptr +
+#     publish_read_len.
+#   * Task-panic oracle: production CpuCore swallows task/recipe panics; the
+#     three panic-isolation arms call crate::sim::note_task_panic() (a TLS
+#     read no-op outside a simulated run) so a panicking simulated task fails
+#     the run with SimFailure::TaskPanic instead of looking like a clean
+#     completion. ActiveSimGuard keeps the active SimShared per thread.
+# - Not in this batch (next external layers): TCP/UDP network simulation and
+#   production AsyncTcpListener/AsyncTcpStream/AsyncUdpSocket on simulated
+#   descriptors, multi-shard/process scheduling + cross-core messages, HTTP/
+#   gRPC/QUIC facades, crash/restart durability, Splice/Tee, futex/waitid.
+# Architecture audit (MUST #8): production changes are 3 crate::sim::
+# note_task_panic() calls in cold panic-isolation arms (thread-local read;
+# empty outside a simulated run), a 2-line unsafe-comment placement fix in
+# the pre-existing src/io/mod.rs test_support socket_pair helper so the
+# unsafe-audit gate stays CLEAN when caches are cold, and the small
+# OwnerMailbox::retire_io_token disconnected-receiver fix described in
+# Verification (shared-tree gate fix; no new state/atomics/channels). No shared state, locks,
+# atomics, runtime creation, blocking calls, or cross-core traffic added to
+# production paths. Simulator-side placeholder descriptors use an OS
+# /dev/null fd purely as an OwnedFd token (production API returns OwnedFd);
+# the simulated disk never touches the host; every op is single-threaded.
+#
+# Emergent-concept registration (MUST NOT #10) — final:
+# - `src/sim/fs.rs` types: `SimFs`, `Inode`, `NodeKind`, `AccessMode`,
+#   `OpenSpec`, module constants. Necessity = the simulated disk; no public
+#   API.
+# - `SimFdKind` (replaces the pipe-only `SimFd` fields), `SimFd.canonical`,
+#   `SimKernel.next_canonical_fd`, `SimKernel.fs`: necessity = one fd table
+#   spanning pipes/files/placeholders and host-independent trace ids.
+# - `KernOp` file/path/xattr variants and `SimKernel::{execute_control_op,
+#   execute_read_file, execute_write_file, execute_write_vectored,
+#   execute_read_legacy, start_read_file, start_write_file, start_pipe_wait,
+#   alloc_placeholder_fd, create_sim_pipe, file_desc, fd_kind, dir_base,
+#   path_inode, trace_fd, inject_io_error, shape_transfer, outcome_of,
+#   completion_detail}` and free helpers `fill_read_buffer`, `path_str`,
+#   `name_str`: necessity = op coverage for production AsyncFile/fs APIs and
+#   one transfer-shaping path shared with pipes (keeps decision draw order).
+# - `OpEntry.lease: Option<DescriptorLease>`,
+#   `SimKernel::submit_with_lease`, `SimIoProvider::submit_with_descriptor`:
+#   necessity = production AsyncFile/stream ops submit descriptor leases; the
+#   simulator now retains them until terminal completion and drives the
+#   production descriptor-lease ledger (MUST #9 evidence).
+# - `SimFailure::TaskPanic`, `SimShared.task_panic`, `ACTIVE_SIM`,
+#   `ActiveSimGuard`, `sim::note_task_panic`, and the 3 production hook calls:
+#   necessity = production isolates task panics; without the hook a panicking
+#   simulated task silently counted as a clean completion (found while landing
+#   this batch: Buffer offset panic was swallowed).
+# - Tests: 7 new pins in tests/deterministic_sim.rs (18 total).
+# - No new cargo dependency, no production API additions.
+
+allowed_files:
+  - tasks/simulated-filesystem.yaml
+  - src/sim/fs.rs
+  - src/sim/kernel.rs
+  - src/sim/mod.rs
+  - src/multicore.rs
+  - src/io/mod.rs
+  - tests/deterministic_sim.rs
+  - docs/SIMULATOR.md
+  - docs/DECISION_LOG.md
+  - README.md
+  - README_CN.md
+
+validation:
+  - cargo test --test deterministic_sim -- --test-threads=1
+  - just fast
+  - just check
+  - cargo clippy --all-targets --all-features -- -D warnings
+  - ./scripts/check_unsafe_safety.sh
+  - ./scripts/audit_architecture.sh
+  - just docs-audit
+
+## Verification (2026-12-27)
+
+- Host macOS/kqueue `cargo test --test deterministic_sim -- --test-threads=1`:
+  18/18 green (~1.4–1.9 s); existing golden digest unchanged
+  (`0x49526f7afecf06cd`).
+- VM Linux kernel 7.2.12-orbstack-00394-gbecdd6130068: io_uring leg 18/18
+  (1.46 s, fused drain path), epoll leg 18/18 (1.60 s, non-fused path); all
+  golden/determinism assertions identical across platforms.
+- `just fast` green; `just check` green (fmt, clippy default, all-features
+  check, backend compile matrix, full regular suite, docs-audit).
+- `cargo clippy --all-targets --all-features -- -D warnings` clean;
+  `unsafe-audit` CLEAN; `arch-audit` rc=0 (only pre-existing needs-
+  justification items + documented `fill_read_buffer` unsafe); `docs-audit`
+  clean.
+- No leftover processes; placeholder `/dev/null` fds close through the
+  production OwnedFd/lease ownership chain.
+- Shared-tree gate fix (from the concurrent unified-owner-mailbox commit
+  871e64a): a late QUIC retirement posted after the owner shard exited now
+  consumes its reservation and reports success (the disconnected unified
+  mailbox mirrors the old dedicated queue); without it
+  `quic_shutdown_props::guard_drains_bounded_and_visible` panicked in
+  `retire_token` because the reservation slot was refused after the receiver
+  dropped.

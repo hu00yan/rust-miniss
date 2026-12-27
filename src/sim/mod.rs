@@ -4,8 +4,12 @@
 //! (`CpuCore::run_one_turn`: task arena, ready/owner queues, waker delivery,
 //! `IoFuture`/`ReadinessArm` slot protocol, timer wheel, `ResourceLedger`)
 //! against a simulated kernel ([`SimIoProvider`] + [`SimDriver`]) on a virtual
-//! timeline. There are no OS descriptors, threads, wall-clock reads or
-//! syscalls in a run:
+//! timeline. The simulated kernel models a persistent in-memory filesystem,
+//! pipes, synthetic streams, timers and both cancellation protocols; no real
+//! kernel I/O, sockets, filesystem writes, threads or wall-clock reads happen
+//! in a run (an `OwnedFd`-returning completion carries an OS `/dev/null`
+//! placeholder descriptor purely as a token because the production API hands
+//! back `OwnedFd`; the simulated disk itself never touches the host):
 //!
 //! * **Virtual time.** The kernel owns a microsecond clock; the production
 //!   timer path reads it through `crate::clock::now()`, installed per turn with
@@ -35,6 +39,9 @@
 //!     (`SimKernel::check_invariants`) — [`SimFailure::Invariant`].
 //!   - **Oracle:** a workload called [`SimContext::fail`] after its own check
 //!     failed — [`SimFailure::Oracle`].
+//!   - **Task panic:** production `CpuCore` isolates task panics; a panic in
+//!     a simulated task is reported as [`SimFailure::TaskPanic`] instead of
+//!     looking like a clean completion.
 //! * **Replay and shrink.** [`SimReport::decisions`] is the complete journal a
 //!   run consumed. [`Simulator::replay`] feeds it back; [`Simulator::shrink`]
 //!   deletes chunks of the journal while the same failure (same
@@ -52,6 +59,12 @@
 //! | a stranded task is reported, not hung | liveness oracle returns `SimFailure::Stuck` | bounded by `max_steps` | `stuck_workload_is_reported_not_hung` |
 //! | a leaked resource after all tasks finish is reported | quiescence oracle returns `SimFailure::Residue` | none | `residue_is_reported_when_a_task_leaves_a_timer` |
 //! | a failing journal shrinks | `Simulator::shrink` deletes chunks while `failure` is unchanged | bounded attempt budget | `shrink_reduces_a_failing_decision_journal` |
+//! | production `AsyncFile` reads/writes/truncates/allocates/syncs/xattrs over the simulated disk | in-memory inode store, virtual timestamps, `EINVAL`/`EEXIST`/`ENODATA` errno mapping; data persists across close/reopen | none | `production_async_file_roundtrips_on_simulated_disk`, `simulated_file_extended_ops_round_trip` |
+//! | namespace ops and symlink resolution behave like the name model | `UnlinkAt`/`MkdirAt`/`RenameAt`/`LinkAt`/`SymlinkAt` + `OpenAt2` `RESOLVE_NO_SYMLINKS` | none | `simulated_filesystem_namespace_ops_match_name_model` |
+//! | file I/O under injected faults is byte-exact and lease-balanced | short reads/writes, `EIO`, `ENOMEM` rejections; descriptor lease retained per operation and released at terminal | none | `simulated_filesystem_under_faults_preserves_bytes_and_balances_leases` |
+//! | `AsyncFile::pipe` works over a simulated pipe | `Op::Pipe` creates a bounded simulated pipe with placeholder fds | none | `simulated_async_file_pipe_round_trips` |
+//! | a simulated task panic fails the run | `CpuCore` panic-isolation hook records [`SimFailure::TaskPanic`] | none | `task_panic_is_reported_as_failure` |
+//! | filesystem runs replay deterministically | every fs op draw is journaled; canonical fd ids keep the digest host-independent | none | `simulated_filesystem_run_is_seed_deterministic_and_replayable` |
 //!
 //! # Example
 //!
@@ -68,10 +81,11 @@
 //! assert!(report.virtual_time_us >= 2_000);
 //! ```
 
+mod fs;
 mod kernel;
 mod rng;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -86,6 +100,40 @@ use crate::waker::TaskId;
 pub(crate) struct SimShared {
     pub(crate) kernel: RefCell<kernel::SimKernel>,
     pub(crate) failure: RefCell<Option<&'static str>>,
+    /// Set when production `CpuCore` catches a panic from a polled task or
+    /// recipe. Production task panic isolation swallows the panic, so without
+    /// this signal a panicking simulated task would look like a clean
+    /// completion.
+    pub(crate) task_panic: Cell<bool>,
+}
+
+thread_local! {
+    /// Simulator whose turns are executing on this thread, if any.
+    static ACTIVE_SIM: RefCell<Option<Rc<SimShared>>> = const { RefCell::new(None) };
+}
+
+/// Called by the production shard loop's panic-isolation arms. No-op outside a
+/// simulator run (the common production case): the thread-local slot is empty.
+pub(crate) fn note_task_panic() {
+    let active = ACTIVE_SIM.with(|slot| slot.borrow().clone());
+    if let Some(shared) = active {
+        shared.task_panic.set(true);
+    }
+}
+
+struct ActiveSimGuard(Option<Rc<SimShared>>);
+
+impl ActiveSimGuard {
+    fn enter(shared: Rc<SimShared>) -> Self {
+        let previous = ACTIVE_SIM.with(|slot| slot.borrow_mut().replace(shared));
+        Self(previous)
+    }
+}
+
+impl Drop for ActiveSimGuard {
+    fn drop(&mut self) {
+        ACTIVE_SIM.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
 }
 
 /// Configuration for one simulated run.
@@ -158,6 +206,9 @@ pub enum SimFailure {
     Residue,
     /// The step budget ran out before quiescence.
     BudgetExhausted,
+    /// A simulated task (or its construction recipe) panicked; production
+    /// `CpuCore` isolates task panics, so the simulator reports them here.
+    TaskPanic,
 }
 
 /// Outcome of one simulated run.
@@ -223,6 +274,9 @@ impl SimReport {
                 self.snapshot.pending_operations,
                 self.snapshot.timer_count,
             ),
+            Some(SimFailure::TaskPanic) => {
+                "a simulated task panicked (production CpuCore isolates task panics)".to_string()
+            }
         }
     }
 }
@@ -316,6 +370,7 @@ impl Simulator {
         let shared = Rc::new(SimShared {
             kernel: RefCell::new(kernel),
             failure: RefCell::new(None),
+            task_panic: Cell::new(false),
         });
         let provider = SimIoProvider::new(shared.clone());
         let driver = SimDriver::new(shared.clone());
@@ -336,8 +391,13 @@ impl Simulator {
 
     /// One turn of the production single-shard event loop.
     pub fn run(&mut self) -> SimReport {
+        let _active = ActiveSimGuard::enter(self.shared.clone());
         let mut steps = 0u64;
         loop {
+            if self.shared.task_panic.get() {
+                let snapshot = self.core.sim_termination_snapshot();
+                return self.finish(steps, Some(SimFailure::TaskPanic), snapshot);
+            }
             if let Some(tag) = *self.shared.failure.borrow() {
                 let snapshot = self.core.sim_termination_snapshot();
                 return self.finish(steps, Some(SimFailure::Oracle(tag)), snapshot);
