@@ -148,9 +148,10 @@ pub struct MinissUdpSocket {
     /// MUST NOT #1), and a `RefCell`/`Cell` would make the socket non-`Sync` and
     /// break the trait. The token is therefore paired by hand in exactly two
     /// places — `poll_recv` (completion take) and `Drop` (retirement) — and the
-    /// retirement uses the reserved lane so a foreign-thread drop cannot be lost
-    /// to ordinary inbox pressure. The writable arm in `MinissUdpPoller` *does*
-    /// fit the guard (it has `&mut self` access) and is migrated.
+    /// retirement uses a pre-reserved slot on the unified owner mailbox so a
+    /// foreign-thread drop cannot be lost to ordinary message pressure. The
+    /// writable arm in `MinissUdpPoller` *does* fit the guard (it has `&mut self`
+    /// access) and is migrated.
     recv_token: AtomicU64,
     retirement_reserved: AtomicBool,
     owner_core: AtomicUsize,
@@ -174,8 +175,8 @@ fn capture_shard(slot: &OnceLock<CoreHandle>) {
 }
 
 /// Reserve bounded capacity before submitting each QUIC I/O token. The owner
-/// shard's retirement lane can then accept exactly one cross-thread cancel for
-/// every admitted token, even when the ordinary inbox is full.
+/// shard's unified mailbox reservation can then accept exactly one cross-thread
+/// cancel for every admitted token, even when ordinary posts are saturated.
 fn reserve_retirement(owner_shard: &OnceLock<CoreHandle>) -> io::Result<CoreHandle> {
     let handle = owner_shard
         .get()
@@ -220,13 +221,13 @@ fn release_retirement(owner_shard: &OnceLock<CoreHandle>, reserved: &AtomicBool)
 }
 
 /// Retire `token` on the shard that owns it. Each successful QUIC operation
-/// already owns a capacity reservation, so cross-shard drop never blocks and
-/// never competes with ordinary bounded mailbox traffic.
+/// already owns a mailbox slot reservation, so cross-shard drop never blocks
+/// and never competes with ordinary mailbox traffic.
 fn retire_token(owner_shard: &OnceLock<CoreHandle>, reserved: &AtomicBool, token: IoToken) {
     if let Some(handle) = owner_shard.get() {
         if reserved.swap(false, Ordering::AcqRel) {
-            // A full retirement queue would violate the admission reservation
-            // invariant: queued tokens cannot outnumber all outstanding slots.
+            // A full mailbox would violate the admission reservation invariant:
+            // held reservations cannot outnumber the mailbox slots they own.
             assert!(
                 handle.retire_io_token(token),
                 "reserved QUIC retirement slot was unavailable"
@@ -491,8 +492,9 @@ impl MinissUdpPoller {
 
 // No `Drop` impl: the writable arm's guard owns retirement. Dropping the poller
 // drops `arm`, whose `Drop` retires the registration in place on the owning
-// shard or hands it to the reserved retirement lane from another thread — the
-// same two routes the hand-written `Drop` used, now with no pairing to forget.
+// shard or hands it to its pre-reserved slot on the unified owner mailbox from
+// another thread — the same two routes the hand-written `Drop` used, now with no
+// pairing to forget.
 
 impl UdpPoller for MinissUdpPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -548,8 +550,8 @@ impl UdpPoller for MinissUdpPoller {
             // The guard owns the arm: its `Future` is the completion consumer and
             // its `Drop` is the retirement path. Polling it here is the whole
             // hand-written take-completion / store-waker pair, and dropping the
-            // poller drops the arm, which retires it in place or hands it to the
-            // reserved retirement lane.
+            // poller drops the arm, which retires it in place or hands it to its
+            // pre-reserved slot on the unified owner mailbox.
             if this.arm.is_some() {
                 let polled = {
                     let arm = this.arm.as_mut().expect("checked above");

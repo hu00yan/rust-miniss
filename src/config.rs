@@ -5,10 +5,13 @@
 
 use std::time::Duration;
 
-/// Capacity shared by each shard's bounded cross-CPU inbox and I/O-retirement lane.
+/// Capacity of each shard's bounded cross-CPU owner mailbox, shared by ordinary
+/// control messages, owner-routed cleanup, and pre-reserved I/O-retirement
+/// slots.
 ///
 /// This is a compile-time capacity, not a runtime tuning knob. Keep its use in
-/// sync with `MultiCoreRuntime` so the documented value matches actual backpressure.
+/// sync with the unified `OwnerMailbox` so the documented value matches actual
+/// backpressure.
 pub const CROSS_CPU_CHANNEL_CAPACITY: usize = 4096;
 
 /// Default io_uring SQ/CQ ring entry count per shard.

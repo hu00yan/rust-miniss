@@ -171,13 +171,14 @@ report it at shutdown.
 
 The opt-in reserved route (`arm_readiness_reserved` +
 `RetirementReservation`, used by the QUIC poller) also adds no ledger counter.
-It changes only *which* bounded owner lane receives a foreign-thread token — the
-pre-reserved retirement lane instead of the ordinary inbox — and the terminal
-reclaim is the same backend release point. The reservation itself is admission
-capacity, not a resource: it is visible through
-`CoreHandle::io_retirement_counts()` as `(queue_len, reservations)` and is
-released exactly once (in place on completion/owner-thread retirement, or by the
-owner after it processes a reserved hand-off).
+It changes only *how* a foreign-thread token enters the shard's single bounded
+owner mailbox — a pre-reserved slot credit on the same channel instead of a
+best-effort ordinary post — and the terminal reclaim is the same backend release
+point. The reservation itself is admission capacity, not a resource: it is
+visible through `CoreHandle::io_retirement_counts()` as
+`(queued_retirements, reservations)` and is released exactly once (in place on
+completion/owner-thread retirement, or by the owner after it processes a
+reserved hand-off).
 
 ### Consumer: the user-space chaos suite
 

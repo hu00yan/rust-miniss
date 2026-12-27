@@ -27,9 +27,10 @@ const RETIRE_BOUND: Duration = Duration::from_secs(1);
 /// Chain under test: a pending QUIC receive is registered on the owner shard,
 /// the owner thread is blocked, a foreign thread saturates the ordinary inbox
 /// and then drops the last socket `Arc`. The retirement must still complete
-/// through the bounded `IoRetirementMailbox` — the receive reserved one slot
-/// there at registration — and the retirement ledger must clear to zero once
-/// the owner processes the queued token.
+/// through the unified owner mailbox — the receive reserved one slot credit
+/// there at registration, so ordinary posts stop one short of capacity — and
+/// the retirement ledger must clear to zero once the owner processes the
+/// queued token.
 #[test]
 fn cross_shard_socket_drop_retires_while_owner_inbox_is_saturated_with_recipes() {
     let runtime = MultiCoreRuntime::new(Some(2)).expect("two worker shards");
@@ -114,15 +115,15 @@ fn cross_shard_socket_drop_retires_while_owner_inbox_is_saturated_with_recipes()
     assert!(ordinary_inbox_full, "ordinary inbox did not reach capacity");
 
     // Drop the last socket Arc from a foreign thread while the ordinary inbox
-    // is full. The token must land in the bounded retirement mailbox — never
-    // the saturated ordinary inbox — and stay there, unreleased, until the
-    // owner is freed to process it.
+    // is saturated. The token uses the slot credit reserved at registration
+    // and stays queued on the unified owner mailbox until the owner is freed to
+    // process it.
     drop(registered_socket);
     assert_eq!(
         handle.io_retirement_counts(),
         (1, 1),
-        "cross-shard drop must queue exactly one reserved token in the \
-         retirement mailbox while the owner is blocked"
+        "cross-shard drop must queue exactly one reserved token on the unified \
+         owner mailbox while the owner is blocked"
     );
 
     release_tx.send(()).expect("release owner shard");

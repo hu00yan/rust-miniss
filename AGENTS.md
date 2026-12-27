@@ -234,8 +234,14 @@ cargo-mutants，`--file src/quic.rs --file src/multicore.rs`，`--timeout 60`
      `MultiCoreRuntime::notify_core` 是唯一入口，`CoreWakeup` 文档登记
      {thread unpark + `WorkerSleepGate` + eventfd（Linux）/ interrupt（非 Linux）}
      为一次 shard wake 的成对信号（先发布、再 unpark、再门控 eventfd）。
-   - `IoRetirementMailbox`：**open（保留）**——QUIC io 退役的独立有界通道，去留
-     待统一 OwnerMailbox 机制落地时按账本决定（`docs/DECISION_LOG.md` 2026-11-07 条）。
+   - `IoRetirementMailbox`：**已关闭（2026-12-27）**——独立有界退休通道已并入
+     统一 OwnerMailbox：所有 owner 路由消息（含预留退休 token）走同一条有界
+     `CoreMessage` 通道，`retire_io_token` 用 `CancelIoToken { reserved: true }`，
+     预留句柄改为同一通道的 slot credit（`OwnerMailbox` 槽位账本）；保留路由的
+     “普通消息压力下不可丢”语义由 pin 钉住（`multicore::tests::
+     unified_owner_mailbox_reserves_a_retirement_slot_against_ordinary_pressure`、
+     `quic_tests::cross_shard_socket_drop_retires_while_owner_inbox_is_saturated_with_recipes`、
+     `readiness_guard_cross_thread::reserved_arm_foreign_drop_uses_the_retirement_lane`）。
 
 ---
 

@@ -46,16 +46,17 @@
 //! | dropped on | route | accounting |
 //! |---|---|---|
 //! | the arming thread | `CpuIoState::cancel_and_discard` in place | the backend's existing release point counts the lease and the pending op exactly once |
-//! | another thread, reserved lane | [`RetirementReservation`] hands the token to the owner's bounded retirement lane | the owner runs the same terminal-reclaim path and releases the reservation after it |
-//! | another thread, shard known | bounded [`CoreMessage::CancelIoToken`] post to the owner shard's inbox | the owner runs the same terminal-reclaim path on its next message turn |
+//! | another thread, reserved slot | [`RetirementReservation`] hands the token to the owner's pre-reserved slot on the unified owner mailbox | the owner runs the same terminal-reclaim path and releases the reservation after it |
+//! | another thread, shard known | bounded [`CoreMessage::CancelIoToken`] post to the owner shard's unified owner mailbox | the owner runs the same terminal-reclaim path on its next message turn |
 //! | another thread, no shard handle | recorded through [`unrouted_readiness_arm_releases`] plus a `tracing::error!`, and left visible to the ledger's quiescence half | the arm stays in the backend tables, so `is_balanced_and_empty()` reports it at shutdown |
 //!
-//! The reserved-lane row exists for callers whose admission control already
+//! The reserved-slot row exists for callers whose admission control already
 //! reserves cross-thread retirement capacity before submitting (the QUIC
-//! poller). It is the same terminal-reclaim path as the ordinary inbox route;
-//! the only difference is that the reservation makes the post infallible, so a
-//! foreign-thread drop cannot be lost to ordinary inbox pressure. A caller that
-//! does not reserve uses the ordinary route and gets the same accounting.
+//! poller). It is the same mailbox and the same terminal-reclaim path as the
+//! ordinary inbox route; the only difference is that the reservation claims one
+//! slot credit of the unified mailbox up front, so a foreign-thread drop cannot
+//! be lost to ordinary message pressure. A caller that does not reserve uses
+//! the ordinary route and gets the same accounting.
 //!
 //! The last row is the failing-but-observable route MUST #9 requires (a
 //! swallowed cleanup failure is what MUST #9 forbids, silence is not allowed);
@@ -67,8 +68,8 @@
 //!
 //! Nothing here creates a runtime, takes a lock, or touches a global: arm-time
 //! capture is two thread-local reads, the owner route is a shard-local state
-//! machine, and the foreign routes are the shard's existing bounded inbox and
-//! its pre-reserved retirement lane.
+//! machine, and the foreign routes are the shard's one bounded owner mailbox —
+//! as an ordinary message or with a pre-reserved slot in the same channel.
 //!
 //! # Semantics mapping (AGENTS.md MUST #10)
 //!
@@ -77,8 +78,8 @@
 //! | `arm_readiness` returns only with the registration owned | the returned [`ReadinessArm`] is the sole owner of the armed registration and its descriptor lease | never waits; a rejected submit returns `Err` with no guard and no backend entry | `readiness_guard_abandon::rejected_arm_leaves_no_registration` |
 //! | dropping an unawaited arm retires it | `cancel_and_discard` on the owner shard, or the bounded owner message, or the recorded unroutable route | readiness backend: retired when `Drop` returns; io_uring: retired at the cancellation CQE, i.e. by the next owner drain | `readiness_guard_abandon::dropping_an_armed_guard_without_awaiting_retires_the_registration` |
 //! | awaiting a ready arm releases it exactly once | the completion take clears the cpu slot; `Drop` then no-ops (`is_released`) | never waits twice: the second `poll` after `Ready` is unreachable by construction (linear ownership) | `readiness_guard_abandon::awaiting_a_ready_arm_releases_exactly_once` |
-//! | a foreign-thread drop is routed | `CoreMessage::CancelIoToken` to the owning shard, then the same terminal-reclaim path | bounded post, never blocks; the owner retires on its next message turn | `readiness_guard_cross_thread::foreign_thread_drop_reaches_the_owner_shard` |
-//! | a reserved arm's foreign-thread drop is routed infallibly | the pre-reserved slot on the owner's retirement lane, then the same terminal-reclaim path | bounded post that cannot fail while the reservation is held; the owner releases the reservation after the reclaim | `readiness_guard_cross_thread::reserved_arm_foreign_drop_uses_the_retirement_lane` |
+//! | a foreign-thread drop is routed | `CoreMessage::CancelIoToken { reserved: false }` on the unified owner mailbox, then the same terminal-reclaim path | bounded post, never blocks; the owner retires on its next message turn | `readiness_guard_cross_thread::foreign_thread_drop_reaches_the_owner_shard` |
+//! | a reserved arm's foreign-thread drop is routed infallibly | the pre-reserved slot credit on the same unified owner mailbox, then the same terminal-reclaim path | bounded post that cannot fail for capacity while the reservation is held; the owner releases the reservation after the reclaim | `readiness_guard_cross_thread::reserved_arm_foreign_drop_uses_the_retirement_lane` |
 //! | an unroutable drop is observable | counter + `tracing::error!` at drop, and the ledger's quiescence half at shutdown | never blocks and never lies: the arm stays in the tables and is reported | `readiness_guard_cross_thread::unroutable_drop_is_recorded_and_never_silent` |
 //!
 //! # ResourceLedger interaction
@@ -105,19 +106,19 @@ use crate::cpu::{current_task_id, try_with_io_state, with_io_state, CpuIoState};
 use crate::io::{CompletionKind, IoError, IoToken, Op};
 use crate::multicore::{current_core_handle, CoreHandle, CoreMessage};
 
-/// A pre-reserved slot on a shard's bounded cross-thread retirement lane.
+/// A pre-reserved slot on a shard's bounded unified owner mailbox.
 ///
 /// Callers whose admission control reserves retirement capacity before
 /// submitting (the QUIC poller) pass one of these to
 /// [`arm_readiness_reserved`]. The guard then hands a foreign-thread drop to
-/// that lane instead of the ordinary bounded inbox, so the drop cannot be lost
-/// to ordinary inbox pressure — the same guarantee the hand-written QUIC
-/// lifecycle had, now owned by the guard.
+/// the mailbox carrying this reservation instead of the ordinary best-effort
+/// post, so the drop cannot be lost to ordinary message pressure — the same
+/// guarantee the hand-written QUIC lifecycle had, now owned by the guard.
 ///
 /// The reservation is released exactly once: in place when the arm completes or
-/// is retired on its owner thread, or by the owner's retirement lane after it
-/// processes a foreign-thread hand-off. It is not a ledger counter; it is
-/// admission capacity, so it never appears in [`crate::io::ResourceBalanceSnapshot`].
+/// is retired on its owner thread, or by the owner after it processes a
+/// foreign-thread hand-off. It is not a ledger counter; it is admission
+/// capacity, so it never appears in [`crate::io::ResourceBalanceSnapshot`].
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct RetirementReservation {
@@ -126,9 +127,9 @@ pub struct RetirementReservation {
 }
 
 impl RetirementReservation {
-    /// Reserve one slot on `shard`'s bounded retirement lane.
+    /// Reserve one slot on `shard`'s bounded unified owner mailbox.
     ///
-    /// Returns `None` when the lane is at capacity. The caller must not submit
+    /// Returns `None` when the mailbox is at capacity. The caller must not submit
     /// the operation in that case: the reservation *is* the admission control
     /// that makes the later foreign-thread drop infallible.
     #[doc(hidden)]
@@ -151,11 +152,11 @@ impl RetirementReservation {
         }
     }
 
-    /// Hand the token to the owner's retirement lane, consuming the reservation.
+    /// Hand the token to the owner's mailbox, consuming the reservation.
     ///
     /// The owner releases the reservation after it runs the terminal reclaim, so
-    /// this side must not release it. Returns `false` only if the lane rejected
-    /// the token, which cannot happen while the reservation is held; the caller
+    /// this side must not release it. Returns `false` only if the mailbox rejected
+    /// the token, which cannot happen for capacity while the reservation is held; the caller
     /// then falls back to the ordinary inbox route and the reservation is
     /// released here so it cannot leak.
     fn hand_to_owner(&mut self, token: IoToken) -> bool {
@@ -205,8 +206,8 @@ pub fn unrouted_readiness_arm_releases() -> u64 {
 pub enum ReleaseRoute {
     /// Retired in place: the drop ran on the arming shard.
     OwnerThread,
-    /// Routed to the owning shard through its bounded inbox or its reserved
-    /// retirement lane.
+    /// Routed to the owning shard through its unified owner mailbox (ordinary
+    /// post or pre-reserved slot).
     OwnerShardMessage,
     /// No route existed; recorded (see [`unrouted_readiness_arm_releases`]).
     Unrouted,
@@ -258,9 +259,9 @@ impl ArmOwner {
             // shard's message loop may still be draining, and if it is not, the
             // failure is recorded rather than swallowed.
         }
-        // A reserved arm hands its token to the owner's retirement lane, which
-        // cannot be full while the reservation is held. This is the same
-        // terminal-reclaim path as the ordinary inbox route, with the post made
+        // A reserved arm hands its token to the unified owner mailbox using the
+        // slot credit it holds, so capacity cannot reject it. This is the same
+        // terminal-reclaim path as the ordinary route, with the post made
         // infallible by the caller's admission control.
         if let Some(reservation) = reservation {
             if reservation.hand_to_owner(token) {
@@ -268,7 +269,10 @@ impl ArmOwner {
             }
         }
         if let Some(shard) = &self.shard {
-            if shard.post(CoreMessage::CancelIoToken { token }) {
+            if shard.post(CoreMessage::CancelIoToken {
+                token,
+                reserved: false,
+            }) {
                 return ReleaseRoute::OwnerShardMessage;
             }
         }
@@ -434,13 +438,13 @@ pub fn arm_readiness(state: &CpuIoState, fd: RawFd, events: u32) -> Result<Readi
 }
 
 /// Arm a one-shot readiness registration whose foreign-thread retirement is
-/// backed by a pre-reserved slot on the owner shard's bounded retirement lane.
+/// backed by a pre-reserved slot on the owner shard's unified owner mailbox.
 ///
 /// This is [`arm_readiness`] plus the admission guarantee the QUIC poller needs:
 /// the caller reserves capacity *before* submitting, so a later drop on another
-/// thread hands the token to that lane instead of competing with ordinary inbox
-/// traffic. The guard owns the reservation and releases it exactly once — in
-/// place on completion or owner-thread retirement, or on the owner after it
+/// thread hands the token to that slot instead of competing with ordinary
+/// mailbox traffic. The guard owns the reservation and releases it exactly once —
+/// in place on completion or owner-thread retirement, or on the owner after it
 /// processes a foreign-thread hand-off.
 ///
 /// A rejected submission releases the reservation before returning `Err`, so a

@@ -57,10 +57,6 @@ type IoCompletion = (IoToken, std::result::Result<CompletionKind, IoError>);
 // explicitly `!Send` so the API cannot accidentally migrate shard-local
 // state through the cross-core message path.
 type LocalSpawn = (TaskId, Pin<Box<dyn Future<Output = ()>>>);
-/// Maximum number of outstanding QUIC tokens per shard that can require
-/// cross-thread retirement. Each token reserves one slot before submission,
-/// so every accepted retirement has guaranteed bounded queue capacity.
-const IO_RETIREMENT_QUEUE_CAPACITY: usize = crate::config::CROSS_CPU_CHANNEL_CAPACITY;
 const LOCAL_SPAWN_QUEUE_CAPACITY: usize = 65_536;
 
 /// Bounded owner-thread reaping rounds used after asking the kernel to cancel
@@ -321,43 +317,54 @@ impl CoreWakeup {
     }
 }
 
-/// A shard's reserved I/O retirement lane, valid from any thread.
+/// One shard's bounded owner mailbox, valid from any thread.
 ///
-/// QUIC registrations reserve capacity before submitting an operation; a
-/// reserved retirement therefore cannot be lost to ordinary inbox pressure.
-/// The ordinary sender is present only in tests that fill the inbox deliberately.
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct CoreHandle {
+/// Every cross-thread owner-routed message — task recipes, timer cancels,
+/// affine releases, shutdown, and I/O token retirements — travels through this
+/// single bounded channel. The slot budget (`CROSS_CPU_CHANNEL_CAPACITY`) is
+/// shared: a queued message, a send in progress, or an outstanding I/O
+/// retirement reservation each holds one credit. `reserve_io_retirement` claims
+/// a credit before the operation is submitted, so a later foreign-thread drop
+/// can enqueue its token even while ordinary posts are saturated: ordinary
+/// posts are admitted only while the shared budget has room.
+///
+/// The three counters are this mailbox's own bounded-queue accounting (the
+/// same role crossbeam plays for its internal indices); the owner shard is the
+/// only consumer of the channel. No lock is taken and no runtime is created.
+struct OwnerMailbox {
     sender: Sender<CoreMessage>,
-    retirement: Arc<IoRetirementMailbox>,
-    wakeup: Arc<CoreWakeup>,
-    thread: thread::Thread,
-}
-
-// Architecture audit: one bounded lock-free queue and atomic credit counter
-// per shard; no mutex, runtime creation, or blocking enqueue. Cross-core traffic
-// is limited to reserved token-retirement messages, not task migration.
-struct IoRetirementMailbox {
-    queue: ArrayQueue<IoToken>,
+    /// Slot credits in use: queued messages, sends in progress, and
+    /// outstanding retirement reservations.
+    slots: AtomicUsize,
+    /// Outstanding I/O-retirement reservations (a subset of `slots`).
     reservations: AtomicUsize,
+    /// Reserved retirement tokens currently queued on the channel.
+    queued_retirements: AtomicUsize,
 }
 
-impl IoRetirementMailbox {
-    fn new() -> Self {
-        Self {
-            queue: ArrayQueue::new(IO_RETIREMENT_QUEUE_CAPACITY),
-            reservations: AtomicUsize::new(0),
-        }
+impl OwnerMailbox {
+    /// Create the mailbox's bounded channel, returning the shared mailbox for
+    /// senders and the owner-side receiver.
+    fn new() -> (Arc<Self>, Receiver<CoreMessage>) {
+        let (sender, receiver) = bounded(crate::config::CROSS_CPU_CHANNEL_CAPACITY);
+        (
+            Arc::new(Self {
+                sender,
+                slots: AtomicUsize::new(0),
+                reservations: AtomicUsize::new(0),
+                queued_retirements: AtomicUsize::new(0),
+            }),
+            receiver,
+        )
     }
 
-    fn reserve(&self) -> bool {
-        let mut current = self.reservations.load(Ordering::Acquire);
+    fn acquire_slot(&self) -> bool {
+        let mut current = self.slots.load(Ordering::Acquire);
         loop {
-            if current == IO_RETIREMENT_QUEUE_CAPACITY {
+            if current >= crate::config::CROSS_CPU_CHANNEL_CAPACITY {
                 return false;
             }
-            match self.reservations.compare_exchange_weak(
+            match self.slots.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
@@ -369,12 +376,123 @@ impl IoRetirementMailbox {
         }
     }
 
-    fn release(&self) {
+    fn release_slot(&self) {
+        let previous = self.slots.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "owner mailbox slot underflow");
+    }
+
+    /// Admit and enqueue one ordinary message. Returns `Full` when every slot
+    /// credit is in use (queued messages, sends in progress, or reservations),
+    /// `Disconnected` when the worker's receiver is gone.
+    fn try_post(&self, message: CoreMessage) -> std::result::Result<(), TrySendError<CoreMessage>> {
+        if !self.acquire_slot() {
+            return Err(TrySendError::Full(message));
+        }
+        match self.sender.try_send(message) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.release_slot();
+                Err(error)
+            }
+        }
+    }
+
+    /// Blocking retry for the startup-failure shutdown path only; never
+    /// called from a worker or request path.
+    fn send_blocking(&self, mut message: CoreMessage) {
+        loop {
+            match self.try_post(message) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(returned)) => {
+                    message = returned;
+                    thread::yield_now();
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.sender.len()
+    }
+
+    fn io_retirement_counts(&self) -> (usize, usize) {
+        (
+            self.queued_retirements.load(Ordering::Acquire),
+            self.reservations.load(Ordering::Acquire),
+        )
+    }
+
+    /// Reserve a guaranteed slot before submitting a token that may need to be
+    /// retired from another thread. Returns false rather than blocking when
+    /// the shared bounded mailbox is at capacity.
+    fn reserve_io_retirement(&self) -> bool {
+        if !self.acquire_slot() {
+            return false;
+        }
+        self.reservations.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Release a reservation when its operation completes or is cancelled on
+    /// its owner shard.
+    fn release_io_retirement(&self) {
         let previous = self.reservations.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous > 0, "retirement reservation underflow");
+        self.release_slot();
+    }
+
+    /// Enqueue a token using its prior reservation. The reservation already
+    /// owns the slot credit, so this post cannot fail for lack of capacity.
+    fn retire_io_token(&self, token: IoToken) -> bool {
+        self.queued_retirements.fetch_add(1, Ordering::AcqRel);
+        match self.sender.try_send(CoreMessage::CancelIoToken {
+            token,
+            reserved: true,
+        }) {
+            Ok(()) => true,
+            Err(_) => {
+                let previous = self.queued_retirements.fetch_sub(1, Ordering::AcqRel);
+                debug_assert!(previous > 0, "queued retirement underflow");
+                false
+            }
+        }
+    }
+
+    fn has_queued_retirement(&self) -> bool {
+        self.queued_retirements.load(Ordering::Acquire) > 0
+    }
+
+    /// Owner-side receipt bookkeeping: release the message's slot credit, and
+    /// for a reserved retirement release its reservation after the terminal
+    /// reclaim.
+    fn finish_message(&self, reserved: bool) {
+        if reserved {
+            let previous = self.queued_retirements.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(previous > 0, "queued retirement underflow");
+            let previous = self.reservations.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(previous > 0, "retirement reservation underflow");
+        }
+        self.release_slot();
     }
 }
 
+/// A shard's owner mailbox and wake transport, valid from any thread.
+///
+/// A caller that pre-reserves an I/O retirement slot through this handle gets a
+/// guaranteed slot on the same bounded mailbox every other owner-routed message
+/// uses; the reservation is released when the operation completes on its owner
+/// shard or when the owner processes the reserved token.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct CoreHandle {
+    mailbox: Arc<OwnerMailbox>,
+    wakeup: Arc<CoreWakeup>,
+    thread: thread::Thread,
+}
+
+// Architecture audit: one bounded channel and its slot-credit atomics per
+// shard; no mutex, runtime creation, or blocking enqueue. Cross-core traffic is
+// limited to owner-routed messages, not task migration.
 impl CoreHandle {
     /// One shard wake (the registered single wake concept; see
     /// [`CoreWakeup`]): the message/state publication has already happened
@@ -389,7 +507,7 @@ impl CoreHandle {
     /// Queue an ordinary bounded message for the shard and wake it.
     #[doc(hidden)]
     pub fn post(&self, message: CoreMessage) -> bool {
-        if self.sender.try_send(message).is_err() {
+        if self.mailbox.try_post(message).is_err() {
             return false;
         }
         self.wake();
@@ -398,29 +516,26 @@ impl CoreHandle {
 
     #[doc(hidden)]
     pub fn io_retirement_counts(&self) -> (usize, usize) {
-        (
-            self.retirement.queue.len(),
-            self.retirement.reservations.load(Ordering::Acquire),
-        )
+        self.mailbox.io_retirement_counts()
     }
 
     /// Reserve a guaranteed slot before submitting a token that may need to be
     /// retired from another thread. Returns false rather than blocking when
     /// all bounded retirement capacity is in use.
     pub(crate) fn reserve_io_retirement(&self) -> bool {
-        self.retirement.reserve()
+        self.mailbox.reserve_io_retirement()
     }
 
     /// Release a reservation when its operation completes or is cancelled on
     /// its owner shard.
     pub(crate) fn release_io_retirement(&self) {
-        self.retirement.release();
+        self.mailbox.release_io_retirement();
     }
 
-    /// Post a token using its prior reservation. The queue cannot be full here:
-    /// each queued token owns one of the queue's capacity reservations.
+    /// Post a token using its prior reservation. The mailbox cannot be full
+    /// for it: the reservation already holds the token's slot credit.
     pub(crate) fn retire_io_token(&self, token: IoToken) -> bool {
-        if self.retirement.queue.push(token).is_err() {
+        if !self.mailbox.retire_io_token(token) {
             return false;
         }
         self.wake();
@@ -528,7 +643,12 @@ pub enum CoreMessage {
     /// Posted by the owner of the underlying resource when that owner is
     /// dropped from another thread: the token names backend state that only the
     /// owning shard may touch, so it cannot be retired where the drop happens.
-    CancelIoToken { token: IoToken },
+    /// Both the best-effort route and the pre-reserved route
+    /// (`RetirementReservation`) use this one message on the unified owner
+    /// mailbox; `reserved` marks a token whose slot credit came from a
+    /// reservation, so the owner releases that reservation after the terminal
+    /// reclaim.
+    CancelIoToken { token: IoToken, reserved: bool },
     /// Cancel a timer entry on the shard whose wheel holds it.
     ///
     /// Posted by a `SleepFuture` that registered on this shard's wheel but is
@@ -574,12 +694,12 @@ pub type OwnerReleaseRecipe = Box<dyn FnOnce() + Send>;
 /// [`CoreMessage::CancelTimer`] back to the owning core (the same
 /// owner-routing shape as `CancelIoToken`) and wakes it.
 fn build_timer_cancel_outbox(
-    sender: Sender<CoreMessage>,
+    mailbox: Arc<OwnerMailbox>,
     wakeup: &Arc<CoreWakeup>,
 ) -> crate::cpu::TimerCancelOutbox {
     let wakeup = wakeup.clone();
     Arc::new(move |id| {
-        if sender.try_send(CoreMessage::CancelTimer { id }).is_err() {
+        if mailbox.try_post(CoreMessage::CancelTimer { id }).is_err() {
             // Inbox full (backpressure) or worker gone: the entry stays in the
             // wheel until it fires naturally and wakes a dead waker —
             // semantically safe, only the termination snapshot may lag.
@@ -594,9 +714,10 @@ impl std::fmt::Debug for CoreMessage {
         match self {
             Self::StartTask { id, .. } => f.debug_struct("StartTask").field("id", id).finish(),
             Self::Shutdown => write!(f, "Shutdown"),
-            Self::CancelIoToken { token } => f
+            Self::CancelIoToken { token, reserved } => f
                 .debug_struct("CancelIoToken")
                 .field("token", token)
+                .field("reserved", reserved)
                 .finish(),
             Self::CancelTimer { id } => f.debug_struct("CancelTimer").field("id", id).finish(),
             Self::OwnerRelease { .. } => f.debug_struct("OwnerRelease").finish(),
@@ -1223,9 +1344,9 @@ pub struct CpuCore {
     owner_ready_queue: Vec<OwnerCompletion>,
     /// Message inbox from other cores
     message_inbox: Receiver<CoreMessage>,
-    /// Reserved cross-thread QUIC retirements; independent of ordinary inbox
-    /// pressure and consumed only by this owning shard.
-    retirement: Arc<IoRetirementMailbox>,
+    /// The owner-side view of the same bounded mailbox channel: its slot-credit
+    /// accounting is released as each message is received.
+    mailbox: Arc<OwnerMailbox>,
     /// Startup acknowledgement held until owner-thread TLS/driver context is
     /// installed by `run`.
     ready_sender: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
@@ -1324,7 +1445,7 @@ impl CpuCore {
         metrics_slot: Arc<CachePadded<CoreMetricsSlot>>,
         #[cfg(target_os = "linux")] sleep_gate: Arc<WorkerSleepGate>,
         message_inbox: Receiver<CoreMessage>,
-        retirement: Arc<IoRetirementMailbox>,
+        mailbox: Arc<OwnerMailbox>,
         ready_sender: std::sync::mpsc::Sender<std::result::Result<(), String>>,
         timer_cancel_outbox: crate::cpu::TimerCancelOutbox,
         park_timeout: Duration,
@@ -1346,7 +1467,7 @@ impl CpuCore {
             overflow_hint: Arc::new(AtomicBool::new(false)),
             owner_ready_queue: Vec::with_capacity(256),
             message_inbox,
-            retirement,
+            mailbox,
             ready_sender: Some(ready_sender),
             timer_wheel: TimerWheel::new(1024, 1),
             timer_cancel_outbox,
@@ -1690,7 +1811,7 @@ impl CpuCore {
             if self.draining
                 || self.ready_queue.is_empty()
                 || self.message_poll_ticks == 0
-                || !self.retirement.queue.is_empty()
+                || self.mailbox.has_queued_retirement()
             {
                 work_done |= self.drain_inbox();
                 self.message_poll_ticks = if self.ready_queue.len() < 8 {
@@ -1863,7 +1984,6 @@ impl CpuCore {
                 && self.local_task_count == 0
                 && self.ready_queue.is_empty()
                 && self.message_inbox.is_empty()
-                && self.retirement.queue.is_empty()
                 && driver.pending_operation_count() == 0
             {
                 break;
@@ -1875,7 +1995,6 @@ impl CpuCore {
                 && self.local_task_count == 0
                 && self.ready_queue.is_empty()
                 && self.message_inbox.is_empty()
-                && self.retirement.queue.is_empty()
                 && driver.pending_operation_count() == 0
             {
                 break;
@@ -1948,7 +2067,7 @@ impl CpuCore {
                 if self.draining
                     || self.ready_queue.is_empty()
                     || self.message_poll_ticks == 0
-                    || !self.retirement.queue.is_empty()
+                    || self.mailbox.has_queued_retirement()
                 {
                     work_done |= self.drain_inbox();
                     self.message_poll_ticks = if self.ready_queue.len() < 8 {
@@ -1995,7 +2114,6 @@ impl CpuCore {
                 && self.local_task_count == 0
                 && self.ready_queue.is_empty()
                 && self.message_inbox.is_empty()
-                && self.retirement.queue.is_empty()
                 && self.io_state.io_backend.pending_operation_count() == 0
             {
                 break;
@@ -2059,7 +2177,6 @@ impl CpuCore {
                 && self.local_task_count == 0
                 && self.ready_queue.is_empty()
                 && self.message_inbox.is_empty()
-                && self.retirement.queue.is_empty()
                 && self.io_state.io_backend.pending_operation_count() == 0
             {
                 break;
@@ -2103,8 +2220,7 @@ impl CpuCore {
         park_timeout: Duration,
     ) -> Self {
         let (ready_sender, _ready_receiver) = std::sync::mpsc::channel();
-        let (_inbox_sender, message_inbox) = crossbeam_channel::bounded(16);
-        let retirement = Arc::new(IoRetirementMailbox::new());
+        let (mailbox, message_inbox) = OwnerMailbox::new();
         let shutdown = Arc::new(AtomicBool::new(false));
         let force_shutdown = Arc::new(AtomicBool::new(false));
         let ready_hint = Arc::new(CachePadded::new(AtomicUsize::new(0)));
@@ -2126,7 +2242,7 @@ impl CpuCore {
             metrics_slot,
             Arc::new(WorkerSleepGate::new()),
             message_inbox,
-            retirement,
+            mailbox,
             ready_sender,
             timer_cancel_outbox,
             park_timeout,
@@ -2144,7 +2260,7 @@ impl CpuCore {
             ready_hint,
             metrics_slot,
             message_inbox,
-            retirement,
+            mailbox,
             ready_sender,
             timer_cancel_outbox,
             park_timeout,
@@ -2241,84 +2357,31 @@ impl CpuCore {
 
         // Process more messages when the shard is idle; back off when it is busy.
         while processed < max_messages {
-            if let Some(token) = self.retirement.queue.pop() {
-                // SAFETY: each reservation belongs to a token submitted by
-                // this shard, and only this owner thread mutates backend state.
-                unsafe { self.io_state.cancel_and_discard(token) };
-                self.retirement.release();
-                processed += 1;
-                continue;
-            }
-            match self.message_inbox.try_recv() {
-                Ok(CoreMessage::StartTask { id, factory }) => {
-                    tracing::debug!(
-                        "Core {} got start recipe {:?}, {} ready",
-                        self.id,
-                        id,
-                        self.ready_queue.len()
-                    );
-                    // Construct ON this shard: the future may hold non-Send
-                    // shard-local state; it never crosses threads again. The
-                    // DetachedTaskFuture wrap gives this path the same
-                    // per-poll panic isolation as spawn_local/spawn_detached.
-                    let future =
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory)) {
-                            Ok(future) => Box::pin(DetachedTaskFuture::new(future)),
-                            Err(payload) => {
-                                tracing::error!(
-                                    ?id,
-                                    core = self.id,
-                                    "task recipe construction panicked"
-                                );
-                                drop(payload);
-                                processed += 1;
-                                continue;
-                            }
-                        };
-                    let task = Task::from_pinned(id, future);
-                    if !self.task_queue.insert_external(id.key(), task) {
-                        tracing::error!(
-                            "Core {} rejected task {:?}: slot occupied (admission is \
-                             asynchronous since delivery became the start contract)",
-                            self.id,
-                            id
-                        );
-                        processed += 1;
-                        continue;
-                    }
-                    if let Some(task) = self.task_queue.get_mut(id.key()) {
-                        task.ensure_waker_with_overflow_hint(
-                            self.ready_queue.clone(),
-                            self.overflow_hint.clone(),
-                        );
-                        task.schedule();
-                    }
-                    self.metrics.max_ready_queue_len =
-                        self.metrics.max_ready_queue_len.max(self.ready_queue.len());
-                    self.local_task_count += 1;
-                    self.metrics.tasks_spawned += 1;
-                    processed += 1;
-                }
-                Ok(CoreMessage::Shutdown) => {
+            let message = match self.message_inbox.try_recv() {
+                Ok(message) => message,
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            };
+            let reserved_retirement =
+                matches!(&message, CoreMessage::CancelIoToken { reserved: true, .. });
+            match message {
+                CoreMessage::StartTask { id, factory } => self.handle_start_task(id, factory),
+                CoreMessage::Shutdown => {
                     self.shutdown.store(true, Ordering::Release);
                     self.draining = true;
-                    processed += 1;
                 }
-                Ok(CoreMessage::CancelIoToken { token }) => {
+                CoreMessage::CancelIoToken { token, .. } => {
                     // SAFETY: the poster recorded this shard as `token`'s owner
                     // before sending, so the token names this core's own
                     // backend state and no other shard's.
                     unsafe { self.io_state.cancel_and_discard(token) };
-                    processed += 1;
                 }
-                Ok(CoreMessage::CancelTimer { id }) => {
+                CoreMessage::CancelTimer { id } => {
                     // The poster recorded this shard as the timer's origin
                     // before sending, so the id names this core's own wheel
                     // and no other shard's.
                     crate::cpu::cancel_timer_waker(id);
-                    processed += 1;
                 }
-                Ok(CoreMessage::OwnerRelease { release }) => {
+                CoreMessage::OwnerRelease { release } => {
                     // We are the owner the poster recorded before sending, so
                     // the recipe's captured shard-local handles resolve here.
                     // Panic isolation matches the `StartTask` recipe path: a
@@ -2332,11 +2395,10 @@ impl CpuCore {
                         );
                         drop(payload);
                     }
-                    processed += 1;
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
             }
+            self.mailbox.finish_message(reserved_retirement);
+            processed += 1;
         }
 
         self.metrics.messages_processed += processed as u64;
@@ -2344,6 +2406,49 @@ impl CpuCore {
             self.metrics.message_batches += 1;
         }
         processed > 0
+    }
+
+    /// Start one task recipe delivered through the owner mailbox.
+    fn handle_start_task(&mut self, id: TaskId, factory: TaskRecipe) {
+        tracing::debug!(
+            "Core {} got start recipe {:?}, {} ready",
+            self.id,
+            id,
+            self.ready_queue.len()
+        );
+        // Construct ON this shard: the future may hold non-Send
+        // shard-local state; it never crosses threads again. The
+        // DetachedTaskFuture wrap gives this path the same
+        // per-poll panic isolation as spawn_local/spawn_detached.
+        let future = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory)) {
+            Ok(future) => Box::pin(DetachedTaskFuture::new(future)),
+            Err(payload) => {
+                tracing::error!(?id, core = self.id, "task recipe construction panicked");
+                drop(payload);
+                return;
+            }
+        };
+        let task = Task::from_pinned(id, future);
+        if !self.task_queue.insert_external(id.key(), task) {
+            tracing::error!(
+                "Core {} rejected task {:?}: slot occupied (admission is \
+                 asynchronous since delivery became the start contract)",
+                self.id,
+                id
+            );
+            return;
+        }
+        if let Some(task) = self.task_queue.get_mut(id.key()) {
+            task.ensure_waker_with_overflow_hint(
+                self.ready_queue.clone(),
+                self.overflow_hint.clone(),
+            );
+            task.schedule();
+        }
+        self.metrics.max_ready_queue_len =
+            self.metrics.max_ready_queue_len.max(self.ready_queue.len());
+        self.local_task_count += 1;
+        self.metrics.tasks_spawned += 1;
     }
 
     /// Execute local tasks — in-place poll, no remove/insert.
@@ -2675,8 +2780,8 @@ pub struct MultiCoreRuntime {
     /// Number of CPU cores
     num_cores: usize,
     runtime_generation: u16,
-    /// Message senders for each core
-    core_senders: Vec<Sender<CoreMessage>>,
+    /// Bounded owner mailboxes for each core
+    core_mailboxes: Vec<Arc<OwnerMailbox>>,
     /// Per-core shutdown flags, written directly by the control plane so
     /// shutdown is not delayed behind ordinary data-plane messages.
     core_shutdowns: Vec<Arc<AtomicBool>>,
@@ -2855,7 +2960,7 @@ impl MultiCoreRuntime {
 
         tracing::info!("Creating thread-per-core runtime with {} cores", num_cores);
 
-        let mut core_senders = Vec::with_capacity(num_cores);
+        let mut core_mailboxes = Vec::with_capacity(num_cores);
         let mut core_shutdowns = Vec::with_capacity(num_cores);
         let mut core_exited = Vec::with_capacity(num_cores);
         let mut force_shutdowns = Vec::with_capacity(num_cores);
@@ -2885,10 +2990,9 @@ impl MultiCoreRuntime {
             let metrics_slot = Arc::new(CachePadded::new(CoreMetricsSlot::default()));
             let termination_report = Arc::new(std::sync::OnceLock::new());
             let wakeup = Arc::new(CoreWakeup::new()?);
-            let retirement = Arc::new(IoRetirementMailbox::new());
-            let (sender, receiver) = bounded(crate::config::CROSS_CPU_CHANNEL_CAPACITY);
+            let (mailbox, receiver) = OwnerMailbox::new();
             let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-            core_senders.push(sender.clone());
+            core_mailboxes.push(mailbox.clone());
             core_shutdowns.push(core_shutdown.clone());
             core_exited.push(core_exited_flag.clone());
             force_shutdowns.push(force_shutdown.clone());
@@ -2912,8 +3016,7 @@ impl MultiCoreRuntime {
                         waiter: exit_waiter_for_core.clone(),
                     };
                     install_core_handle(CoreHandle {
-                        sender: sender.clone(),
-                        retirement: retirement.clone(),
+                        mailbox: mailbox.clone(),
                         wakeup: wakeup.clone(),
                         thread: thread::current(),
                     });
@@ -2934,7 +3037,7 @@ impl MultiCoreRuntime {
                     let mut core = {
                         let sleep_gate = wakeup.gate();
                         let timer_cancel_outbox =
-                            build_timer_cancel_outbox(sender.clone(), &wakeup);
+                            build_timer_cancel_outbox(mailbox.clone(), &wakeup);
                         CpuCore::new(
                             core_id,
                             affinity_cpu,
@@ -2946,7 +3049,7 @@ impl MultiCoreRuntime {
                             metrics_slot.clone(),
                             sleep_gate,
                             receiver,
-                            retirement,
+                            mailbox,
                             ready_sender,
                             timer_cancel_outbox,
                             crate::config::park_timeout(),
@@ -2964,9 +3067,9 @@ impl MultiCoreRuntime {
                         ready_hint.clone(),
                         metrics_slot.clone(),
                         receiver,
-                        retirement,
+                        mailbox.clone(),
                         ready_sender,
-                        build_timer_cancel_outbox(sender.clone(), &wakeup),
+                        build_timer_cancel_outbox(mailbox, &wakeup),
                         crate::config::park_timeout(),
                         termination_report.clone(),
                     );
@@ -3000,8 +3103,8 @@ impl MultiCoreRuntime {
             match ready_receiver.recv_timeout(Duration::from_secs(2)) {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
-                    for sender in &core_senders {
-                        let _ = sender.send(CoreMessage::Shutdown);
+                    for mailbox in &core_mailboxes {
+                        mailbox.send_blocking(CoreMessage::Shutdown);
                     }
                     for handle in join_handles {
                         let _ = handle.join();
@@ -3011,8 +3114,8 @@ impl MultiCoreRuntime {
                     )));
                 }
                 Err(err) => {
-                    for sender in &core_senders {
-                        let _ = sender.send(CoreMessage::Shutdown);
+                    for mailbox in &core_mailboxes {
+                        mailbox.send_blocking(CoreMessage::Shutdown);
                     }
                     for handle in join_handles {
                         let _ = handle.join();
@@ -3039,7 +3142,7 @@ impl MultiCoreRuntime {
         let runtime = Arc::new(Self {
             num_cores,
             runtime_generation,
-            core_senders,
+            core_mailboxes,
             core_shutdowns,
             core_exited,
             force_shutdowns,
@@ -3166,7 +3269,7 @@ impl MultiCoreRuntime {
                 id: task_id,
                 factory: recipe,
             };
-            match self.core_senders[core_id].try_send(message) {
+            match self.core_mailboxes[core_id].try_post(message) {
                 Ok(()) => {
                     self.notify_core(core_id);
                     return Ok(task_id);
@@ -3243,7 +3346,7 @@ impl MultiCoreRuntime {
             id: task_id,
             factory: Box::new(move || Box::pin(factory())),
         };
-        match self.core_senders[core_id].try_send(message) {
+        match self.core_mailboxes[core_id].try_post(message) {
             Ok(()) => {
                 self.notify_core(core_id);
                 Ok(task_id)
@@ -3365,7 +3468,7 @@ impl MultiCoreRuntime {
     fn core_load_score(&self, core_id: usize) -> usize {
         self.core_ready_hints[core_id]
             .load(Ordering::Relaxed)
-            .saturating_add(self.core_senders[core_id].len())
+            .saturating_add(self.core_mailboxes[core_id].len())
     }
 
     /// Install a process-wide SIGINT/SIGTERM/SIGHUP handler that **drains first,
@@ -4051,16 +4154,61 @@ mod tests {
 
     #[test]
     fn io_retirement_reservations_provide_bounded_backpressure() {
-        let mailbox = IoRetirementMailbox::new();
-        for _ in 0..IO_RETIREMENT_QUEUE_CAPACITY {
-            assert!(mailbox.reserve());
+        let (mailbox, _receiver) = OwnerMailbox::new();
+        for _ in 0..crate::config::CROSS_CPU_CHANNEL_CAPACITY {
+            assert!(mailbox.reserve_io_retirement());
         }
-        assert!(!mailbox.reserve(), "retirement capacity must stay bounded");
-        for _ in 0..IO_RETIREMENT_QUEUE_CAPACITY {
-            mailbox.release();
+        assert!(
+            !mailbox.reserve_io_retirement(),
+            "retirement capacity must stay bounded"
+        );
+        for _ in 0..crate::config::CROSS_CPU_CHANNEL_CAPACITY {
+            mailbox.release_io_retirement();
         }
-        assert!(mailbox.reserve(), "released capacity should be reusable");
-        mailbox.release();
+        assert!(
+            mailbox.reserve_io_retirement(),
+            "released capacity should be reusable"
+        );
+        mailbox.release_io_retirement();
+    }
+
+    #[test]
+    fn unified_owner_mailbox_reserves_a_retirement_slot_against_ordinary_pressure() {
+        let (mailbox, receiver) = OwnerMailbox::new();
+        let capacity = crate::config::CROSS_CPU_CHANNEL_CAPACITY;
+        assert!(mailbox.reserve_io_retirement());
+        for _ in 0..capacity - 1 {
+            assert!(mailbox.try_post(CoreMessage::Shutdown).is_ok());
+        }
+        assert!(
+            matches!(
+                mailbox.try_post(CoreMessage::Shutdown),
+                Err(TrySendError::Full(CoreMessage::Shutdown))
+            ),
+            "ordinary admission must stop at the reserved slot"
+        );
+        assert!(mailbox.retire_io_token(IoToken::from_id(1)));
+        assert_eq!(mailbox.io_retirement_counts(), (1, 1));
+        assert!(mailbox.has_queued_retirement());
+
+        let mut seen = 0;
+        while let Ok(message) = receiver.try_recv() {
+            let reserved = matches!(&message, CoreMessage::CancelIoToken { reserved: true, .. });
+            mailbox.finish_message(reserved);
+            seen += 1;
+        }
+        assert_eq!(seen, capacity);
+        assert_eq!(mailbox.io_retirement_counts(), (0, 0));
+        assert!(!mailbox.has_queued_retirement());
+        // Every slot credit came back: the mailbox admits capacity ordinary
+        // messages again and no more.
+        for _ in 0..capacity {
+            assert!(mailbox.try_post(CoreMessage::Shutdown).is_ok());
+        }
+        assert!(matches!(
+            mailbox.try_post(CoreMessage::Shutdown),
+            Err(TrySendError::Full(CoreMessage::Shutdown))
+        ));
     }
 
     #[test]

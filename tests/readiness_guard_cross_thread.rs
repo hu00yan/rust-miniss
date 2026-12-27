@@ -239,16 +239,18 @@ fn foreign_thread_drop_reaches_the_owner_shard() {
     guard.finish_quiescent("readiness arm cross-thread retirement");
 }
 
-/// The reserved-lane pin: a foreign-thread drop of an arm armed through
-/// [`arm_readiness_reserved`] hands its token to the owner's bounded retirement
-/// lane instead of the ordinary inbox.
+/// The reserved-slot pin: a foreign-thread drop of an arm armed through
+/// [`arm_readiness_reserved`] hands its token to the owner's unified owner
+/// mailbox using the slot credit reserved before submission instead of the
+/// ordinary best-effort post.
 ///
 /// This is the route the QUIC poller uses. The reservation is admission control:
-/// it is taken before the arm is submitted, so the hand-off cannot fail even
-/// when the ordinary inbox is full. The test asserts the lane's own counters
-/// (`(queue, reservations)`) go `(0, 1)` at arm time, `(1, 1)` after the foreign
-/// drop, and `(0, 0)` once the owner has run the terminal reclaim — the same
-/// exactly-once accounting the hand-written QUIC lifecycle had.
+/// it is taken before the arm is submitted, so the hand-off cannot fail for
+/// mailbox capacity even when ordinary posts are saturated. The test asserts the
+/// reservation's own counters (`(queued_retirements, reservations)`) go
+/// `(0, 1)` at arm time, `(1, 1)` after the foreign drop, and `(0, 0)` once the
+/// owner has run the terminal reclaim — the same exactly-once accounting the
+/// hand-written QUIC lifecycle had.
 #[test]
 fn reserved_arm_foreign_drop_uses_the_retirement_lane() {
     let pipe = PipePair::new();
@@ -278,8 +280,8 @@ fn reserved_arm_foreign_drop_uses_the_retirement_lane() {
             let handle = current_core_handle().expect("owner shard handle");
             let lane = handle.clone();
             let before = snapshot();
-            let reservation =
-                RetirementReservation::reserve(handle).expect("the retirement lane has capacity");
+            let reservation = RetirementReservation::reserve(handle)
+                .expect("the unified owner mailbox has capacity");
             assert_eq!(
                 lane.io_retirement_counts(),
                 (0, 1),
@@ -346,7 +348,7 @@ fn reserved_arm_foreign_drop_uses_the_retirement_lane() {
     assert_eq!(
         code,
         route_code(ReleaseRoute::OwnerShardMessage),
-        "a reserved foreign-thread drop must route through the owner's retirement lane"
+        "a reserved foreign-thread drop must route through the owner's unified mailbox"
     );
     assert_eq!(
         unrouted, 0,

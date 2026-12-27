@@ -180,7 +180,7 @@ TCP send/recv buffer 大小在 listener 创建时设置一次，不在 accepted 
 
 ### 跨核协作
 
-跨 shard 路径不是只有任务派发和 shutdown。当前实现用有界 `CoreMessage` inbox 处理 `StartTask` 配方投递、shutdown 与 owner 路由的资源清理（`CancelIoToken`/`CancelTimer`）；监控指标走 SPMR 固定槽位（各 shard 私写、全局只读），不作为 inbox 消息采样。远端 waker 通过 shard 的有界 ready queue 和 worker notification 唤醒 owner。所有已接收任务仍留在其 owner shard：没有 work-stealing，也没有透明的任务迁移。
+跨 shard 路径不是只有任务派发和 shutdown。当前实现用一条有界 `OwnerMailbox`（承载 `CoreMessage` 的单一有界通道）处理 `StartTask` 配方投递、shutdown、owner 路由的资源清理（`CancelIoToken`/`CancelTimer`/`OwnerRelease`）以及 I/O token 预留退休（`CancelIoToken { reserved: true }`，与普通消息共享同一通道的 slot 账本，预留句柄在提交前占用一个槽位）；监控指标走 SPMR 固定槽位（各 shard 私写、全局只读），不作为 inbox 消息采样。远端 waker 通过 shard 的有界 ready queue 和 worker notification 唤醒 owner。所有已接收任务仍留在其 owner shard：没有 work-stealing，也没有透明的任务迁移。
 
 新连接分发不是运行时自动完成的。应用可在每个 worker 上创建 `SO_REUSEPORT` listener，让内核在这些 listener 间分发连接；`examples/http_echo.rs` 展示了该用法。
 
@@ -191,8 +191,8 @@ future 在 owner shard 上构造与 poll，可持 `!Send` 状态），数据面�
 
 | API | 用途 | 失败/背压语义 |
 |-----|------|---------------|
-| `start_on(core_id, factory)` | 启动拓扑 API：向指定 shard 投递构造配方（per-core accept loop、one-shot 控制面任务）；工厂 `Send`，future 可 `!Send` | 投递即契约：`try_send` 成功即返回任务 id；bounded inbox 满或目标核断开时立即返回确定性错误，runtime 已关停同样返回错误 |
-| `spawn_detached(future)` | 适配 seam：承接外部运行时已建好的 `Send` future（quinn/hyper），内部包装为构造配方，经 `select_spawn_core` placement hint 选择目标 shard | 逐核尝试 bounded inbox，全部满或全部断开时立即返回错误 |
+| `start_on(core_id, factory)` | 启动拓扑 API：向指定 shard 投递构造配方（per-core accept loop、one-shot 控制面任务）；工厂 `Send`，future 可 `!Send` | 投递即契约：`try_post` 成功即返回任务 id；bounded owner mailbox 满（含预留槽位）或目标核断开时立即返回确定性错误，runtime 已关停同样返回错误 |
+| `spawn_detached(future)` | 适配 seam：承接外部运行时已建好的 `Send` future（quinn/hyper），内部包装为构造配方，经 `select_spawn_core` placement hint 选择目标 shard | 逐核尝试 bounded owner mailbox，全部满或全部断开时立即返回错误 |
 | `spawn_local()` | worker 内创建同连接/同 shard 子任务 | 直接进入 thread-local 本地 spawn 队列；必须在 worker 线程调用，否则返回错误 |
 | `block_on()` | 顶层同步便利入口，阻塞调用线程驱动单个 future（crate 级封装创建一次性 runtime；`MultiCoreRuntime::block_on` 为不建 runtime 的控制面包装） | 仅限顶层/控制面调用；worker shard 线程上调用会 panic，不得进入请求路径 |
 
@@ -203,7 +203,7 @@ HTTP keep-alive 连接处理使用 `spawn_local()`：accept task 和连接 handl
 thread-local spawn 队列，`CpuCore::execute_tasks()` 在同一轮 drain 到本 shard 的 `task_queue` 和
 `ready_queue`。这保留 task affinity，并避免短连接场景每个 accept 都触碰跨核消息队列。
 
-`start_on()` 的投递是确定性契约：`try_send` 成功即返回任务 id，bounded inbox 满或目标核
+`start_on()` 的投递是确定性契约：`try_post` 成功即返回任务 id，bounded owner mailbox 满或目标核
 断开时立即返回错误——没有 timer backoff 重试，不引入 unbounded queue，也不阻塞 worker
 线程。它不是负载均衡机制，也不会把任务迁移到其他核心；负载均衡由 SO_REUSEPORT 连接分发
 承担，`spawn_detached` 的目标 shard 由 `select_spawn_core` 的 placement hint 选择。
