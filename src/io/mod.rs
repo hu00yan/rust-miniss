@@ -1821,27 +1821,62 @@ pub enum CompletionKind {
     },
 }
 
+/// Test-only oracle for 'this descriptor was closed' that does not depend on
+/// the descriptor number: a sibling lib test can recycle a closed number
+/// between the drop and an `fcntl(F_GETFD)` probe (findings #54/#65).
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// Returns both ends of a connected `AF_UNIX`/`SOCK_STREAM` socketpair.
+    /// Ownership of each end passes to the caller as an `OwnedFd`.
+    pub(crate) fn socket_pair() -> (OwnedFd, OwnedFd) {
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` points to two writable `RawFd` slots for `socketpair` to fill.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: `socketpair` returned two fresh descriptors owned by this function.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    /// True iff the other end of `peer`'s socketpair has been closed: a
+    /// non-blocking receive on a connected stream returns 0 (EOF) only after
+    /// the peer descriptor is gone, and no bytes are ever written. The answer
+    /// is socket kernel state, independent of descriptor-number reuse.
+    pub(crate) fn peer_is_closed(peer: &OwnedFd) -> bool {
+        let mut byte = 0u8;
+        // SAFETY: `peer` owns a live socket descriptor; `byte` is a valid
+        // one-byte buffer for the duration of the call, and no bytes are ever
+        // sent so a successful read cannot consume test data.
+        unsafe {
+            libc::recv(
+                peer.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_DONTWAIT,
+            ) == 0
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod accept_ownership_tests {
+    use super::test_support::{peer_is_closed, socket_pair};
     use super::CompletionKind;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     #[test]
     fn accepted_descriptor_closes_when_completion_is_dropped() {
-        let mut fds = [0; 2];
-        // SAFETY: `fds` points to two writable `RawFd` slots for `pipe` to fill.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // SAFETY: pipe returned ownership of this descriptor to the test.
-        let accepted = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let raw = accepted.as_raw_fd();
+        let (accepted, peer) = socket_pair();
         drop(CompletionKind::Accept {
             fd: accepted,
             addr: None,
         });
-        // SAFETY: `F_GETFD` on any integer is memory-safe; the point is that the fd is gone.
-        assert_eq!(unsafe { libc::fcntl(raw, libc::F_GETFD) }, -1);
-        // SAFETY: the write end remains owned by this test.
-        unsafe { libc::close(fds[1]) };
+        assert!(
+            peer_is_closed(&peer),
+            "dropping an Accept completion must close the accepted descriptor"
+        );
     }
 }
 

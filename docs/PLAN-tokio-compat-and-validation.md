@@ -11,8 +11,8 @@
 | 项 | 状态 | 出处 |
 |---|---|---|
 | #64 QUIC sim drain 残留（已有确定性 Schedule，单跑必现） | open | runtime-safety-findings.md:64 |
-| #61 fatal-accept sibling-stop 无 pin（需 listener 故障注入 seam） | open | findings:61 |
-| #65 `cargo test --lib` 一次未复现失败 | open-but-dormant | findings:65 |
+| #61 fatal-accept sibling-stop 无 pin（需 listener 故障注入 seam） | fixed（2026-12-27，from_std + serve_with_listeners） | findings:61 |
+| #65 `cargo test --lib` 一次未复现失败 | fixed（2026-12-27，= #54 的 fd 号探针竞态） | findings:65 |
 | AGENTS.md 遗留审计：CancelIoToken 半成品、IoRetirementMailbox 第二通道、每核三重唤醒 | open | AGENTS.md 修订注记 5 |
 | `usize::MAX` 哨兵 → `Option<usize>` | **本次已修**（src/grpc.rs） | AGENTS.md 修订注记 5 |
 

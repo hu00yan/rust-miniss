@@ -859,6 +859,24 @@ are not silently mixed into the implementation batch.
     shared by fd-probing tests or probe a reserved fd number above the
     sibling-recycle range — do not widen any bound.
 
+    **修复记录（2026-12-27，fixed）**：根因就是探针依赖进程全局的 fd 号——
+    并发 lib 测试可在 drop 与 `fcntl` 之间复用该号（实测 macOS 全量并行
+    `cargo test --lib` 300 次失败 5 次，另两次 1/35，均恰为
+    `left: 0, right: -1`）。修法是把 oracle 换成与 fd 号无关的内核状态：测试
+    用 `socketpair` 持有两端，把一端交给 `CompletionKind::Accept`，drop 后对
+    另一端 `recv(..., MSG_DONTWAIT)` 必须返回 0（EOF）——只有对端描述符真的
+    关闭才会 EOF，兄弟测试复用数字不改变这对 socket 的状态。
+    `src/io/mod.rs` 的测试辅助 `test_support::{socket_pair, peer_is_closed}` 供
+    三处同型断言共用（`accept_ownership_tests` 与 `io::uring::tests` 的
+    `multishot_accept_cancel_discards_late_success_cqe`、
+    `accept_burst_is_bounded_to_listener_backlog_and_overflow_closes_fd`；后两者
+    原先同样以 `fcntl(F_GETFD) == -1` 断言已关闭 fd，在 Linux 并行 lib 测试下
+    是同一竞态）。确定性 pin：原测试本体；变异（`drop` 换
+    `std::mem::forget`）单跑 0.00 s 按名失败。证据：修复后 macOS 全量 lib 并行
+    连跑 1000 次 0 失败（修复前 300 次 5 失败），VM io_uring 三个用例与 VM
+    epoll `accept_ownership_tests` 均通过，clippy `--all-targets -D warnings`
+    干净。
+
 55. **`SleepFuture::drop` 在核对 owner 前先取消当前线程 wheel** (2026-11-08,
     review of `695e00b..e01780e`): `TimerId` 只编码 wheel-local slot/key/
     generation，不含 shard 身份。两个 shard 各自 mint 相同 ID 时，在 shard A
@@ -1087,6 +1105,14 @@ are not silently mixed into the implementation batch.
     机制为已登记的 #54（fd-table 复用竞态）或 #63（publication 顺序竞态），
     无证据指向新 diff。处置：open-but-dormant——若复现即升级为工作项，
     按 MUST NOT #9 走机制隔离；不以“没复现”结案。
+
+    **修复记录（2026-12-27，fixed）**：按 MUST NOT #9 复现并定位到 #54：macOS
+    全量并行 `cargo test --lib` 循环实测 5/300 失败（另两次 1/35），失败名固定为
+    `io::accept_ownership_tests::accepted_descriptor_closes_when_completion_is_dropped`
+    （`src/io/mod.rs`，`left: 0, right: -1`）——是测试自己的 `fcntl(F_GETFD)`
+    探针撞上兄弟线程复用的 fd 号，不是 runtime 缺陷。修法见 #54 修复记录（fd 号
+    无关的 socketpair EOF 探针）。修复后同样的全量 lib 并行循环 1000 次 0 失败；
+    #63 的 publication 假说无证据支持，未触动。
 
 66. **`quic_shutdown_props::guard_drop_reports_drain_outcome` 一次性失败**
     (2026-11-11, sync-facade phase-1 批次 agent 在 `just check` 全量中观察到):

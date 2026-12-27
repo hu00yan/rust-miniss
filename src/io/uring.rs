@@ -6456,14 +6456,7 @@ mod tests {
 
         // Simulate the successful CQE's descriptor after cancel() has
         // discarded any earlier queue but before the target's terminal CQE.
-        let mut fds = [-1; 2];
-        // SAFETY: `fds` is a live two-element array; `pipe` writes both descriptors into it.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let accepted_raw = fds[0];
-        // SAFETY: `fds[0]` is moved into `OwnedFd` exactly once below.
-        let accepted_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        // SAFETY: `fds[1]` is unused and owned by this test.
-        unsafe { libc::close(fds[1]) };
+        let (accepted_fd, peer) = crate::io::test_support::socket_pair();
         // SAFETY: slot_meta is shard-local; this test exclusively owns backend.
         let slot_meta = unsafe { &*backend.slot_meta.get() };
         let accept_slot = slot_meta
@@ -6495,11 +6488,9 @@ mod tests {
 
         // The late accepted fd must have been dropped and the queued result
         // must not keep shutdown's pending-operation count nonzero.
-        // SAFETY: F_GETFD only inspects `accepted_raw`; the test owns no other alias.
-        assert_eq!(unsafe { libc::fcntl(accepted_raw, libc::F_GETFD) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EBADF)
+        assert!(
+            crate::io::test_support::peer_is_closed(&peer),
+            "discarding the late accept CQE must close its descriptor"
         );
         assert_eq!(backend.pending_operation_count(), 0);
     }
@@ -6658,13 +6649,7 @@ mod tests {
         }
         assert_eq!(queue.len(), crate::io::ACCEPT_BACKLOG_CAPACITY);
 
-        let mut fds = [-1; 2];
-        // SAFETY: `fds` is a live two-element array; `pipe` writes both descriptors into it.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let accepted_raw = fds[0];
-        let peer_raw = fds[1];
-        // SAFETY: `fds[0]` is owned by this test and moved into `OwnedFd` exactly once.
-        let accepted_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let (accepted_fd, peer) = crate::io::test_support::socket_pair();
         queue_accept_result(
             &mut queue,
             Ok(CompletionKind::Accept {
@@ -6674,16 +6659,10 @@ mod tests {
         );
 
         assert_eq!(queue.len(), crate::io::ACCEPT_BACKLOG_CAPACITY);
-        // SAFETY: read-only `F_GETFD` query; `accepted_raw` is the number the queue just closed.
-        assert_eq!(unsafe { libc::fcntl(accepted_raw, libc::F_GETFD) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EBADF)
+        assert!(
+            crate::io::test_support::peer_is_closed(&peer),
+            "overflowing the accept queue must close the accepted descriptor"
         );
-        // SAFETY: as above — `peer_raw` is a descriptor this test still owns.
-        assert!(unsafe { libc::fcntl(peer_raw, libc::F_GETFD) } >= 0);
-        // SAFETY: `peer_raw` came from this test's `pipe` and is closed exactly once.
-        unsafe { libc::close(peer_raw) };
     }
 }
 
