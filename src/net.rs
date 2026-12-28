@@ -1,5 +1,6 @@
 use crate::cpu::{try_with_io_state, with_io_state};
 use crate::io::{DescriptorLease, IoToken, RegisteredDescriptor};
+use crate::system;
 use crate::{Buffer, RentBuffer};
 use borrowed::{BorrowedRead, BorrowedWrite};
 use futures::io::{AsyncRead, AsyncWrite};
@@ -24,13 +25,13 @@ pub use fault::{
 
 const TCP_BUFFER_SIZE: usize = 256 * 1024;
 
-/// Whether production net wrappers are running inside a deterministic
-/// simulator world. Under simulation the descriptors are placeholder tokens
-/// owned by `crate::sim`'s kernel, so host socket syscalls and fast paths are
-/// skipped and the kernel's network model handles the operations.
+/// Whether production net wrappers are running with a simulated socket system
+/// installed (see `crate::system::net`). Under simulation the descriptors are
+/// placeholder tokens owned by the simulator kernel, so host socket syscalls
+/// and fast paths are skipped and the installed system handles the operations.
 #[inline]
-fn sim_active() -> bool {
-    crate::sim::is_active()
+fn simulated_io() -> bool {
+    system::net::is_simulated()
 }
 
 /// An asynchronous TCP listener.
@@ -47,8 +48,8 @@ impl AsyncTcpListener {
     /// Binds to the specified address to listen for incoming connections.
     pub fn bind<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
         let addr = addr.into();
-        if sim_active() {
-            let fd = crate::sim::net_bind_listener(
+        if let Some(socket_system) = system::net::active() {
+            let fd = socket_system.bind_listener(
                 addr,
                 crate::io::ACCEPT_BACKLOG_CAPACITY as i32,
                 false,
@@ -69,8 +70,8 @@ impl AsyncTcpListener {
     /// Bind with SO_REUSEPORT so one listener can be created per worker core.
     pub fn bind_reuse_port<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
         let addr = addr.into();
-        if sim_active() {
-            let fd = crate::sim::net_bind_listener(
+        if let Some(socket_system) = system::net::active() {
+            let fd = socket_system.bind_listener(
                 addr,
                 crate::io::ACCEPT_BACKLOG_CAPACITY as i32,
                 true,
@@ -159,7 +160,7 @@ impl AsyncTcpListener {
 
     pub async fn accept(&mut self) -> io::Result<(AsyncTcpStream, Option<SocketAddr>)> {
         loop {
-            if self.accept_token.is_none() && !sim_active() {
+            if self.accept_token.is_none() && !simulated_io() {
                 // Synchronous fast path: borrow the descriptor as a listener
                 // for one `accept(2)`; `accept` only creates a fresh
                 // descriptor for the returned stream.
@@ -242,7 +243,7 @@ impl AsyncTcpListener {
                     // `CompletionKind::Accept` owns the descriptor until this
                     // conversion; TcpStream takes ownership exactly once.
                     let stream = std::net::TcpStream::from(fd);
-                    if !sim_active() && accepted_stream_was_aborted(&stream) {
+                    if !simulated_io() && accepted_stream_was_aborted(&stream) {
                         tracing::trace!(
                             "Discarding accepted stream the peer already reset before delivery"
                         );
@@ -276,8 +277,8 @@ impl AsyncTcpListener {
 
     /// Returns the local socket address of this listener.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        if sim_active() {
-            return crate::sim::net_local_addr(self.descriptor.as_raw_fd());
+        if let Some(socket_system) = system::net::active() {
+            return socket_system.local_addr(self.descriptor.as_raw_fd());
         }
         // SAFETY: the fd is owned by the descriptor lease and remains open;
         // `ManuallyDrop` ensures the borrow never closes it.
@@ -334,9 +335,7 @@ impl Drop for AsyncTcpListener {
                 }
             });
         }
-        if sim_active() {
-            crate::sim::net_release_fd(self.descriptor.as_raw_fd());
-        }
+        system::net::release_fd(self.descriptor.as_raw_fd());
     }
 }
 
@@ -410,7 +409,7 @@ impl AsyncTcpStream {
 
     /// Creates a new AsyncTcpStream from a TcpStream.
     pub fn new(stream: TcpStream) -> io::Result<Self> {
-        if !sim_active() {
+        if !simulated_io() {
             stream.set_nonblocking(true)?;
         }
         Self::from_nonblocking(stream)
@@ -418,7 +417,7 @@ impl AsyncTcpStream {
 
     /// Creates a new AsyncTcpStream from a TcpStream that is already non-blocking.
     fn from_nonblocking(stream: TcpStream) -> io::Result<Self> {
-        if !sim_active() {
+        if !simulated_io() {
             stream.set_nodelay(true)?;
             #[cfg(target_os = "macos")]
             {
@@ -495,7 +494,7 @@ impl AsyncTcpStream {
         // return immediately with zero SQE/CQE overhead. The read length is the
         // buffer's read window — the same bound the queued slow path and the
         // io_uring backend use, so all paths publish identically.
-        if !sim_active() {
+        if !simulated_io() {
             let window = buffer.read_window();
             // Raw-pointer syscall: the buffer's tail may be uninitialized
             // (`Buffer::new_uninitialized`), so no `&mut [u8]` may be formed
@@ -666,7 +665,7 @@ impl AsyncTcpStream {
     {
         let fd = self.as_raw_fd();
         let data: Buffer = data.into();
-        if !sim_active() {
+        if !simulated_io() {
             match try_write(fd, &data) {
                 Ok(bytes_written) => {
                     if bytes_written == 0 && !data.is_empty() {
@@ -836,7 +835,7 @@ impl AsyncTcpStream {
             // nonblocking fast path first to avoid an avoidable SQE/CQE round
             // trip; EAGAIN still falls back to the owner-thread io_uring path.
             // Set MINISS_NO_STATIC_TRY_WRITE=1 for controlled comparison.
-            if !sim_active() && std::env::var_os("MINISS_NO_STATIC_TRY_WRITE").is_none() {
+            if !simulated_io() && std::env::var_os("MINISS_NO_STATIC_TRY_WRITE").is_none() {
                 match try_write(self.as_raw_fd(), data) {
                     Ok(bytes_written) if bytes_written > 0 => {
                         data = &data[bytes_written..];
@@ -950,8 +949,8 @@ impl AsyncTcpStream {
             io::Error::new(io::ErrorKind::InvalidInput, "could not resolve address")
         })?;
 
-        if sim_active() {
-            let owned = crate::sim::net_connect_socket()?;
+        if let Some(socket_system) = system::net::active() {
+            let owned = socket_system.connect_socket()?;
             let std_stream = std::net::TcpStream::from(owned);
             let stream = Self::new(std_stream)?;
             let op = crate::io::Op::Connect {
@@ -1106,10 +1105,8 @@ impl Drop for AsyncTcpStream {
                 state.cancel_and_discard(token);
             }
         });
-        if sim_active() {
-            if let Some(descriptor) = self.descriptor.as_ref() {
-                crate::sim::net_release_fd(descriptor.as_raw_fd());
-            }
+        if let Some(descriptor) = self.descriptor.as_ref() {
+            system::net::release_fd(descriptor.as_raw_fd());
         }
     }
 }
@@ -1143,6 +1140,7 @@ pub mod borrowed {
     use crate::cpu::CpuIoState;
     use crate::io::future::IoFuture;
     use crate::io::{CompletionKind, DescriptorLease, Op};
+    use crate::system;
     use crate::Buffer;
     use std::future::Future;
     use std::io;
@@ -1354,7 +1352,7 @@ pub mod borrowed {
                 }
             }
 
-            if !crate::sim::is_active() {
+            if !system::net::is_simulated() {
                 match try_read(fd, dst) {
                     Ok(bytes) => return Poll::Ready(Ok(bytes)),
                     Err(err) if is_wouldblock(&err) => {}
@@ -1408,7 +1406,7 @@ pub mod borrowed {
                 }
             }
 
-            if !crate::sim::is_active() {
+            if !system::net::is_simulated() {
                 match try_read_vectored(fd, dsts) {
                     Ok(bytes) => return Poll::Ready(Ok(bytes)),
                     Err(err) if is_wouldblock(&err) => {}
@@ -1508,7 +1506,7 @@ pub mod borrowed {
                 match state.io_backend.submit_with_descriptor(op, lease) {
                     Ok(token) => self.shutdown_wait = Some(IoFuture::new(token)),
                     Err(err) => {
-                        if crate::sim::is_active() {
+                        if system::net::is_simulated() {
                             return Poll::Ready(Err(err.into()));
                         }
                         // SAFETY: the descriptor lease keeps `fd` live for
@@ -1632,7 +1630,7 @@ pub mod borrowed {
                 return Poll::Ready(Ok(0));
             }
 
-            if !crate::sim::is_active() {
+            if !system::net::is_simulated() {
                 match try_write(fd, src) {
                     Ok(bytes) => return Poll::Ready(Ok(bytes)),
                     Err(err) if is_wouldblock(&err) => {}
@@ -1666,7 +1664,7 @@ pub mod borrowed {
                 return Poll::Ready(Ok(0));
             }
 
-            if !crate::sim::is_active() {
+            if !system::net::is_simulated() {
                 match try_write_vectored(fd, srcs) {
                     Ok(bytes) => return Poll::Ready(Ok(bytes)),
                     Err(err) if is_wouldblock(&err) => {}
@@ -1870,8 +1868,8 @@ pub struct AsyncUdpSocket {
 impl AsyncUdpSocket {
     pub fn bind<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
         let addr = addr.into();
-        if sim_active() {
-            let fd = crate::sim::net_bind_udp(addr, false)?;
+        if let Some(socket_system) = system::net::active() {
+            let fd = socket_system.bind_udp(addr, false)?;
             return Ok(Self {
                 descriptor: Some(RegisteredDescriptor::from_owned(fd)),
             });
@@ -1908,8 +1906,8 @@ impl AsyncUdpSocket {
     /// cores to bind to the same UDP port for kernel-level packet distribution.
     pub fn bind_reuse_port<A: Into<SocketAddr>>(addr: A) -> io::Result<Self> {
         let addr = addr.into();
-        if sim_active() {
-            let fd = crate::sim::net_bind_udp(addr, true)?;
+        if let Some(socket_system) = system::net::active() {
+            let fd = socket_system.bind_udp(addr, true)?;
             return Ok(Self {
                 descriptor: Some(RegisteredDescriptor::from_owned(fd)),
             });
@@ -1943,8 +1941,8 @@ impl AsyncUdpSocket {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         let fd = self.as_raw_fd();
-        if sim_active() {
-            return crate::sim::net_local_addr(fd);
+        if let Some(socket_system) = system::net::active() {
+            return socket_system.local_addr(fd);
         }
         // SAFETY: `fd` is owned by `self.descriptor` and remains valid; ManuallyDrop
         // ensures the descriptor is not closed when `sock` drops.
@@ -2070,10 +2068,8 @@ impl IntoRawFd for AsyncUdpSocket {
 
 impl Drop for AsyncUdpSocket {
     fn drop(&mut self) {
-        if sim_active() {
-            if let Some(descriptor) = self.descriptor.as_ref() {
-                crate::sim::net_release_fd(descriptor.as_raw_fd());
-            }
+        if let Some(descriptor) = self.descriptor.as_ref() {
+            system::net::release_fd(descriptor.as_raw_fd());
         }
     }
 }

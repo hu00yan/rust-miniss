@@ -1,0 +1,75 @@
+id: simulator-interface-seam
+title: Invert simulator coupling onto internal environment interfaces
+status: active
+baseline: 2afe708
+
+# Design / grill
+# - Goal: production code should depend on small interfaces, not on the
+#   deterministic simulator implementation. Move the two direct production ->
+#   crate::sim attachments (socket wrapper bridges and task-panic hook) behind
+#   src/system.rs; the simulator implements and installs them via its
+#   ActiveSimGuard. Existing IoProvider/EventLoopDriver, clock, and shard
+#   identity seams stay as the documented boundary.
+# - Scope landed:
+#   * src/system.rs: system::net::{SocketSystem, active, is_simulated,
+#     install, release_fd, SocketSystemGuard} and system::task_panic::
+#     {TaskPanicHook, install, note_task_panic, TaskPanicHookGuard}.
+#   * src/net.rs: replace crate::sim::* calls and sim_active() with
+#     system::net::active()/is_simulated()/release_fd; host paths unchanged.
+#   * src/multicore.rs: panic-isolation arms call
+#     system::task_panic::note_task_panic() instead of crate::sim.
+#   * src/sim/mod.rs: SimSocketSystem implements SocketSystem over the shared
+#     kernel; ActiveSimGuard installs/restores socket system + panic hook;
+#     remove net_* bridges, sim::is_active, sim::note_task_panic.
+#   * docs/SIMULATOR.md: add boundary section (interfaces, not
+#     implementations); DECISION_LOG row.
+# Architecture audit (MUST #8): two thread-local Rc slots + RAII guards in
+# src/system.rs, active only during a simulator lifetime; production sees a
+# no-op hook/None otherwise; no locks, atomics, runtime creation, blocking
+# calls or cross-core traffic added; host net paths unchanged.
+#
+# Emergent-concept registration (MUST NOT #10) — final:
+# - `src/system.rs` (`system::net::SocketSystem`, guards, task_panic hook):
+#   necessity = explicit production<->simulator interface, requested by the
+#   design review to drop production imports of crate::sim.
+# - `SimSocketSystem` in src/sim/mod.rs: necessity = simulator implementation
+#   of the socket-system interface.
+# - Existing 34 deterministic_sim pins cover behavior (no new public promise).
+
+allowed_files:
+  - tasks/simulator-interface-seam.yaml
+  - src/system.rs
+  - src/lib.rs
+  - src/net.rs
+  - src/multicore.rs
+  - src/sim/mod.rs
+  - docs/SIMULATOR.md
+  - docs/DECISION_LOG.md
+
+validation:
+  - cargo test --test deterministic_sim -- --test-threads=1
+  - just fast
+  - just check
+  - cargo clippy --all-targets --all-features -- -D warnings
+  - ./scripts/check_unsafe_safety.sh
+  - ./scripts/audit_architecture.sh
+  - just docs-audit
+
+## Verification (2026-12-27)
+
+- Host macOS/kqueue `cargo test --test deterministic_sim -- --test-threads=1`:
+  34/34 green (~9.0 s); existing pipe golden digest unchanged
+  (`0x49526f7afecf06cd`).
+- VM Linux kernel (OrbStack ubuntu) io_uring leg: 34/34 green (~9.5 s);
+  epoll leg: 34/34 green (~8.4 s) (`$HOME/lt-target` / `$HOME/lt-target-epoll`,
+  `MINISS_IO_BACKEND=io_uring` / `epoll`).
+- `just fast` green; `just check` green (fmt, clippy default, all-features
+  check, backend compile matrix, full regular suite incl. deterministic_sim,
+  docs-audit).
+- `cargo clippy --all-targets --all-features -- -D warnings` clean;
+  `unsafe-audit` CLEAN; `arch-audit` rc=0 (no new unsafe blocks or atomics;
+  only pre-existing needs-justification entries); `docs-audit` clean.
+- Dependency direction verified: `src/net.rs` and `src/multicore.rs` contain no
+  `crate::sim` code references; production reaches the simulator only through
+  `src/system.rs` (`system::net::SocketSystem`, `system::task_panic`), `clock`,
+  and the `IoProvider`/`EventLoopDriver` interfaces.

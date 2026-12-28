@@ -114,6 +114,7 @@ use kernel::{SimDriver, SimIoProvider};
 
 use crate::clock::VirtualClockGuard;
 use crate::multicore::{CoreHandle, CoreMessage, CoreTerminationSnapshot, CpuCore};
+use crate::system;
 use crate::waker::TaskId;
 
 pub(crate) struct SimShared {
@@ -131,92 +132,84 @@ thread_local! {
     static ACTIVE_SIM: RefCell<Option<Rc<SimShared>>> = const { RefCell::new(None) };
 }
 
-/// Called by the production shard loop's panic-isolation arms. No-op outside a
-/// simulator run (the common production case): the thread-local slot is empty.
-pub(crate) fn note_task_panic() {
-    let active = ACTIVE_SIM.with(|slot| slot.borrow().clone());
-    if let Some(shared) = active {
-        shared.task_panic.set(true);
-    }
+struct ActiveSimGuard {
+    previous: Option<Rc<SimShared>>,
+    _socket_system: system::net::SocketSystemGuard,
+    _task_panic_hook: system::task_panic::TaskPanicHookGuard,
 }
-
-struct ActiveSimGuard(Option<Rc<SimShared>>);
 
 impl ActiveSimGuard {
     fn enter(shared: Rc<SimShared>) -> Self {
-        let previous = ACTIVE_SIM.with(|slot| slot.borrow_mut().replace(shared));
-        Self(previous)
+        let previous = ACTIVE_SIM.with(|slot| slot.borrow_mut().replace(shared.clone()));
+        let socket_system: Rc<dyn system::net::SocketSystem> = Rc::new(SimSocketSystem {
+            shared: shared.clone(),
+        });
+        let socket_guard = system::net::install(socket_system);
+        let panic_shared = shared.clone();
+        let panic_guard = system::task_panic::install(Rc::new(move || {
+            panic_shared.task_panic.set(true);
+        }));
+        Self {
+            previous,
+            _socket_system: socket_guard,
+            _task_panic_hook: panic_guard,
+        }
     }
 }
 
 impl Drop for ActiveSimGuard {
     fn drop(&mut self) {
-        ACTIVE_SIM.with(|slot| *slot.borrow_mut() = self.0.take());
+        ACTIVE_SIM.with(|slot| *slot.borrow_mut() = self.previous.take());
     }
 }
 
-/// Whether a simulated world is active on this thread.
-///
-/// Production APIs use this seam (through `crate::sim` only) to skip host
-/// syscalls when their descriptors belong to the simulated kernel: the
-/// socket wrappers in `net.rs` and the simulated clock. It is a thread-local
-/// read and false outside a [`Simulator`]'s lifetime.
-pub(crate) fn is_active() -> bool {
-    ACTIVE_SIM.with(|slot| slot.borrow().is_some())
+/// Socket-system implementation over the shared simulated kernel: production
+/// `src/net.rs` reaches this through `crate::system::net::SocketSystem` without
+/// depending on `crate::sim`.
+struct SimSocketSystem {
+    shared: Rc<SimShared>,
 }
 
-fn active_shared() -> Option<Rc<SimShared>> {
-    ACTIVE_SIM.with(|slot| slot.borrow().clone())
+impl SimSocketSystem {
+    fn with_kernel<R>(
+        &self,
+        f: impl FnOnce(&mut kernel::SimKernel) -> Result<R, crate::io::IoError>,
+    ) -> std::io::Result<R> {
+        let mut kernel = self.shared.kernel.borrow_mut();
+        f(&mut kernel).map_err(std::io::Error::from)
+    }
 }
 
-fn bridge_io<R>(
-    f: impl FnOnce(&mut kernel::SimKernel) -> Result<R, crate::io::IoError>,
-) -> std::io::Result<R> {
-    let shared = active_shared()
-        .ok_or_else(|| std::io::Error::other("simulator is not active on this thread"))?;
-    let mut kernel = shared.kernel.borrow_mut();
-    f(&mut kernel).map_err(std::io::Error::from)
-}
+impl system::net::SocketSystem for SimSocketSystem {
+    fn bind_listener(
+        &self,
+        addr: SocketAddr,
+        backlog: i32,
+        reuse_port: bool,
+    ) -> std::io::Result<OwnedFd> {
+        self.with_kernel(|kernel| {
+            kernel
+                .net_bind_listener(addr, backlog, reuse_port)
+                .map(|(fd, _)| fd)
+        })
+    }
 
-/// Synchronously binds a simulated TCP listener and returns its placeholder
-/// descriptor (production `AsyncTcpListener::bind` path).
-pub(crate) fn net_bind_listener(
-    addr: SocketAddr,
-    backlog: i32,
-    reuse_port: bool,
-) -> std::io::Result<OwnedFd> {
-    bridge_io(|kernel| {
-        kernel
-            .net_bind_listener(addr, backlog, reuse_port)
-            .map(|(fd, _)| fd)
-    })
-}
+    fn bind_udp(&self, addr: SocketAddr, reuse_port: bool) -> std::io::Result<OwnedFd> {
+        self.with_kernel(|kernel| kernel.net_bind_udp(addr, reuse_port).map(|(fd, _)| fd))
+    }
 
-/// Synchronously binds a simulated UDP socket and returns its placeholder
-/// descriptor (production `AsyncUdpSocket::bind` path).
-pub(crate) fn net_bind_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<OwnedFd> {
-    bridge_io(|kernel| kernel.net_bind_udp(addr, reuse_port).map(|(fd, _)| fd))
-}
+    fn connect_socket(&self) -> std::io::Result<OwnedFd> {
+        self.with_kernel(|kernel| kernel.net_connect_socket())
+    }
 
-/// Creates an unconnected simulated TCP endpoint descriptor for
-/// `AsyncTcpStream::connect`; the following `Op::Connect` links it.
-pub(crate) fn net_connect_socket() -> std::io::Result<OwnedFd> {
-    bridge_io(|kernel| kernel.net_connect_socket())
-}
+    fn local_addr(&self, fd: RawFd) -> std::io::Result<SocketAddr> {
+        self.with_kernel(|kernel| kernel.net_local_addr(fd))
+    }
 
-/// Queries the bound local address of a simulated listener/stream/UDP socket.
-pub(crate) fn net_local_addr(fd: RawFd) -> std::io::Result<SocketAddr> {
-    bridge_io(|kernel| kernel.net_local_addr(fd))
-}
-
-/// Releases a simulated network endpoint when production drops its wrapper
-/// (the placeholder descriptor carries no kernel close of its own).
-pub(crate) fn net_release_fd(fd: RawFd) {
-    let Some(shared) = active_shared() else {
-        return;
-    };
-    let mut kernel = shared.kernel.borrow_mut();
-    kernel.net_release_fd(fd);
+    fn release_fd(&self, fd: RawFd) {
+        let mut kernel = self.shared.kernel.borrow_mut();
+        kernel.net_release_fd(fd);
+    }
 }
 
 /// Configuration for one simulated run.

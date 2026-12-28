@@ -2511,7 +2511,7 @@ impl CpuCore {
                     if let Err(payload) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(release))
                     {
-                        crate::sim::note_task_panic();
+                        crate::system::task_panic::note_task_panic();
                         tracing::error!(
                             core = self.id,
                             "owner-affine release panicked on the owning shard"
@@ -2546,7 +2546,7 @@ impl CpuCore {
         let future = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory)) {
             Ok(future) => Box::pin(DetachedTaskFuture::new(future)),
             Err(payload) => {
-                crate::sim::note_task_panic();
+                crate::system::task_panic::note_task_panic();
                 tracing::error!(?id, core = self.id, "task recipe construction panicked");
                 drop(payload);
                 return;
@@ -2645,7 +2645,7 @@ impl CpuCore {
                         false // stays in task_queue
                     }
                     Err(payload) => {
-                        crate::sim::note_task_panic();
+                        crate::system::task_panic::note_task_panic();
                         self.local_task_count = self.local_task_count.saturating_sub(1);
                         self.metrics.tasks_completed += 1;
                         tracing::error!("Task {:?} panicked on core {}", task_id, self.id);

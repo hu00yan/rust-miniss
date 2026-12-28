@@ -38,10 +38,34 @@ quinn-proto).
 | `src/sim/kernel.rs` | Simulated kernel: pipes, synthetic fd table (pipes, files, network endpoints, placeholder descriptors), simulated TCP/UDP network (listeners, connections, UDP sockets, timed packets, partitions), op machine, file/path/network op dispatch, both backend protocols, fault injection, trace digest, `SimIoProvider`, `SimDriver`, counters, invariants. |
 | `src/sim/fs.rs` | Simulated persistent filesystem ("disk"): inode tree, directories/symlinks/hard links, file data, metadata, xattrs, namespace ops, path resolution and `RESOLVE_*` handling. |
 | `src/sim/mod.rs` | Public API: `Simulator`, `SimContext`, `SimConfig`, `SimFaults`, `SimNetworkFaults`, `IoProtocol`, `SimFailure`, `SimReport`, `SimCounters`; single-shard and deterministic multi-shard run loops, oracles, replay, shrink; `spawn_on`/`spawn_recipe_on`/`core_handle`; the synchronous bridge the socket wrappers use for simulated endpoints; semantics mapping table. |
-| `src/net.rs` | Production `AsyncTcpListener`/`AsyncTcpStream`/`AsyncUdpSocket`. Under simulation (`sim::is_active()`) their host fast paths (direct socket syscalls, `set_nonblocking`/`set_nodelay`, `local_addr`, sync `accept`) are skipped and the wrappers use the kernel's endpoints. Outside simulation the code path is unchanged. |
-| `src/multicore.rs` | Simulator-only `pub(crate)` seams: `CpuCore::new_for_sim_cluster` (shard construction with a live bounded owner mailbox and `CoreHandle` for cross-shard messages/owner-affine cancels), `sim_enter_core_handle` (scoped `CORE_HANDLE` installation for a shard turn), `sim_next_timer_deadline` (scheduler wake check), `sim_spawn_local`, `sim_termination_snapshot`; the task-panic isolation arms call `sim::note_task_panic()` (a no-op outside a simulated run). Production startup, spawn and snapshot paths are unchanged. |
+| `src/system.rs` | Internal production↔simulation interfaces: `system::net::SocketSystem` (socket construction/query/release plus the simulated fast-path predicate; thread-local installed by the simulator) and `system::task_panic` (panic-isolation observer hook). Production modules depend on these interfaces, not on `crate::sim`. |
+| `src/net.rs` | Production `AsyncTcpListener`/`AsyncTcpStream`/`AsyncUdpSocket`. When `system::net` reports an installed simulated socket system, host fast paths (direct socket syscalls, `set_nonblocking`/`set_nodelay`, `local_addr`, sync `accept`) are skipped and constructor/query/release calls delegate to the installed `SocketSystem`. Outside simulation `system::net::active()` is `None` and the code path is unchanged. |
+| `src/multicore.rs` | Production shard harness seams: `CpuCore::new_for_sim_cluster` (shard construction with a live bounded owner mailbox and `CoreHandle` for cross-shard messages/owner-affine cancels), `sim_enter_core_handle` (scoped `CORE_HANDLE` installation for a shard turn), `sim_next_timer_deadline` (scheduler wake check), `sim_spawn_local`, `sim_termination_snapshot`; the task-panic isolation arms call `system::task_panic::note_task_panic()` (no-op unless a hook is installed). Production startup, spawn and snapshot paths are unchanged. |
 | `src/timer/entry.rs`, `src/timer/mod.rs`, `src/timer/sleep.rs`, `src/io/readiness.rs` | Shard-identity seams for same-thread simulated shards: `SleepFuture` and `ArmOwner` capture the owning shard's `current_core_id` (when the runtime names one) so a drop on another simulated shard routes `CancelTimer`/`CancelIoToken` through the owner mailbox instead of cancelling against the wrong shard's wheel/backend; `TimerWheel::next_deadline` exposes the next due wheel instant to the simulator scheduler. Production workers keep one shard per thread, so their route is unchanged. |
 | `tests/deterministic_sim.rs` | Tier-2 integration pins (see below). |
+
+## Boundary: interfaces, not implementations
+
+Production code never imports `crate::sim`. The simulator attaches through four
+small interfaces, each with a host production path and a simulated
+implementation:
+
+| interface | production side | simulated side |
+|---|---|---|
+| `IoProvider` + `EventLoopDriver` (`src/io/mod.rs`) | io_uring / epoll / kqueue backends | `SimIoProvider` + `SimDriver`; the kernel handles `Op`/`CompletionKind` and reports completions/readiness/cancellation |
+| `system::net::SocketSystem` (`src/system.rs`) | host socket creation/query/release stays inside `src/net.rs`; `system::net::active()` is `None` | `SimSocketSystem` installed per simulator lifetime; `net.rs` delegates bind/connect/local_addr/release and skips host fast paths |
+| `system::task_panic` (`src/system.rs`) | `CpuCore` panic-isolation arms call a no-op hook when none is installed | simulator installs a hook that sets `SimFailure::TaskPanic` |
+| `clock::now` (`src/clock.rs`) | `Instant::now()` | `VirtualClockGuard` installs the kernel's virtual instant per shard turn |
+
+Shard identity (`current_core_id`) is a production runtime concept used by
+`SleepFuture`/`ReadinessArm` so owner-routed cleanup works when several
+simulated shards share a thread; `CpuCore`'s simulator harness methods
+(`new_for_sim_cluster`, `sim_spawn_local`, `sim_termination_snapshot`,
+`sim_enter_core_handle`, `sim_next_timer_deadline`) are the narrow construction
+and stepping seam. The simulator still implements the runtime's `Op` backend
+interface (miniss's ABI for I/O backends), which is the intended coupling point
+for testing the runtime itself; unsupported ops fail with `EOPNOTSUPP` rather
+than widening the simulator beyond the production facades that need them.
 
 ## Determinism contract
 
@@ -91,12 +115,13 @@ quinn-proto).
   turn/park contract (and golden digest) unchanged.
 * **Simulation-aware socket wrappers.** `AsyncTcpListener::bind`/`bind_reuse_port`,
   `AsyncUdpSocket::bind`/`bind_reuse_port` and `AsyncTcpStream::connect` call
-  the simulator's synchronous bridge to obtain a kernel-registered placeholder
-  descriptor; their read/write paths skip direct `read`/`write`/`readv`/
-  `writev` syscalls and submit the corresponding ops instead. Dropping a
-  wrapper releases its simulated endpoint (`net_release_fd`): a dropped stream
-  or listener closes its connection/listener and wakes the peer with EOF/`EPIPE`,
-  a dropped UDP socket discards queued datagrams.
+  the installed `system::net::SocketSystem` to obtain a kernel-registered
+  placeholder descriptor; their read/write paths check
+  `system::net::is_simulated()` and skip direct `read`/`write`/`readv`/`writev`
+  syscalls, submitting the corresponding ops instead. Dropping a wrapper calls
+  `system::net::release_fd`: a dropped stream or listener closes its
+  connection/listener and wakes the peer with EOF/`EPIPE`, a dropped UDP socket
+  discards queued datagrams.
 
 ## Kernel model
 
@@ -213,7 +238,7 @@ listeners, connected TCP byte-stream endpoint pairs, UDP sockets and timed
 packets. Production `AsyncTcpListener`, `AsyncTcpStream` and `AsyncUdpSocket`
 run unmodified on top: their descriptors are kernel-registered placeholder
 `OwnedFd` tokens, and each wrapper skips its host-only fast paths while
-`sim::is_active()` is true.
+`system::net::is_simulated()` is true (a `SocketSystem` is installed).
 
 Semantics and limits:
 
@@ -368,7 +393,7 @@ Checked at every turn boundary before the next turn runs:
 | residue | no tasks remain (`task_arena_len == 0`) but the production `CoreTerminationSnapshot` is not zero (tasks/timers/ops/messages/resources) | `SimFailure::Residue` |
 | stuck (liveness) | tasks remain, yet no ready/owner work, no timer, no inbox message and no timed kernel event (ready op, timeout or scheduled packet) exists — a lost wakeup or deadlock instead of a hang | `SimFailure::Stuck` |
 | budget | `max_steps` turns elapsed without reaching one of the above | `SimFailure::BudgetExhausted` |
-| task panic | production `CpuCore` isolates task/recipe panics; its isolation arms call `sim::note_task_panic()`, which sets the active run's flag | `SimFailure::TaskPanic` |
+| task panic | production `CpuCore` isolates task/recipe panics; its isolation arms call `system::task_panic::note_task_panic()`, invoking the hook the simulator installed (no-op outside simulation) | `SimFailure::TaskPanic` |
 
 The production quiescence snapshot also covers the `ResourceLedger` equation
 (`resources.is_balanced_and_empty()`), so a leaked slot or unbalanced
