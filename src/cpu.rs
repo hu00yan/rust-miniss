@@ -241,6 +241,40 @@ impl CpuIoState {
         }
     }
 
+    /// Retain an owner completion the task poll did not consume.
+    ///
+    /// A completion is delivered to a task by polling it once; if that poll
+    /// did not reach the future awaiting the token (for example the task was
+    /// in a timer wait while the read completed, or the wrapper future
+    /// short-circuited on another branch), dropping the result would lose the
+    /// data and the next poll of the owning future would wait forever. The
+    /// result stays in the token's cpu slot so the next poll finds it through
+    /// `take_completed`; the caller reschedules the task to guarantee that
+    /// poll happens.
+    ///
+    /// Returns `None` when the poll consumed the completion, and
+    /// `Some(waker)` when the result was parked — the waker is the one the
+    /// awaiting future registered at its last poll, so waking it re-arms any
+    /// wrapper (e.g. a `FuturesUnordered` task) that must re-poll the inner
+    /// future before the parked result can be taken.
+    ///
+    /// # Safety
+    ///
+    /// The caller must run on the owning shard while no completion consumer is
+    /// active.
+    pub(crate) unsafe fn park_owner_completion(&self) -> Option<Option<Waker>> {
+        // SAFETY: takes the shard's own `owner_completion` slot; exclusive access
+        // is the caller contract above.
+        let completion = unsafe { &mut *self.owner_completion.get() };
+        let (token, result) = completion.take()?;
+        // SAFETY: same owning-thread exclusive access; the token is this shard's
+        // and its slot is where the awaiting future looks next.
+        unsafe { self.insert_completed(token, result) };
+        // SAFETY: same live shard-local token; the delivery path kept the
+        // pending waker in the slot so it can be woken here.
+        Some(unsafe { self.take_waker(token) })
+    }
+
     /// # Safety
     ///
     /// The caller must run on the owning shard while no completion consumer is
@@ -1728,5 +1762,33 @@ mod tests {
         // A fresh generation-1 identity for index 11 is only issued if index
         // 11 was never issued before — impossible for an index that entered
         // the recycle pool. (Documentation probe; no state exercised.)
+    }
+
+    #[test]
+    fn unconsumed_owner_completion_is_parked_for_the_next_poll() {
+        let state = CpuIoState::default();
+        let task = crate::waker::TaskId::from_key(crate::waker::TaskKey::new(1, 2, 3, 4));
+        let token = IoToken::from_id(31);
+        let waker = Waker::noop();
+
+        // SAFETY: this test keeps the shard-local state on one thread.
+        unsafe {
+            state.store_waker_and_pending_task(token, waker, Some(task));
+            state.set_owner_completion(token, Ok(CompletionKind::Nop));
+            // The poll did not reach the future awaiting `token`: the result is
+            // parked in the token's slot and the registered waker comes back so
+            // the caller can re-arm the wrapper that owns that future.
+            let parked = state.park_owner_completion();
+            assert!(matches!(parked, Some(Some(_))), "completion was parked");
+            assert!(state.take_owner_completion(token).is_none());
+            assert!(matches!(
+                state.take_completed(token),
+                Some(Ok(CompletionKind::Nop))
+            ));
+            // A consumed completion is not parked a second time.
+            state.set_owner_completion(token, Ok(CompletionKind::Nop));
+            assert!(state.take_owner_completion(token).is_some());
+            assert!(state.park_owner_completion().is_none());
+        }
     }
 }

@@ -1065,3 +1065,151 @@ fn accept_transient_client_rst_does_not_break_listener() {
         assert_eq!(&buf[..n], b"PING");
     });
 }
+
+/// Regression: a read whose waiter timed out must not lose the completion that
+/// arrives while the task is awaiting something else. The I/O result belongs
+/// to the stream's armed read and stays queued until the next poll of that
+/// read; dropping it made the following read wait forever.
+#[test]
+fn completion_arriving_during_another_wait_is_kept_for_the_next_read() {
+    use futures::io::AsyncReadExt;
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        std::thread::sleep(Duration::from_millis(100));
+        stream.write_all(b"hello").expect("write");
+        std::thread::sleep(Duration::from_secs(2));
+    });
+
+    let guard = RuntimeGuard::new(MultiCoreRuntime::new(Some(1)).expect("runtime"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    guard
+        .runtime()
+        .start_on(0, move || async move {
+            let mut stream = rust_miniss::AsyncTcpStream::connect(addr)
+                .await
+                .expect("connect");
+            let mut buf = [0u8; 16];
+            let first = rust_miniss::timeout(Duration::from_millis(30), stream.read(&mut buf))
+                .await
+                .is_err();
+            // The bytes arrive while the task sleeps here, not while it awaits
+            // the read.
+            rust_miniss::sleep(Duration::from_millis(200)).await;
+            let second = rust_miniss::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+            tx.send((first, second.map(|r| r.map(|n| buf[..n].to_vec()))))
+                .expect("send result");
+        })
+        .expect("spawn");
+
+    let (first_timed_out, second) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("read completed after its completion was parked");
+    guard.finish();
+    assert!(first_timed_out, "first read must time out");
+    assert_eq!(second.expect("second read").expect("no error"), b"hello");
+}
+
+/// Regression: three concurrent reads on one shard, polled through a wrapper
+/// future (`FuturesUnordered`) that only re-polls an inner future when that
+/// future's waker fires. A completion that the owner poll could not consume
+/// parked correctly but the wrapper's waker was dropped, so the inner future
+/// was never polled again and no read ever finished.
+#[test]
+fn concurrent_reads_through_a_wrapper_future_all_complete() {
+    use futures::io::AsyncReadExt;
+    use futures::stream::{FuturesUnordered, StreamExt};
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpListener};
+
+    const CONNECTIONS: usize = 3;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        let mut streams: Vec<_> = (0..CONNECTIONS)
+            .map(|_| listener.accept().expect("accept").0)
+            .collect();
+        for stream in &mut streams {
+            std::thread::sleep(Duration::from_millis(50));
+            stream.write_all(b"x").expect("write");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    });
+
+    let guard = RuntimeGuard::new(MultiCoreRuntime::new(Some(1)).expect("runtime"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    guard
+        .runtime()
+        .start_on(0, move || async move {
+            let mut streams = Vec::new();
+            for _ in 0..CONNECTIONS {
+                streams.push(
+                    rust_miniss::AsyncTcpStream::connect(addr)
+                        .await
+                        .expect("connect"),
+                );
+            }
+            let mut pending: FuturesUnordered<_> = streams
+                .into_iter()
+                .map(|mut stream| async move {
+                    let mut buf = [0u8; 4];
+                    stream.read(&mut buf).await.map(|n| buf[..n].to_vec())
+                })
+                .collect();
+            let mut completed = 0usize;
+            while let Ok(Some(result)) =
+                rust_miniss::timeout(Duration::from_secs(2), pending.next()).await
+            {
+                result.expect("read");
+                completed += 1;
+            }
+            tx.send(completed).expect("send count");
+        })
+        .expect("spawn");
+
+    let completed = rx.recv_timeout(Duration::from_secs(8)).expect("reads done");
+    guard.finish();
+    assert_eq!(completed, CONNECTIONS);
+}
+
+/// Regression: a per-shard spawn sequence wraps its 16-bit slot field every
+/// 65,536 spawns. With one long-lived task pinned in slot 0, every later spawn
+/// named an occupied slot and waited for it forever.
+#[test]
+fn spawn_admits_every_task_after_the_slot_field_wraps() {
+    const SPAWNED: usize = 70_000;
+    let guard = RuntimeGuard::new(MultiCoreRuntime::new(Some(1)).expect("runtime"));
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = completed.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runtime = Arc::clone(guard.runtime());
+    guard
+        .runtime()
+        .start_on(0, move || async move {
+            for index in 0..SPAWNED {
+                let counter = counter.clone();
+                runtime
+                    .spawn_local(async move {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    })
+                    .expect("spawn");
+                if index % 64 == 0 {
+                    rust_miniss::sleep(Duration::from_micros(1)).await;
+                }
+            }
+            rust_miniss::sleep(Duration::from_millis(500)).await;
+            tx.send(counter.load(std::sync::atomic::Ordering::Relaxed))
+                .expect("send count");
+            std::future::pending::<()>().await;
+        })
+        .expect("spawn");
+    let count = rx.recv_timeout(Duration::from_secs(30)).expect("count");
+    let _ = guard
+        .runtime()
+        .shutdown_with_timeout(Duration::from_millis(500));
+    assert_eq!(count, SPAWNED);
+}

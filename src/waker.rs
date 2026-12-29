@@ -191,6 +191,48 @@ impl<T> TaskArena<T> {
         true
     }
 
+    /// Resolve an externally minted key to the key the arena can actually
+    /// admit: the requested key when its slot is vacant and its generation
+    /// advances, otherwise a vacant slot from [`TaskArena::reserve`].
+    ///
+    /// External keys come from a monotonic per-shard sequence counter whose
+    /// `slot` field is `sequence as u16`, so the 65,537th spawn names the same
+    /// slot as the first. A long-lived first task would occupy it forever and
+    /// every later spawn would wait for a slot that never frees. Relocating to
+    /// a vacant slot turns that wrap into ordinary admission.
+    pub fn admit_external_key(&mut self, key: TaskKey) -> Option<TaskKey> {
+        if self.can_insert_external(key) {
+            return Some(key);
+        }
+        self.reserve()
+    }
+
+    /// Insert under a key returned by [`TaskArena::admit_external_key`] (or
+    /// [`TaskArena::reserve`]).
+    ///
+    /// Unlike [`TaskArena::insert_external`] this accepts a key whose
+    /// generation was already advanced by `reserve`, while still refusing a
+    /// key older than the slot's current generation.
+    pub fn insert_admitted(&mut self, key: TaskKey, value: T) -> bool {
+        if key.runtime_generation != self.runtime_generation
+            || key.shard != self.shard
+            || key.generation == 0
+        {
+            return false;
+        }
+        let slot_index = key.slot as usize;
+        if slot_index >= self.slots.len()
+            || self.slots[slot_index].is_some()
+            || key.generation < self.generations[slot_index]
+        {
+            return false;
+        }
+        self.generations[slot_index] = key.generation;
+        self.evict_from_free(slot_index);
+        self.slots[slot_index] = Some(value);
+        true
+    }
+
     /// Remove `slot_index` from the free structure in O(1).
     fn evict_from_free(&mut self, slot_index: usize) {
         self.note_scan(1);
@@ -949,5 +991,30 @@ mod tests {
         assert_eq!(allocate_runtime_generation(&counter), u16::MAX);
         assert_eq!(counter.load(Ordering::Acquire), 0);
         assert!(std::panic::catch_unwind(|| allocate_runtime_generation(&counter)).is_err());
+    }
+
+    #[test]
+    fn admit_external_key_relocates_a_wrapped_slot_onto_a_vacant_one() {
+        let mut arena = TaskArena::<u32>::with_capacity(5, 0, 4);
+        let first = TaskKey::new(5, 0, 0, 1);
+        assert_eq!(arena.admit_external_key(first), Some(first));
+        assert!(arena.insert_admitted(first, 10));
+
+        // Sequence 65,536 names slot 0 again with a newer generation while the
+        // long-lived first task still occupies it.
+        let wrapped = TaskKey::new(5, 0, 0, 2);
+        let admitted = arena
+            .admit_external_key(wrapped)
+            .expect("a vacant slot exists");
+        assert_ne!(admitted.slot, 0, "occupied slot must not be reused");
+        assert!(arena.insert_admitted(admitted, 20));
+        assert_eq!(arena.get(first), Some(&10));
+        assert_eq!(arena.get(admitted), Some(&20));
+
+        // A key older than the slot's generation is still refused.
+        assert!(!arena.insert_admitted(TaskKey::new(5, 0, 1, 0), 30));
+        assert!(arena.remove(first).is_some());
+        assert!(arena.remove(admitted).is_some());
+        assert!(arena.is_empty());
     }
 }

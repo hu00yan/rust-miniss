@@ -514,21 +514,7 @@ impl TaskBuilder {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        // In the new queue-based design, we don't have a global runtime
-        // Fall back to single-CPU executor
-        self.spawn_single_cpu(future)
-    }
-
-    /// Spawn task on single-CPU executor
-    fn spawn_single_cpu<F, T>(self, _future: F) -> crate::error::Result<JoinHandle<T>>
-    where
-        F: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        panic!(
-            "TaskBuilder::spawn() cannot create a new OS thread per task — use \
-             Runtime::spawn() or block_on with a spawned task instead"
-        )
+        spawn(future)
     }
 }
 
@@ -538,16 +524,45 @@ impl Default for TaskBuilder {
     }
 }
 
-/// Convenience function to spawn a task
-pub fn spawn<F, T>(_future: F) -> crate::error::Result<JoinHandle<T>>
+thread_local! {
+    /// Sequence for task ids minted by the free `task::spawn` entry point.
+    /// The owning shard treats them as external keys and relocates them onto
+    /// a vacant slot when needed, so a plain per-thread counter suffices.
+    static SPAWN_SEQUENCE: Cell<u32> = const { Cell::new(1) };
+}
+
+/// Spawn a task on the shard this code is running on and return its
+/// [`JoinHandle`].
+///
+/// This is the runtime-free entry point for tasks that keep shard affinity:
+/// it requires being called from a miniss worker thread (outside one it
+/// returns [`RuntimeError::NotInitialized`]); startup topology and other
+/// threads use [`MultiCoreRuntime::start_on`] or
+/// [`MultiCoreRuntime::spawn_detached`].
+///
+/// [`MultiCoreRuntime::start_on`]: crate::MultiCoreRuntime::start_on
+/// [`MultiCoreRuntime::spawn_detached`]: crate::MultiCoreRuntime::spawn_detached
+pub fn spawn<F, T>(future: F) -> crate::error::Result<JoinHandle<T>>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    panic!(
-        "spawn() cannot create a new OS thread per task — use Runtime::spawn() or \
-         block_on with a spawned task instead"
-    )
+    let core_id =
+        crate::cpu::current_core_id().ok_or(crate::error::RuntimeError::NotInitialized)?;
+    let sequence = SPAWN_SEQUENCE.with(|seq| {
+        let current = seq.get();
+        seq.set(current.wrapping_add(1));
+        current
+    });
+    let task_id = TaskId::new(core_id, sequence);
+    let (handle, completer) = JoinHandle::new(task_id);
+    let task_future = JoinTaskFuture::new(future, completer);
+    if !crate::multicore::spawn_on_current_shard(task_id, Box::pin(task_future)) {
+        return Err(crate::error::RuntimeError::TaskFailed(
+            "local task admission queue capacity exhausted".to_string(),
+        ));
+    }
+    Ok(handle)
 }
 
 /// Spawns a periodic task that executes a callback at regular intervals
@@ -582,14 +597,19 @@ where
 /// # }
 /// ```
 pub fn spawn_periodic<F, Fut>(
-    _period: std::time::Duration,
-    _callback: F,
+    period: std::time::Duration,
+    callback: F,
 ) -> crate::error::Result<JoinHandle<()>>
 where
     F: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    panic!("spawn_periodic() requires an active Runtime — use Runtime::spawn() instead")
+    spawn(async move {
+        loop {
+            callback().await;
+            crate::timer::sleep(period).await;
+        }
+    })
 }
 
 #[cfg(test)]
@@ -691,18 +711,22 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "spawn_periodic() requires an active Runtime")]
     fn test_spawn_periodic_requires_runtime() {
         use std::time::Duration;
 
         let counter = Arc::new(AtomicBool::new(false));
         let counter_clone = counter.clone();
 
-        let _ = spawn_periodic(Duration::from_millis(100), move || {
+        let result = spawn_periodic(Duration::from_millis(100), move || {
             let counter = counter_clone.clone();
             async move {
                 counter.store(true, Ordering::Release);
             }
         });
+        assert!(matches!(
+            result,
+            Err(crate::error::RuntimeError::NotInitialized)
+        ));
+        assert!(!counter.load(Ordering::Acquire));
     }
 }

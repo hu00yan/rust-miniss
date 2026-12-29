@@ -2,7 +2,7 @@
 name = "rust-miniss"
 version = "0.1.0"
 edition = "2021"
-authors = ["Your Name"]
+authors = ["Tenghu Zhang <wuyan19981@gmail.com>"]
 description = "A Rust implementation of miniss - a toy Seastar-like async runtime"
 license = "MIT OR Apache-2.0"
 autotests = false
@@ -155,6 +155,10 @@ path = "tests/test_chaos.rs"
 [[test]]
 name = "deterministic_sim"
 path = "tests/deterministic_sim.rs"
+
+[[test]]
+name = "runtime_regressions"
+path = "tests/runtime_regressions.rs"
 
 [[example]]
 name = "hello_world"

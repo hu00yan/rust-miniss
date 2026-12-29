@@ -647,6 +647,22 @@ fn push_local_spawn(task_id: TaskId, future: Pin<Box<dyn Future<Output = ()>>>) 
     true
 }
 
+/// Admit a task on the shard this thread is currently running, if any.
+///
+/// The `task::spawn` free function has no runtime handle: it uses this seam
+/// to hand a shard-local future (which may hold `!Send` state such as a
+/// `JoinHandle`) to the current worker's local admission queue. Returns
+/// `false` off a worker thread or when the bounded queue is full.
+pub(crate) fn spawn_on_current_shard(
+    task_id: TaskId,
+    future: Pin<Box<dyn Future<Output = ()>>>,
+) -> bool {
+    if crate::cpu::current_core_id().is_none() {
+        return false;
+    }
+    push_local_spawn(task_id, future)
+}
+
 #[cfg(target_os = "linux")]
 fn create_wakeup_eventfd() -> Result<OwnedFd> {
     // SAFETY: eventfd creates a fresh fd owned by this function; we wrap it
@@ -2552,17 +2568,26 @@ impl CpuCore {
                 return;
             }
         };
-        let task = Task::from_pinned(id, future);
-        if !self.task_queue.insert_external(id.key(), task) {
+        let Some(admitted) = self.task_queue.admit_external_key(id.key()) else {
             tracing::error!(
-                "Core {} rejected task {:?}: slot occupied (admission is \
+                "Core {} rejected task {:?}: no vacant task slot (admission is \
                  asynchronous since delivery became the start contract)",
                 self.id,
                 id
             );
             return;
+        };
+        let admitted_id = crate::waker::TaskId::from_key(admitted);
+        let task = Task::from_pinned(admitted_id, future);
+        if !self.task_queue.insert_admitted(admitted, task) {
+            tracing::error!(
+                "Core {} rejected task {:?}: slot not admissible",
+                self.id,
+                id
+            );
+            return;
         }
-        if let Some(task) = self.task_queue.get_mut(id.key()) {
+        if let Some(task) = self.task_queue.get_mut(admitted) {
             task.ensure_waker_with_overflow_hint(
                 self.ready_queue.clone(),
                 self.overflow_hint.clone(),
@@ -2659,9 +2684,25 @@ impl CpuCore {
                 self.task_queue.remove(task_id.key());
             }
             if owner_ready {
-                // SAFETY: the completion was delivered to its task above, and this core's
-                // loop is the only accessor of `io_state`.
-                unsafe { self.io_state.clear_owner_completion() };
+                if removed {
+                    // The task is gone; its future (and any IoFuture holding the
+                    // token) was dropped with it, so the result has no owner.
+                    // SAFETY: the completion was delivered to its task above, and this
+                    // core's loop is the only accessor of `io_state`.
+                    unsafe { self.io_state.clear_owner_completion() };
+                } else if let Some(waker) = unsafe { self.io_state.park_owner_completion() } {
+                    // The task's poll did not reach the future awaiting this token.
+                    // The result now waits in the token's cpu slot; wake the waker
+                    // that future registered (a wrapper such as FuturesUnordered
+                    // must re-poll its inner future) and reschedule the task so
+                    // the next poll picks the result up instead of losing it.
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                    if let Some(task) = self.task_queue.get_mut(task_id.key()) {
+                        task.schedule();
+                    }
+                }
             }
         }
 
@@ -2693,18 +2734,19 @@ impl CpuCore {
             let mut deferred = Vec::new();
             let mut inserted = false;
             for (id, future) in queue.drain(..) {
-                if !self.task_queue.can_insert_external(id.key()) {
+                let Some(admitted) = self.task_queue.admit_external_key(id.key()) else {
                     deferred.push((id, future));
                     continue;
-                }
+                };
+                let admitted_id = crate::waker::TaskId::from_key(admitted);
                 let wrapped: Pin<Box<dyn Future<Output = ()>>> = future;
-                let mut task = Task::from_pinned(id, wrapped);
+                let mut task = Task::from_pinned(admitted_id, wrapped);
                 task.ensure_waker_with_overflow_hint(
                     self.ready_queue.clone(),
                     self.overflow_hint.clone(),
                 );
                 task.schedule();
-                assert!(self.task_queue.insert_external(id.key(), task));
+                assert!(self.task_queue.insert_admitted(admitted, task));
                 self.local_task_count += 1;
                 self.metrics.tasks_spawned += 1;
                 inserted = true;
@@ -2787,9 +2829,9 @@ impl CpuCore {
                         // SAFETY: the task is waiting on this token on this shard, which is
                         // the exclusive access `push_owner_completion` requires.
                         unsafe { self.io_state.push_owner_completion(task_id, token, result) };
-                        // SAFETY: same live shard-local token; its waker is dropped now that
-                        // the completion has been handed over.
-                        let _ = unsafe { self.io_state.take_waker(token) };
+                        // The token's waker stays in its slot: if the owner poll
+                        // does not consume this completion, the parked result
+                        // needs that waker to re-arm the awaiting future.
                     } else if let Some(waker) =
                         // SAFETY: `token` is live on this shard and has no pending task, so
                         // the result is stored in its slot for a later poll.
