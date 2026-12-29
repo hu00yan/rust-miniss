@@ -2920,7 +2920,6 @@ impl UringBackend {
             // `io_state`'s live slots, and we are on the owning thread.
             if let Some(task_id) = unsafe { io_state.take_pending_task(token) } {
                 io_state.push_owner_completion(task_id, token, result);
-                let _ = io_state.take_waker(token);
             } else if let Some(waker) =
                 // SAFETY: same live shard-local token and owning thread as above.
                 unsafe { io_state.insert_completed_and_take_waker(token, result) }
@@ -3018,7 +3017,6 @@ impl UringBackend {
                         // SAFETY: caller runs on shard-owning thread with exclusive access to io_state.
                         if let Some(task_id) = unsafe { io_state.take_pending_task(token) } {
                             io_state.push_owner_completion(task_id, token, completion_result);
-                            let _ = io_state.take_waker(token);
                         } else if let Some(waker) = unsafe {
                             // SAFETY: caller runs on shard-owning thread with exclusive access to io_state.
                             io_state.insert_completed_and_take_waker(token, completion_result)
@@ -3060,7 +3058,6 @@ impl UringBackend {
                         // SAFETY: caller runs on shard-owning thread with exclusive access to io_state.
                         if let Some(task_id) = unsafe { io_state.take_pending_task(token) } {
                             io_state.push_owner_completion(task_id, token, completion_result);
-                            let _ = io_state.take_waker(token);
                         } else if let Some(waker) = unsafe {
                             // SAFETY: caller runs on shard-owning thread with exclusive access to io_state.
                             io_state.insert_completed_and_take_waker(token, completion_result)
@@ -3111,7 +3108,6 @@ impl UringBackend {
                         // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
                         if let Some(task_id) = unsafe { io_state.take_pending_task(token) } {
                             io_state.push_owner_completion(task_id, token, completion_result);
-                            let _ = io_state.take_waker(token);
                         // SAFETY: caller runs on the shard-owning thread with exclusive access to io_state.
                         } else if let Some(waker) = unsafe {
                             io_state.insert_completed_and_take_waker(token, completion_result)
@@ -3240,7 +3236,6 @@ impl UringBackend {
                 // `token` still names a live slot of `io_state`, and we are on the owner.
                 if let Some(task_id) = unsafe { io_state.take_pending_task(token) } {
                     io_state.push_owner_completion(task_id, token, completion_result);
-                    let _ = io_state.take_waker(token);
                 } else if let Some(waker) =
                     // SAFETY: same live shard-local token and owning thread as above.
                     unsafe {
