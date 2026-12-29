@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::bounded;
-use rust_miniss::{timer, MultiCoreRuntime};
+use tidelock::{timer, MultiCoreRuntime};
 
 const BOUND: Duration = Duration::from_secs(5);
 

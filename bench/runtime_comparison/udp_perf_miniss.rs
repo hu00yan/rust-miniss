@@ -8,9 +8,9 @@
 //! - recv_from_rent / send_to_rent in a tight loop; the rent operations return
 //!   the same pooled buffer, so steady state allocates no payload buffers.
 
-use rust_miniss::multicore::MultiCoreRuntime;
-use rust_miniss::net::AsyncUdpSocket;
-use rust_miniss::Buffer;
+use tidelock::multicore::MultiCoreRuntime;
+use tidelock::net::AsyncUdpSocket;
+use tidelock::Buffer;
 use std::io;
 use std::net::SocketAddr;
 use std::thread::available_parallelism;

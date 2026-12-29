@@ -1,6 +1,6 @@
 use criterion::{criterion_group, criterion_main, Criterion};
-use rust_miniss::{timer, Runtime};
 use std::time::Duration;
+use tidelock::{timer, Runtime};
 
 fn bench_task_sleep(c: &mut Criterion) {
     let runtime = Runtime::new();

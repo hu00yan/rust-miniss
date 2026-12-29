@@ -1,5 +1,5 @@
 use criterion::{criterion_group, criterion_main, Criterion};
-use rust_miniss::buffer::{Buffer, BufferPool};
+use tidelock::buffer::{Buffer, BufferPool};
 
 fn bench_buffer_pool_roundtrip(c: &mut Criterion) {
     c.bench_function("buffer_pool_roundtrip_4096", |b| {

@@ -1,4 +1,4 @@
-//! Pinning tests for the shard-local `rust_miniss::sync` surface (AGENTS.md
+//! Pinning tests for the shard-local `tidelock::sync` surface (AGENTS.md
 //! MUST #10).
 //!
 //! Every public promise of `src/sync.rs` has a named test here whose name
@@ -21,10 +21,10 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use static_assertions::assert_not_impl_any;
 
-use rust_miniss::sync::mpsc;
-use rust_miniss::sync::oneshot;
-use rust_miniss::sync::watch;
-use rust_miniss::sync::{
+use tidelock::sync::mpsc;
+use tidelock::sync::oneshot;
+use tidelock::sync::watch;
+use tidelock::sync::{
     Mutex, MutexGuard, Notify, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore,
 };
 

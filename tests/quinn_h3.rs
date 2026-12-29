@@ -6,13 +6,13 @@ use h3_quinn::Connection as H3QuinnConnection;
 use http::{Request, Response};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rcgen::generate_simple_self_signed;
-use rust_miniss::quic::MinissQuicRuntime;
-use rust_miniss::{MultiCoreRuntime, Runtime};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tidelock::quic::MinissQuicRuntime;
+use tidelock::{MultiCoreRuntime, Runtime};
 
 fn build_certs() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -43,7 +43,7 @@ async fn stage<F: std::future::IntoFuture>(
     let remaining = deadline
         .saturating_duration_since(std::time::Instant::now())
         .max(Duration::from_millis(1));
-    match rust_miniss::timer::timeout(remaining, std::future::IntoFuture::into_future(fut)).await {
+    match tidelock::timer::timeout(remaining, std::future::IntoFuture::into_future(fut)).await {
         Ok(output) => output,
         Err(_) => panic!(
             "QUIC/H3 stage `{name}` did not complete inside the outer bound (finding 2026-12-13 stage probe)"
@@ -171,13 +171,13 @@ fn quinn_and_h3_quinn_run_on_miniss() {
                 .await
                 .unwrap();
             let datagram =
-                rust_miniss::timer::timeout(Duration::from_secs(1), datagram_conn.read_datagram())
+                tidelock::timer::timeout(Duration::from_secs(1), datagram_conn.read_datagram())
                     .await
                     .unwrap()
                     .unwrap();
             assert_eq!(&datagram[..], b"quic datagram");
             let (_, mut reset_stream) =
-                rust_miniss::timer::timeout(Duration::from_secs(1), datagram_conn.accept_bi())
+                tidelock::timer::timeout(Duration::from_secs(1), datagram_conn.accept_bi())
                     .await
                     .unwrap()
                     .unwrap();
@@ -189,7 +189,7 @@ fn quinn_and_h3_quinn_run_on_miniss() {
             ));
             let _ = reset_seen_tx.send(());
             let _ = response_done_rx.await;
-            rust_miniss::timer::timeout(Duration::from_secs(1), datagram_conn.closed())
+            tidelock::timer::timeout(Duration::from_secs(1), datagram_conn.closed())
                 .await
                 .expect("QUIC connection close timed out");
         };
@@ -216,7 +216,7 @@ fn quinn_and_h3_quinn_run_on_miniss() {
             )
             .await
             .unwrap();
-            let driver_task = rust_miniss::timer::timeout(
+            let driver_task = tidelock::timer::timeout(
                 Duration::from_secs(1),
                 future::poll_fn(|cx| driver.poll_close(cx)),
             );
@@ -277,7 +277,7 @@ fn quinn_and_h3_quinn_run_on_miniss() {
             let (_, _) = future::join(driver_task, request_task).await;
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             Duration::from_secs(5),
             future::join(server_task, client_task),
         )
@@ -328,7 +328,7 @@ fn quinn_zero_rtt_is_accepted_on_miniss() {
             let mut reply = first_conn.open_uni().await.unwrap();
             reply.write_all(b"ticket").await.unwrap();
             reply.finish().unwrap();
-            rust_miniss::timer::sleep(Duration::from_millis(5)).await;
+            tidelock::timer::sleep(Duration::from_millis(5)).await;
             drop(first_conn);
 
             let second = server_endpoint.accept().await.unwrap().accept().unwrap();
@@ -360,7 +360,7 @@ fn quinn_zero_rtt_is_accepted_on_miniss() {
             assert!(accepted.await);
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             Duration::from_secs(5),
             future::join(server_task, client_task),
         )
@@ -404,7 +404,7 @@ fn quinn_handshake_refusal_is_bounded_and_cleans_up() {
     app_runtime.block_on(async move {
         let server = async move {
             let incoming =
-                rust_miniss::timer::timeout(Duration::from_secs(2), server_endpoint.accept())
+                tidelock::timer::timeout(Duration::from_secs(2), server_endpoint.accept())
                     .await
                     .expect("server did not receive handshake")
                     .expect("server endpoint closed");
@@ -412,7 +412,7 @@ fn quinn_handshake_refusal_is_bounded_and_cleans_up() {
             server_endpoint.close(0u32.into(), b"handshake refused");
         };
         let client = async move {
-            let result = rust_miniss::timer::timeout(
+            let result = tidelock::timer::timeout(
                 Duration::from_secs(5),
                 client_endpoint
                     .connect(server_addr, "localhost")
@@ -425,7 +425,7 @@ fn quinn_handshake_refusal_is_bounded_and_cleans_up() {
             );
         };
 
-        rust_miniss::timer::timeout(Duration::from_secs(8), future::join(server, client))
+        tidelock::timer::timeout(Duration::from_secs(8), future::join(server, client))
             .await
             .expect("QUIC handshake refusal lifecycle timed out");
     });
@@ -470,7 +470,7 @@ fn quinn_peer_close_is_observed_by_the_client() {
             let incoming = server_endpoint.accept().await.unwrap();
             let connection = incoming.await.unwrap();
             connection.close(42u32.into(), b"server shutdown");
-            rust_miniss::timer::timeout(Duration::from_secs(1), connection.closed())
+            tidelock::timer::timeout(Duration::from_secs(1), connection.closed())
                 .await
                 .expect("server close did not complete");
         };
@@ -480,7 +480,7 @@ fn quinn_peer_close_is_observed_by_the_client() {
                 .unwrap()
                 .await
                 .unwrap();
-            rust_miniss::timer::timeout(Duration::from_secs(2), connection.closed())
+            tidelock::timer::timeout(Duration::from_secs(2), connection.closed())
                 .await
                 .expect("client did not observe peer close");
             assert!(
@@ -489,7 +489,7 @@ fn quinn_peer_close_is_observed_by_the_client() {
             );
         };
 
-        rust_miniss::timer::timeout(Duration::from_secs(5), future::join(server, client))
+        tidelock::timer::timeout(Duration::from_secs(5), future::join(server, client))
             .await
             .expect("QUIC peer-close lifecycle timed out");
     });
@@ -551,7 +551,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
                         std::io::Error::new(std::io::ErrorKind::BrokenPipe, "address receiver")
                     })?;
                     let incomings = future::try_join_all((0..connections).map(|_| async {
-                        rust_miniss::timer::timeout(io_timeout, endpoint.accept())
+                        tidelock::timer::timeout(io_timeout, endpoint.accept())
                             .await
                             .map_err(|_| {
                                 std::io::Error::new(std::io::ErrorKind::TimedOut, "accept")
@@ -566,7 +566,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
                     .await?;
                     let mut payloads =
                         future::try_join_all(incomings.into_iter().map(|incoming| async move {
-                            let connection = rust_miniss::timer::timeout(
+                            let connection = tidelock::timer::timeout(
                                 io_timeout,
                                 incoming.accept().unwrap(),
                             )
@@ -574,7 +574,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
                             .map_err(|_| {
                                 std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake")
                             })??;
-                            let mut stream = rust_miniss::timer::timeout(
+                            let mut stream = tidelock::timer::timeout(
                                 io_timeout,
                                 connection.accept_uni(),
                             )
@@ -582,7 +582,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
                             .map_err(|_| {
                                 std::io::Error::new(std::io::ErrorKind::TimedOut, "stream accept")
                             })??;
-                            let payload = rust_miniss::timer::timeout(
+                            let payload = tidelock::timer::timeout(
                                 io_timeout,
                                 stream.read_to_end(64),
                             )
@@ -635,7 +635,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
                     // small spacing makes packet loss reflect runtime
                     // behavior rather than host socket-buffer overflow.
                     if connections > 128 && index != 0 {
-                        rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                        tidelock::timer::sleep(Duration::from_millis(1)).await;
                     }
                     let endpoint = endpoint.clone();
                     let server_read_done = server_read_done_for_client.clone();
@@ -643,7 +643,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
                     client_runtime
                         .spawn_local(async move {
                             let operation = async move {
-                                let connection = rust_miniss::timer::timeout(
+                                let connection = tidelock::timer::timeout(
                                     io_timeout,
                                     endpoint.connect(server_addr, "localhost").unwrap(),
                                 )
@@ -658,11 +658,11 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
                                 // Keep the connection alive while the server-side
                                 // concurrent readers observe the terminal stream.
                                 while !server_read_done.load(Ordering::Acquire) {
-                                    rust_miniss::timer::sleep(Duration::from_millis(10)).await;
+                                    tidelock::timer::sleep(Duration::from_millis(10)).await;
                                 }
                                 Ok::<_, std::io::Error>(())
                             };
-                            let result = rust_miniss::timer::timeout(operation_timeout, operation)
+                            let result = tidelock::timer::timeout(operation_timeout, operation)
                                 .await
                                 .map_err(|_| {
                                     std::io::Error::new(
@@ -691,7 +691,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
         .unwrap();
 
     let exchange_result = app_runtime.block_on(async {
-        let server = rust_miniss::timer::timeout(report_timeout, server_done_rx)
+        let server = tidelock::timer::timeout(report_timeout, server_done_rx)
             .await
             .map_err(|_| "server did not report within 5 seconds".to_owned())?
             .map_err(|_| "server task dropped its result".to_owned())?;
@@ -699,7 +699,7 @@ fn quinn_endpoints_run_on_separate_owned_shards() {
             return Err(format!("server task failed: {error}"));
         }
 
-        let client = rust_miniss::timer::timeout(report_timeout, client_done_rx)
+        let client = tidelock::timer::timeout(report_timeout, client_done_rx)
             .await
             .map_err(|_| "client did not report within 10 seconds".to_owned())?
             .map_err(|_| "client task dropped its result".to_owned())?;

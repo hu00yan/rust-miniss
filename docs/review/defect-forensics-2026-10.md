@@ -1,4 +1,4 @@
-# Defect-History Forensics: rust-miniss(2026-10-30)
+# Defect-History Forensics: tidelock(2026-10-30)
 
 > 方法:全量 235 条 commit message 逐条阅读;缺陷台账 44 条;`FAILED_ATTEMPTS.md`
 > (仅模板,零真实条目——RED 路径从未被走过,这本身是数据点);DECISION_LOG 27 行;

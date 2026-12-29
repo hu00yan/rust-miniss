@@ -1,10 +1,10 @@
-use rust_miniss::net::{AsyncTcpListener, AsyncUdpSocket};
-use rust_miniss::timer;
-use rust_miniss::MultiCoreRuntime;
-use rust_miniss::Runtime;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tidelock::net::{AsyncTcpListener, AsyncUdpSocket};
+use tidelock::timer;
+use tidelock::MultiCoreRuntime;
+use tidelock::Runtime;
 
 async fn yield_once() {
     let mut yielded = false;
@@ -143,7 +143,7 @@ fn test_multicore_sustained_admission_pressure() {
                     .expect("sustained admission pressure task");
                 task_index += 1;
             }
-            rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+            tidelock::timer::sleep(Duration::from_millis(1)).await;
         }
     });
 
@@ -180,14 +180,14 @@ fn test_multicore_loaded_shutdown_reclaims_all_state() {
             runtime
                 .start_on(task_index % cores, move || async move {
                     while !stop.load(Ordering::Acquire) {
-                        rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                        tidelock::timer::sleep(Duration::from_millis(1)).await;
                     }
                 })
                 .expect("loaded shutdown task admission");
         }
 
         runtime.block_on(async {
-            rust_miniss::timer::sleep(Duration::from_millis(duration_ms)).await;
+            tidelock::timer::sleep(Duration::from_millis(duration_ms)).await;
         });
         stop.store(true, Ordering::Release);
         runtime
@@ -223,7 +223,7 @@ fn test_multicore_loaded_shutdown_worker_and_task_matrix() {
                         .start_on(task_index % workers, move || async move {
                             if timer_tasks {
                                 while !stop.load(Ordering::Acquire) {
-                                    rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                                    tidelock::timer::sleep(Duration::from_millis(1)).await;
                                 }
                             }
                         })
@@ -231,7 +231,7 @@ fn test_multicore_loaded_shutdown_worker_and_task_matrix() {
                 }
 
                 runtime.block_on(async {
-                    rust_miniss::timer::sleep(Duration::from_millis(duration_ms)).await;
+                    tidelock::timer::sleep(Duration::from_millis(duration_ms)).await;
                 });
                 stop.store(true, Ordering::Release);
                 runtime
@@ -287,7 +287,7 @@ fn test_multicore_pending_udp_shutdown_reclaims_socket_leases() {
                         std::time::Instant::now() < deadline,
                         "UDP matrix tasks did not become ready for workers={workers}, sockets={sockets}"
                     );
-                    rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                    tidelock::timer::sleep(Duration::from_millis(1)).await;
                 }
             });
 
@@ -402,7 +402,7 @@ fn test_multicore_accepted_tcp_shutdown_reclaims_descriptor_leases() {
                                     .expect("matrix listener address receiver");
                                 let mut accepted = Vec::with_capacity(connections);
                                 for _ in 0..connections {
-                                    let (stream, _) = rust_miniss::timer::timeout(
+                                    let (stream, _) = tidelock::timer::timeout(
                                         Duration::from_secs(2),
                                         listener.accept(),
                                     )

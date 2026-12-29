@@ -6,18 +6,18 @@
 
 #![cfg(any(io_backend = "epoll", all(target_os = "macos", io_backend = "kqueue")))]
 
-use rust_miniss::io::{CompletionKind, IoError, IoProvider, MioBackend, Op};
-use rust_miniss::Buffer;
 use smallvec::smallvec;
 use std::io::Write;
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::task::Poll;
 use std::time::{Duration, Instant};
+use tidelock::io::{CompletionKind, IoError, IoProvider, MioBackend, Op};
+use tidelock::Buffer;
 
 fn completion(
     backend: &MioBackend,
-    expected: rust_miniss::IoToken,
+    expected: tidelock::IoToken,
 ) -> Result<CompletionKind, IoError> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

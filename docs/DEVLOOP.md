@@ -74,7 +74,7 @@ that copy, warm cache):
 
 | Target | Result |
 |---|---|
-| `relax test rust-miniss --lib --cfg debug_assertions` | **225/225 pass** (7.6 s in-test, 14.9 s wall) |
+| `relax test tidelock --lib --cfg debug_assertions` | **225/225 pass** (7.6 s in-test, 14.9 s wall) |
 | `relax run --example hello_world` | **runs**: runtime + shard task + `spawn_local` + `Rc<RefCell>` |
 | `--test timer_residual_probe` | 4/4 (cross-thread timer drop reclaims, findings #50 pin) |
 | `--test integration_http` | 11/11 (real loopback sockets through mio/kqueue) |
@@ -140,7 +140,7 @@ test binary that cargo can relink in 4.6 s.
   (`target/makepad-run/build/*/out/private.rs`): one edit produced three
   verdicts (groups 0/1/2, the first `selected=all why="non-body edit"`).
 - `relax test <file.rs>` (single-file mode) cannot see the package under test:
-  `E0432: unresolved import rust_miniss::timer::SleepFuture`. Integration tests
+  `E0432: unresolved import tidelock::timer::SleepFuture`. Integration tests
   are only reachable as `relax test <package> --test <name>`.
 - `--allow-c` is mandatory here (`ring`/`aws-lc-rs` build C); the first failure
   without it names a *dev-dependency* (`generator`, via `loom`) rather than a
@@ -159,8 +159,8 @@ test binary that cargo can relink in 4.6 s.
 Re-run this evaluation with the command block above plus:
 
 ```bash
-relax test rust-miniss --lib --allow-c --cfg debug_assertions   # 225 tests
-relax test rust-miniss --test integration_http --allow-c        # sockets under the JIT
+relax test tidelock --lib --allow-c --cfg debug_assertions   # 225 tests
+relax test tidelock --test integration_http --allow-c        # sockets under the JIT
 ```
 
 Do not add a `just` recipe for Relax until (1) and (2) are fixed upstream: a
@@ -204,7 +204,7 @@ just fast
 
 # VM (Linux, native; io_uring auto-selected on kernel 7.2, epoll via env)
 orbctl run -m ubuntu bash -lc '
-  cd /Users/huyan00/mycode/rust-miniss
+  cd /Users/huyan00/mycode/tidelock
   export CARGO_TARGET_DIR=/tmp/miniss-vm-target
   cargo test --test test_io -- test_async_file_fallocate_allocate_and_punch_hole test_async_file_sync_file_range_completes
   MINISS_IO_BACKEND=epoll cargo test --test test_io -- test_async_file_fallocate_allocate_and_punch_hole test_async_file_sync_file_range_completes'

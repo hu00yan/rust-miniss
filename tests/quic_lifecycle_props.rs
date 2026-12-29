@@ -591,10 +591,9 @@ fn real_client_config(cert: &CertificateDer<'static>) -> quinn::ClientConfig {
 fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
     let guard = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard.runtime());
-    let app = rust_miniss::Runtime::new();
-    let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-        rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
-    );
+    let app = tidelock::Runtime::new();
+    let quic_runtime: Arc<dyn quinn::Runtime> =
+        Arc::new(tidelock::quic::MinissQuicRuntime::new(Arc::clone(&runtime)));
     let (cert, key) = real_certs();
     let recorder = Arc::new(Recorder::default());
 
@@ -628,7 +627,7 @@ fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
                 let mut retried: std::collections::BTreeSet<u16> =
                     std::collections::BTreeSet::new();
                 while let Ok(Some(incoming)) =
-                    rust_miniss::timer::timeout(REAL_BOUND, server.accept()).await
+                    tidelock::timer::timeout(REAL_BOUND, server.accept()).await
                 {
                     let remote_port = incoming.remote_address().port();
                     if schedule.use_retry && retried.insert(remote_port) {
@@ -672,7 +671,7 @@ fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
                     recorder.fail();
                     return;
                 }
-                let connection = match rust_miniss::timer::timeout(REAL_BOUND, connecting).await {
+                let connection = match tidelock::timer::timeout(REAL_BOUND, connecting).await {
                     Ok(Ok(connection)) => connection,
                     _ => {
                         recorder.fail();
@@ -681,8 +680,7 @@ fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
                 };
                 if schedule.reverse {
                     for _ in 0..schedule.streams_per_conn {
-                        match rust_miniss::timer::timeout(REAL_BOUND, connection.accept_uni()).await
-                        {
+                        match tidelock::timer::timeout(REAL_BOUND, connection.accept_uni()).await {
                             Ok(Ok(mut incoming)) => {
                                 let cap = schedule.payload + 8 + STREAM_CAP_SLACK;
                                 match incoming.read_to_end(cap).await {
@@ -712,12 +710,12 @@ fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
                     for stream in 0..schedule.streams_per_conn {
                         let frame = framed_payload(index, stream, schedule.payload);
                         let Ok(Ok(mut send)) =
-                            rust_miniss::timer::timeout(REAL_BOUND, connection.open_uni()).await
+                            tidelock::timer::timeout(REAL_BOUND, connection.open_uni()).await
                         else {
                             recorder.fail();
                             return;
                         };
-                        if rust_miniss::timer::timeout(REAL_BOUND, send.write_all(&frame))
+                        if tidelock::timer::timeout(REAL_BOUND, send.write_all(&frame))
                             .await
                             .is_err()
                             || send.finish().is_err()
@@ -732,8 +730,7 @@ fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
                         }
                     }
                     for _ in 0..schedule.streams_per_conn {
-                        match rust_miniss::timer::timeout(REAL_BOUND, connection.accept_uni()).await
-                        {
+                        match tidelock::timer::timeout(REAL_BOUND, connection.accept_uni()).await {
                             Ok(Ok(mut reply)) => {
                                 let cap = schedule.payload + 8 + STREAM_CAP_SLACK;
                                 match reply.read_to_end(cap).await {
@@ -756,7 +753,7 @@ fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
                 connection.close(0u32.into(), b"done");
             });
         }
-        let _ = rust_miniss::timer::timeout(REAL_BOUND, futures::future::join_all(clients)).await;
+        let _ = tidelock::timer::timeout(REAL_BOUND, futures::future::join_all(clients)).await;
 
         // Close both endpoints (twice), then wait for the accept loop to
         // observe the closure — all inside the app runtime so the miniss
@@ -765,7 +762,7 @@ fn run_real_leg(schedule: &Schedule) -> Result<(), String> {
         server.close(0u32.into(), b"props done");
         client.close(0u32.into(), b"props done");
         client.close(0u32.into(), b"props done");
-        let _ = rust_miniss::timer::timeout(REAL_BOUND, server_done_rx).await;
+        let _ = tidelock::timer::timeout(REAL_BOUND, server_done_rx).await;
     });
     // Release the endpoint handles (each owns a UDP fd) before the
     // quiescence oracle measures the process fd balance.
@@ -820,8 +817,7 @@ async fn real_server_connection(
             return;
         };
         let cap = schedule.payload + 8 + STREAM_CAP_SLACK;
-        let Ok(Ok(bytes)) =
-            rust_miniss::timer::timeout(REAL_BOUND, incoming.read_to_end(cap)).await
+        let Ok(Ok(bytes)) = tidelock::timer::timeout(REAL_BOUND, incoming.read_to_end(cap)).await
         else {
             recorder.fail();
             return;

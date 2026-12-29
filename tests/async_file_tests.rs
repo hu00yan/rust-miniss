@@ -4,13 +4,13 @@
 //! thread pool, so a failure here is a real one on a backend that does not
 //! share the io_uring code path.
 
-use rust_miniss::{
-    fs::{AsyncFile, SYNC_FILE_RANGE_WAIT_AFTER},
-    Runtime,
-};
 use std::io::Write;
 use std::sync::Arc;
 use tempfile::NamedTempFile;
+use tidelock::{
+    fs::{AsyncFile, SYNC_FILE_RANGE_WAIT_AFTER},
+    Runtime,
+};
 
 #[test]
 fn test_async_file_read_write() {
@@ -112,7 +112,7 @@ fn test_sync_data_makes_written_bytes_durable() {
 /// borrowed-shape tests above are its regression guardrail.
 #[test]
 fn test_write_rent_at_writes_at_the_offset_and_returns_a_reusable_buffer() {
-    use rust_miniss::Buffer;
+    use tidelock::Buffer;
 
     let runtime = Runtime::new();
 
@@ -158,7 +158,7 @@ fn test_write_rent_at_writes_at_the_offset_and_returns_a_reusable_buffer() {
 #[test]
 #[cfg(all(target_os = "linux", io_backend = "io_uring"))]
 fn test_write_rent_at_returns_the_same_allocation_on_io_uring() {
-    use rust_miniss::Buffer;
+    use tidelock::Buffer;
 
     let runtime = Runtime::new();
 
@@ -308,7 +308,7 @@ fn test_async_file_sync_file_range_completes() {
             file.sync_file_range(
                 0,
                 19,
-                rust_miniss::fs::SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER,
+                tidelock::fs::SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER,
             )
             .await
             .expect("sync_file_range over written range");
@@ -345,9 +345,9 @@ fn test_async_file_write_vectored_at_writes_shards_in_order() {
         let file = AsyncFile::create(&path).expect("create");
         file.write_at(0, b"0123456789").await.expect("seed");
         let shards = vec![
-            rust_miniss::Buffer::from_slice(b"AB"),
-            rust_miniss::Buffer::from_slice(b""),
-            rust_miniss::Buffer::from_slice(b"CDE"),
+            tidelock::Buffer::from_slice(b"AB"),
+            tidelock::Buffer::from_slice(b""),
+            tidelock::Buffer::from_slice(b"CDE"),
         ];
         let written = file
             .write_vectored_at(3, shards)
@@ -365,8 +365,8 @@ fn test_async_file_write_vectored_at_writes_shards_in_order() {
             .write_vectored_at(
                 3,
                 vec![
-                    rust_miniss::Buffer::from_slice(b""),
-                    rust_miniss::Buffer::from_slice(b""),
+                    tidelock::Buffer::from_slice(b""),
+                    tidelock::Buffer::from_slice(b""),
                 ],
             )
             .await
@@ -375,8 +375,8 @@ fn test_async_file_write_vectored_at_writes_shards_in_order() {
         assert_eq!(std::fs::read(&path).expect("read"), b"012ABCDE89");
         // More iovecs than IOV_MAX is rejected before any byte lands, on
         // every backend, instead of a backend-specific EINVAL surprise.
-        let too_many: Vec<rust_miniss::Buffer> = (0..1025)
-            .map(|_| rust_miniss::Buffer::from_slice(b"x"))
+        let too_many: Vec<tidelock::Buffer> = (0..1025)
+            .map(|_| tidelock::Buffer::from_slice(b"x"))
             .collect();
         let err = file
             .write_vectored_at(0, too_many)
@@ -418,14 +418,14 @@ fn test_async_file_positioned_writes_match_reference_model() {
         for step in 0..64u64 {
             let offset = (rng.next() % 48) as usize;
             let shard_count = (rng.next() % 4) as usize;
-            let mut shards: Vec<rust_miniss::Buffer> = Vec::new();
+            let mut shards: Vec<tidelock::Buffer> = Vec::new();
             let mut payload: Vec<u8> = Vec::new();
             for shard in 0..shard_count {
                 let len = (rng.next() % 9) as usize;
                 let byte = ((step * 7 + shard as u64 * 31 + 1) % 251) as u8;
                 let data = vec![byte; len];
                 payload.extend_from_slice(&data);
-                shards.push(rust_miniss::Buffer::from_slice(&data));
+                shards.push(tidelock::Buffer::from_slice(&data));
             }
             if shard_count == 0 {
                 let err = file
@@ -500,8 +500,8 @@ fn test_async_file_metadata_reports_snapshot() {
             let reference = std::fs::metadata(&path).expect("blocking metadata");
             assert_eq!(snap.size(), reference.len());
             assert_eq!(snap.is_file(), reference.is_file());
-            assert!(snap.mask() & rust_miniss::fs::STATX_SIZE != 0);
-            assert!(snap.mask() & rust_miniss::fs::STATX_TYPE != 0);
+            assert!(snap.mask() & tidelock::fs::STATX_SIZE != 0);
+            assert!(snap.mask() & tidelock::fs::STATX_TYPE != 0);
             assert_eq!(snap.mode() & 0o170000, 0o100000);
 
             file.write_at(10, b"more").await.expect("grow");
@@ -563,7 +563,7 @@ fn test_async_file_metadata_matches_write_model() {
                 let snap = file.metadata().await.expect("model metadata");
                 assert_eq!(snap.size(), model_size, "step {step} size");
                 assert!(
-                    snap.mask() & rust_miniss::fs::STATX_SIZE != 0,
+                    snap.mask() & tidelock::fs::STATX_SIZE != 0,
                     "step {step} mask"
                 );
                 match model_inode {
@@ -603,10 +603,10 @@ fn test_async_file_set_len_and_advise() {
             let contents = std::fs::read(&path).expect("read");
             assert_eq!(&contents[..4], b"0123");
             assert!(contents[4..].iter().all(|b| *b == 0));
-            file.advise(0, 0, rust_miniss::fs::POSIX_FADV_WILLNEED)
+            file.advise(0, 0, tidelock::fs::POSIX_FADV_WILLNEED)
                 .await
                 .expect("advise whole file");
-            file.advise(2, 3, rust_miniss::fs::POSIX_FADV_SEQUENTIAL)
+            file.advise(2, 3, tidelock::fs::POSIX_FADV_SEQUENTIAL)
                 .await
                 .expect("advise subrange");
             let err = file
@@ -619,8 +619,7 @@ fn test_async_file_set_len_and_advise() {
         {
             for outcome in [
                 file.set_len(4).await,
-                file.advise(0, 0, rust_miniss::fs::POSIX_FADV_WILLNEED)
-                    .await,
+                file.advise(0, 0, tidelock::fs::POSIX_FADV_WILLNEED).await,
             ] {
                 let err = outcome.expect_err("non-Linux must be unsupported");
                 assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -714,7 +713,7 @@ fn test_async_file_madvise_completes_and_validates() {
     let runtime = Runtime::new();
     runtime.block_on(async {
         let page = 4096usize;
-        let boxed = rust_miniss::Buffer::new_aligned_uninitialized(page, page);
+        let boxed = tidelock::Buffer::new_aligned_uninitialized(page, page);
         let addr = boxed.as_ptr() as usize;
         let len = boxed.capacity();
         assert_eq!(addr % page, 0, "madvise range must be page aligned");
@@ -723,20 +722,20 @@ fn test_async_file_madvise_completes_and_validates() {
 
         #[cfg(target_os = "linux")]
         {
-            rust_miniss::fs::advise_memory(addr, len, rust_miniss::fs::MADV_WILLNEED)
+            tidelock::fs::advise_memory(addr, len, tidelock::fs::MADV_WILLNEED)
                 .await
                 .expect("madvise willneed");
-            rust_miniss::fs::advise_memory(addr, len, rust_miniss::fs::MADV_RANDOM)
+            tidelock::fs::advise_memory(addr, len, tidelock::fs::MADV_RANDOM)
                 .await
                 .expect("madvise random");
-            let err = rust_miniss::fs::advise_memory(addr, len, 999)
+            let err = tidelock::fs::advise_memory(addr, len, 999)
                 .await
                 .expect_err("invalid advice must surface");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let err = rust_miniss::fs::advise_memory(addr, len, rust_miniss::fs::MADV_WILLNEED)
+            let err = tidelock::fs::advise_memory(addr, len, tidelock::fs::MADV_WILLNEED)
                 .await
                 .expect_err("madvise requires Linux");
             assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -768,27 +767,25 @@ fn test_async_file_unlink_and_mkdir_at() {
         {
             std::fs::write(&file_path, b"bye").expect("seed file");
             assert!(file_path.exists());
-            rust_miniss::fs::remove_file_at(&file_path)
+            tidelock::fs::remove_file_at(&file_path)
                 .await
                 .expect("unlink file");
             assert!(!file_path.exists(), "file must be gone after unlink");
 
-            rust_miniss::fs::create_dir_at(&subdir, 0o755)
+            tidelock::fs::create_dir_at(&subdir, 0o755)
                 .await
                 .expect("mkdir");
             assert!(subdir.is_dir());
             // Without AT_REMOVEDIR a directory cannot be unlinked.
-            let err = rust_miniss::fs::remove_file_at(&subdir)
+            let err = tidelock::fs::remove_file_at(&subdir)
                 .await
                 .expect_err("directory needs AT_REMOVEDIR");
             assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
             // With the flag the empty directory is removed.
-            rust_miniss::fs::remove_dir_at(&subdir)
-                .await
-                .expect("rmdir");
+            tidelock::fs::remove_dir_at(&subdir).await.expect("rmdir");
             assert!(!subdir.exists(), "directory must be gone after rmdir");
             // Removing a missing path surfaces NotFound, never Ok.
-            let err = rust_miniss::fs::remove_file_at(&file_path)
+            let err = tidelock::fs::remove_file_at(&file_path)
                 .await
                 .expect_err("double unlink must fail");
             assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
@@ -796,9 +793,9 @@ fn test_async_file_unlink_and_mkdir_at() {
         #[cfg(not(target_os = "linux"))]
         {
             for outcome in [
-                rust_miniss::fs::remove_file_at(&file_path).await,
-                rust_miniss::fs::create_dir_at(&subdir, 0o755).await,
-                rust_miniss::fs::remove_dir_at(&subdir).await,
+                tidelock::fs::remove_file_at(&file_path).await,
+                tidelock::fs::create_dir_at(&subdir, 0o755).await,
+                tidelock::fs::remove_dir_at(&subdir).await,
             ] {
                 let err = outcome.expect_err("path ops require Linux");
                 assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -838,7 +835,7 @@ fn test_async_file_path_ops_match_name_model() {
             if model.contains(&name) {
                 #[cfg(target_os = "linux")]
                 {
-                    rust_miniss::fs::remove_file_at(&path)
+                    tidelock::fs::remove_file_at(&path)
                         .await
                         .unwrap_or_else(|e| panic!("step {step} unlink {name}: {e}"));
                     model.remove(&name);
@@ -846,7 +843,7 @@ fn test_async_file_path_ops_match_name_model() {
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    let err = rust_miniss::fs::remove_file_at(&path)
+                    let err = tidelock::fs::remove_file_at(&path)
                         .await
                         .expect_err("path ops require Linux");
                     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -894,22 +891,20 @@ fn test_async_file_rename_link_symlink_at() {
         #[cfg(target_os = "linux")]
         {
             std::fs::write(&src, b"payload").expect("seed");
-            rust_miniss::fs::rename_at(&src, &dst)
-                .await
-                .expect("rename");
+            tidelock::fs::rename_at(&src, &dst).await.expect("rename");
             assert!(!src.exists() && dst.exists(), "rename must move the name");
 
-            rust_miniss::fs::hard_link_at(&dst, &link)
+            tidelock::fs::hard_link_at(&dst, &link)
                 .await
                 .expect("hard link");
             assert_eq!(std::fs::read(&link).expect("read link"), b"payload");
-            rust_miniss::fs::remove_file_at(&dst)
+            tidelock::fs::remove_file_at(&dst)
                 .await
                 .expect("unlink dst");
             assert!(!dst.exists() && link.exists(), "hard link must survive");
             assert_eq!(std::fs::read(&link).expect("read link"), b"payload");
 
-            rust_miniss::fs::sym_link_at(&link, &sym)
+            tidelock::fs::sym_link_at(&link, &sym)
                 .await
                 .expect("symlink");
             let target = std::fs::read_link(&sym).expect("readlink");
@@ -918,13 +913,13 @@ fn test_async_file_rename_link_symlink_at() {
 
             // Renaming onto an existing file replaces it.
             std::fs::write(&dst, b"new").expect("seed dst");
-            rust_miniss::fs::rename_at(&link, &dst)
+            tidelock::fs::rename_at(&link, &dst)
                 .await
                 .expect("rename over");
             assert_eq!(std::fs::read(&dst).expect("read dst"), b"payload");
             assert!(!link.exists());
             // Missing source surfaces NotFound.
-            let err = rust_miniss::fs::rename_at(&link, &sym)
+            let err = tidelock::fs::rename_at(&link, &sym)
                 .await
                 .expect_err("rename missing must fail");
             assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
@@ -932,9 +927,9 @@ fn test_async_file_rename_link_symlink_at() {
         #[cfg(not(target_os = "linux"))]
         {
             for outcome in [
-                rust_miniss::fs::rename_at(&src, &dst).await,
-                rust_miniss::fs::hard_link_at(&dst, &link).await,
-                rust_miniss::fs::sym_link_at(&link, &sym).await,
+                tidelock::fs::rename_at(&src, &dst).await,
+                tidelock::fs::hard_link_at(&dst, &link).await,
+                tidelock::fs::sym_link_at(&link, &sym).await,
             ] {
                 let err = outcome.expect_err("two-path ops require Linux");
                 assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -969,7 +964,7 @@ fn test_async_file_two_path_ops_match_name_model() {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = Lcg(0).next();
-            let err = rust_miniss::fs::rename_at(&root.join("n0"), &root.join("n1"))
+            let err = tidelock::fs::rename_at(&root.join("n0"), &root.join("n1"))
                 .await
                 .expect_err("two-path ops require Linux");
             assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -997,21 +992,21 @@ fn test_async_file_two_path_ops_match_name_model() {
                         next_group += 1;
                     }
                     1 if exists(&model, &a) && !exists(&model, &b) && a != b => {
-                        rust_miniss::fs::rename_at(&pa, &pb)
+                        tidelock::fs::rename_at(&pa, &pb)
                             .await
                             .unwrap_or_else(|e| panic!("step {step} rename {a}->{b}: {e}"));
                         let g = model.remove(&a).expect("src in model");
                         model.insert(b.clone(), g);
                     }
                     2 if exists(&model, &a) && !exists(&model, &b) && a != b => {
-                        rust_miniss::fs::hard_link_at(&pa, &pb)
+                        tidelock::fs::hard_link_at(&pa, &pb)
                             .await
                             .unwrap_or_else(|e| panic!("step {step} link {a}->{b}: {e}"));
                         let g = model[&a];
                         model.insert(b.clone(), g);
                     }
                     3 if exists(&model, &a) => {
-                        rust_miniss::fs::remove_file_at(&pa)
+                        tidelock::fs::remove_file_at(&pa)
                             .await
                             .unwrap_or_else(|e| panic!("step {step} unlink {a}: {e}"));
                         model.remove(&a);
@@ -1066,7 +1061,7 @@ fn test_async_file_open_at_round_trips() {
         #[cfg(target_os = "linux")]
         {
             std::fs::write(&path, b"hello-openat").expect("seed");
-            let file = rust_miniss::fs::AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_ONLY)
+            let file = tidelock::fs::AsyncFile::open_at(&path, tidelock::fs::OPEN_READ_ONLY)
                 .await
                 .expect("open_at read");
             let (n, buf) = file.read_at(0, 8).await.expect("read through handle");
@@ -1077,11 +1072,11 @@ fn test_async_file_open_at_round_trips() {
             drop(file);
 
             // Create+truncate via flags, then write through the handle.
-            let created = rust_miniss::fs::AsyncFile::open_at(
+            let created = tidelock::fs::AsyncFile::open_at(
                 &path,
-                rust_miniss::fs::OPEN_CREATE
-                    | rust_miniss::fs::OPEN_TRUNCATE
-                    | rust_miniss::fs::OPEN_WRITE_ONLY,
+                tidelock::fs::OPEN_CREATE
+                    | tidelock::fs::OPEN_TRUNCATE
+                    | tidelock::fs::OPEN_WRITE_ONLY,
             )
             .await
             .expect("open_at create");
@@ -1095,9 +1090,9 @@ fn test_async_file_open_at_round_trips() {
 
             // A directory can be opened for read (matches open(2)); a
             // missing file without CREATE is NotFound.
-            let err = rust_miniss::fs::AsyncFile::open_at(
+            let err = tidelock::fs::AsyncFile::open_at(
                 &path.with_file_name("gone.txt"),
-                rust_miniss::fs::OPEN_READ_ONLY,
+                tidelock::fs::OPEN_READ_ONLY,
             )
             .await
             .expect_err("missing open must fail");
@@ -1105,7 +1100,7 @@ fn test_async_file_open_at_round_trips() {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let err = rust_miniss::fs::AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_ONLY)
+            let err = tidelock::fs::AsyncFile::open_at(&path, tidelock::fs::OPEN_READ_ONLY)
                 .await
                 .expect_err("open_at requires Linux");
             assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -1138,12 +1133,10 @@ fn test_async_file_open_at_matches_reference_model() {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = Lcg(0).next();
-            let err = rust_miniss::fs::AsyncFile::open_at(
-                root.join("f0"),
-                rust_miniss::fs::OPEN_READ_ONLY,
-            )
-            .await
-            .expect_err("open_at requires Linux");
+            let err =
+                tidelock::fs::AsyncFile::open_at(root.join("f0"), tidelock::fs::OPEN_READ_ONLY)
+                    .await
+                    .expect_err("open_at requires Linux");
             assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
         }
         #[cfg(target_os = "linux")]
@@ -1154,9 +1147,9 @@ fn test_async_file_open_at_matches_reference_model() {
             for step in 0..24u64 {
                 let name = format!("f{}", rng.next() % 4);
                 let path = root.join(&name);
-                let file = rust_miniss::fs::AsyncFile::open_at(
+                let file = tidelock::fs::AsyncFile::open_at(
                     &path,
-                    rust_miniss::fs::OPEN_CREATE | rust_miniss::fs::OPEN_READ_WRITE,
+                    tidelock::fs::OPEN_CREATE | tidelock::fs::OPEN_READ_WRITE,
                 )
                 .await
                 .unwrap_or_else(|e| panic!("step {step} open {name}: {e}"));
@@ -1177,7 +1170,7 @@ fn test_async_file_open_at_matches_reference_model() {
 
                 // Reopen read-only and verify first byte + size.
                 let read_file =
-                    rust_miniss::fs::AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_ONLY)
+                    tidelock::fs::AsyncFile::open_at(&path, tidelock::fs::OPEN_READ_ONLY)
                         .await
                         .expect("reopen");
                 let snap = read_file.metadata().await.expect("model statx");
@@ -1206,10 +1199,9 @@ fn test_async_file_splice_to_copies_range() {
             let src_path = temp_dir.path().join("src.bin");
             std::fs::write(&src_path, b"0123456789abcdef").expect("seed src");
 
-            let src =
-                rust_miniss::fs::AsyncFile::open_at(&src_path, rust_miniss::fs::OPEN_READ_ONLY)
-                    .await
-                    .expect("open src");
+            let src = tidelock::fs::AsyncFile::open_at(&src_path, tidelock::fs::OPEN_READ_ONLY)
+                .await
+                .expect("open src");
             // VM probe (measured): file->file splice(2) is EINVAL on this
             // kernel (7.2 orbstack), file->pipe succeeds. The pin therefore
             // targets a pipe write end wrapped as an AsyncFile, which is
@@ -1225,10 +1217,10 @@ fn test_async_file_splice_to_copies_range() {
             // SAFETY: `write_end` is the fresh pipe write end just
             // created above; wrapping it transfers single ownership.
             let sink_file = unsafe { std::fs::File::from_raw_fd(write_end) };
-            let sink = rust_miniss::fs::AsyncFile::from_std(sink_file)
+            let sink = tidelock::fs::AsyncFile::from_std(sink_file)
                 .expect("pipe write end wraps as AsyncFile destructor-owned");
             let n = src
-                .splice_to(4, &sink, -1, 8, rust_miniss::fs::SPLICE_F_MOVE)
+                .splice_to(4, &sink, -1, 8, tidelock::fs::SPLICE_F_MOVE)
                 .await
                 .expect("splice_to must complete");
             assert_eq!(n, 8, "file->pipe splice transfers the full range");
@@ -1257,10 +1249,10 @@ fn test_async_file_splice_to_copies_range() {
         #[cfg(not(target_os = "linux"))]
         {
             fn _pin_shape<'a>(
-                f: &'a rust_miniss::fs::AsyncFile,
-                t: &'a rust_miniss::fs::AsyncFile,
+                f: &'a tidelock::fs::AsyncFile,
+                t: &'a tidelock::fs::AsyncFile,
             ) -> impl std::future::Future<Output = std::io::Result<usize>> + 'a {
-                f.splice_to(0, t, 0, 0, rust_miniss::fs::SPLICE_F_MOVE)
+                f.splice_to(0, t, 0, 0, tidelock::fs::SPLICE_F_MOVE)
             }
             let _ = _pin_shape;
         }
@@ -1296,13 +1288,13 @@ fn test_async_file_tee_to_copies_without_consuming() {
             );
             // SAFETY: `p[0]`/`q[1]` are fresh pipe ends just created
             // above; each wrap transfers single ownership.
-            let src = rust_miniss::fs::AsyncFile::from_std(
+            let src = tidelock::fs::AsyncFile::from_std(
                 // SAFETY: `p[0]` is the fresh pipe read end just created
                 // above; wrapping transfers single ownership.
                 unsafe { std::fs::File::from_raw_fd(p[0]) },
             )
             .expect("pipe read end wraps");
-            let sink = rust_miniss::fs::AsyncFile::from_std(
+            let sink = tidelock::fs::AsyncFile::from_std(
                 // SAFETY: `q[1]` is the fresh pipe write end just created
                 // above; wrapping transfers single ownership.
                 unsafe { std::fs::File::from_raw_fd(q[1]) },
@@ -1353,8 +1345,8 @@ fn test_async_file_tee_to_copies_without_consuming() {
         #[cfg(not(target_os = "linux"))]
         {
             fn _pin_shape<'a>(
-                f: &'a rust_miniss::fs::AsyncFile,
-                t: &'a rust_miniss::fs::AsyncFile,
+                f: &'a tidelock::fs::AsyncFile,
+                t: &'a tidelock::fs::AsyncFile,
             ) -> impl std::future::Future<Output = std::io::Result<usize>> + 'a {
                 f.tee_to(t, 0, 0)
             }
@@ -1383,12 +1375,16 @@ fn test_async_file_wait_pidfd_reports_exit_status() {
             }
             // SAFETY: pid is the live forked child pid from above.
             let pfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-            assert!(pfd >= 0, "pidfd_open must succeed: {}", std::io::Error::last_os_error());
+            assert!(
+                pfd >= 0,
+                "pidfd_open must succeed: {}",
+                std::io::Error::last_os_error()
+            );
             use std::os::unix::io::FromRawFd;
             // SAFETY: `pfd` is the fresh pidfd from pidfd_open just
             // above; wrapping it transfers single ownership.
             let pidfd_file = unsafe { std::fs::File::from_raw_fd(pfd as i32) };
-            let pidfd = rust_miniss::fs::AsyncFile::from_std(pidfd_file).expect("pidfd wraps");
+            let pidfd = tidelock::fs::AsyncFile::from_std(pidfd_file).expect("pidfd wraps");
             // pidfd becomes readable once the child exits; wait for
             // that first because AsyncFile::from_std marks the fd
             // O_NONBLOCK and waitid honours it (EAGAIN otherwise).
@@ -1401,7 +1397,7 @@ fn test_async_file_wait_pidfd_reports_exit_status() {
             // live pidfd above, valid for the poll call duration.
             let polled = unsafe { libc::poll(&mut pfd_poll, 1, 5000) };
             assert!(polled > 0, "child must exit promptly");
-            let info = rust_miniss::fs::wait_pidfd(&pidfd, libc::WEXITED)
+            let info = tidelock::fs::wait_pidfd(&pidfd, libc::WEXITED)
                 .await
                 .expect("wait_pidfd must complete");
             assert_eq!(info.status, 42, "child exit status surfaces");
@@ -1410,11 +1406,10 @@ fn test_async_file_wait_pidfd_reports_exit_status() {
         #[cfg(not(target_os = "linux"))]
         {
             fn _pin_shape<'a>(
-                f: &'a rust_miniss::fs::AsyncFile,
-            ) -> impl std::future::Future<Output = std::io::Result<rust_miniss::fs::WaitIdInfo>>
-                + 'a
+                f: &'a tidelock::fs::AsyncFile,
+            ) -> impl std::future::Future<Output = std::io::Result<tidelock::fs::WaitIdInfo>> + 'a
             {
-                rust_miniss::fs::wait_pidfd(f, 0)
+                tidelock::fs::wait_pidfd(f, 0)
             }
             let _ = _pin_shape;
         }
@@ -1433,11 +1428,11 @@ fn test_async_file_futex_wait_wake_roundtrip() {
             // Value mismatch must surface an error immediately (never
             // block): the epoll bridge reports EAGAIN (probe measured);
             // the io_uring futex path reports EINVAL on its precheck.
-            let mismatch = rust_miniss::fs::futex_wait(
+            let mismatch = tidelock::fs::futex_wait(
                 addr,
                 999,
                 0xffff_ffffu64,
-                rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE,
+                tidelock::fs::FUTEX_SIZE_U32 | tidelock::fs::FUTEX_PRIVATE,
             )
             .await;
             assert!(
@@ -1445,11 +1440,11 @@ fn test_async_file_futex_wait_wake_roundtrip() {
                 "mismatched futex expectation must error, not block"
             );
             // Matching wait: a helper thread flips the value and wakes.
-            let waiting = rust_miniss::fs::futex_wait(
+            let waiting = tidelock::fs::futex_wait(
                 addr,
                 0,
                 0xffff_ffffu64,
-                rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE,
+                tidelock::fs::FUTEX_SIZE_U32 | tidelock::fs::FUTEX_PRIVATE,
             );
             let helper = std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1480,7 +1475,7 @@ fn test_async_file_futex_wait_wake_roundtrip() {
         #[cfg(not(target_os = "linux"))]
         {
             fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<()>> + 'a {
-                rust_miniss::fs::futex_wait(std::ptr::null::<u32>(), 0, 0, 0)
+                tidelock::fs::futex_wait(std::ptr::null::<u32>(), 0, 0, 0)
             }
             let _ = _pin_shape;
         }
@@ -1496,20 +1491,20 @@ fn test_async_file_futex_waitv_reports_woken_index() {
             use std::sync::atomic::{AtomicU32, Ordering};
             static VA: AtomicU32 = AtomicU32::new(0);
             static VB: AtomicU32 = AtomicU32::new(0);
-            let flags = rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE;
+            let flags = tidelock::fs::FUTEX_SIZE_U32 | tidelock::fs::FUTEX_PRIVATE;
             let entries = [
-                rust_miniss::fs::FutexWaitVEntry {
+                tidelock::fs::FutexWaitVEntry {
                     addr: &raw const VA as *const u32,
                     val: 0,
                     futex_flags: flags,
                 },
-                rust_miniss::fs::FutexWaitVEntry {
+                tidelock::fs::FutexWaitVEntry {
                     addr: &raw const VB as *const u32,
                     val: 0,
                     futex_flags: flags,
                 },
             ];
-            let waiting = rust_miniss::fs::futex_waitv(&entries);
+            let waiting = tidelock::fs::futex_waitv(&entries);
             let helper = std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 VB.store(1, Ordering::SeqCst);
@@ -1537,7 +1532,7 @@ fn test_async_file_futex_waitv_reports_woken_index() {
         #[cfg(not(target_os = "linux"))]
         {
             fn _pin_shape<'a>() -> impl std::future::Future<Output = std::io::Result<usize>> + 'a {
-                rust_miniss::fs::futex_waitv(&[])
+                tidelock::fs::futex_waitv(&[])
             }
             let _ = _pin_shape;
         }
@@ -1585,21 +1580,21 @@ fn test_epoll_parking_ops_do_not_starve_file_io() {
                 .iter()
                 .map(|word| &**word as *const AtomicU32 as usize)
                 .collect();
-            let flags = rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE;
+            let flags = tidelock::fs::FUTEX_SIZE_U32 | tidelock::fs::FUTEX_PRIVATE;
             let waits = futures::future::join_all(addrs.iter().map(|&addr| async move {
-                rust_miniss::fs::futex_wait(addr as *const u32, 0, 0xffff_ffffu64, flags).await
+                tidelock::fs::futex_wait(addr as *const u32, 0, 0xffff_ffffu64, flags).await
             }));
             futures::pin_mut!(waits);
 
             let probe = async {
                 // Give the waiters time to occupy the parking threads.
-                rust_miniss::timer::sleep(Duration::from_millis(100)).await;
+                tidelock::timer::sleep(Duration::from_millis(100)).await;
                 file.write_at(4, b"more").await?;
                 let (n, buf) = file.read_at(0, 8).await?;
                 Ok::<_, std::io::Error>((n, buf.as_ref()[..n].to_vec()))
             };
             futures::pin_mut!(probe);
-            let outcome = rust_miniss::timer::timeout(Duration::from_secs(2), async {
+            let outcome = tidelock::timer::timeout(Duration::from_secs(2), async {
                 match futures::future::select(probe, waits).await {
                     futures::future::Either::Left((result, _waits)) => result,
                     futures::future::Either::Right((_, probe)) => probe.await,
@@ -1667,25 +1662,25 @@ fn test_async_file_kernel_timeout_does_not_need_a_parking_thread() {
                 .iter()
                 .map(|word| &**word as *const AtomicU32 as usize)
                 .collect();
-            let flags = rust_miniss::fs::FUTEX_SIZE_U32 | rust_miniss::fs::FUTEX_PRIVATE;
+            let flags = tidelock::fs::FUTEX_SIZE_U32 | tidelock::fs::FUTEX_PRIVATE;
             let waits = futures::future::join_all(addrs.iter().map(|&addr| async move {
-                rust_miniss::fs::futex_wait(addr as *const u32, 0, 0xffff_ffffu64, flags).await
+                tidelock::fs::futex_wait(addr as *const u32, 0, 0xffff_ffffu64, flags).await
             }));
             futures::pin_mut!(waits);
 
             let probe = async {
                 // Give the waiters time to occupy every parking thread.
-                rust_miniss::timer::sleep(Duration::from_millis(100)).await;
+                tidelock::timer::sleep(Duration::from_millis(100)).await;
                 let started = Instant::now();
-                let outcome = rust_miniss::timer::timeout(
+                let outcome = tidelock::timer::timeout(
                     Duration::from_secs(1),
-                    rust_miniss::fs::kernel_timeout(Duration::from_millis(50)),
+                    tidelock::fs::kernel_timeout(Duration::from_millis(50)),
                 )
                 .await;
                 Ok::<_, std::io::Error>((outcome, started.elapsed()))
             };
             futures::pin_mut!(probe);
-            let outcome = rust_miniss::timer::timeout(Duration::from_secs(2), async {
+            let outcome = tidelock::timer::timeout(Duration::from_secs(2), async {
                 match futures::future::select(probe, waits).await {
                     futures::future::Either::Left((result, _waits)) => result,
                     futures::future::Either::Right((_, probe)) => probe.await,
@@ -1750,7 +1745,7 @@ fn test_async_file_xattr_roundtrip() {
             let path = dir.join("probe.bin");
             let file = AsyncFile::open_at(
                 &path,
-                rust_miniss::fs::OPEN_READ_WRITE | rust_miniss::fs::OPEN_CREATE,
+                tidelock::fs::OPEN_READ_WRITE | tidelock::fs::OPEN_CREATE,
             )
             .await
             .expect("create probe file");
@@ -1795,7 +1790,7 @@ fn test_async_file_xattr_roundtrip() {
             async fn _pin_shape() -> std::io::Result<()> {
                 let file = AsyncFile::open_at(
                     std::path::Path::new("/nonexistent"),
-                    rust_miniss::fs::OPEN_READ_WRITE,
+                    tidelock::fs::OPEN_READ_WRITE,
                 )
                 .await?;
                 file.set_xattr("user.test.key", b"v", 0).await
@@ -1817,10 +1812,10 @@ fn test_async_file_open_at2_resolve_guards() {
             std::fs::write(dir.join("target.txt"), b"payload").expect("write target");
             #[cfg(unix)]
             std::os::unix::fs::symlink("target.txt", dir.join("link.txt")).expect("symlink");
-            let how = rust_miniss::fs::OpenHow {
-                flags: rust_miniss::fs::OPEN_READ_ONLY as u64,
+            let how = tidelock::fs::OpenHow {
+                flags: tidelock::fs::OPEN_READ_ONLY as u64,
                 mode: 0,
-                resolve: rust_miniss::fs::RESOLVE_NO_SYMLINKS,
+                resolve: tidelock::fs::RESOLVE_NO_SYMLINKS,
             };
             let rejected = AsyncFile::open_at2(dir.join("link.txt"), how).await;
             assert_eq!(
@@ -1828,8 +1823,8 @@ fn test_async_file_open_at2_resolve_guards() {
                 Some(libc::ELOOP),
                 "RESOLVE_NO_SYMLINKS must refuse a symlink component with ELOOP"
             );
-            let plain = rust_miniss::fs::OpenHow {
-                flags: rust_miniss::fs::OPEN_READ_ONLY as u64,
+            let plain = tidelock::fs::OpenHow {
+                flags: tidelock::fs::OPEN_READ_ONLY as u64,
                 mode: 0,
                 resolve: 0,
             };
@@ -1846,10 +1841,10 @@ fn test_async_file_open_at2_resolve_guards() {
         #[cfg(not(target_os = "linux"))]
         {
             async fn _pin_shape() -> std::io::Result<AsyncFile> {
-                let how = rust_miniss::fs::OpenHow {
+                let how = tidelock::fs::OpenHow {
                     flags: 0,
                     mode: 0,
-                    resolve: rust_miniss::fs::RESOLVE_NO_SYMLINKS,
+                    resolve: tidelock::fs::RESOLVE_NO_SYMLINKS,
                 };
                 AsyncFile::open_at2(std::path::Path::new("/nonexistent"), how).await
             }
@@ -1874,23 +1869,23 @@ fn test_async_file_pipe_round_trip() {
             std::fs::create_dir_all(&dir).expect("mkdir");
             let src_path = dir.join("seed.bin");
             std::fs::write(&src_path, b"pipe-data").expect("seed source");
-            let src = AsyncFile::open_at(&src_path, rust_miniss::fs::OPEN_READ_ONLY)
+            let src = AsyncFile::open_at(&src_path, tidelock::fs::OPEN_READ_ONLY)
                 .await
                 .expect("open source");
             let moved = src
-                .splice_to(0, &writer, -1, 9, rust_miniss::fs::SPLICE_F_MOVE)
+                .splice_to(0, &writer, -1, 9, tidelock::fs::SPLICE_F_MOVE)
                 .await
                 .expect("file->pipe splice through async pipe");
             assert_eq!(moved, 9);
             let sink_path = dir.join("sink.bin");
             let sink = AsyncFile::open_at(
                 &sink_path,
-                rust_miniss::fs::OPEN_WRITE_ONLY | rust_miniss::fs::OPEN_CREATE,
+                tidelock::fs::OPEN_WRITE_ONLY | tidelock::fs::OPEN_CREATE,
             )
             .await
             .expect("create sink");
             let landed = reader
-                .splice_to(-1, &sink, 0, 9, rust_miniss::fs::SPLICE_F_MOVE)
+                .splice_to(-1, &sink, 0, 9, tidelock::fs::SPLICE_F_MOVE)
                 .await
                 .expect("pipe->file splice through async pipe");
             assert_eq!(landed, 9);
@@ -1923,7 +1918,7 @@ fn test_async_file_list_xattr_enumerates_names() {
             let path = dir.join("probe.bin");
             let file = AsyncFile::open_at(
                 &path,
-                rust_miniss::fs::OPEN_READ_WRITE | rust_miniss::fs::OPEN_CREATE,
+                tidelock::fs::OPEN_READ_WRITE | tidelock::fs::OPEN_CREATE,
             )
             .await
             .expect("create probe file");
@@ -1962,7 +1957,7 @@ fn test_async_file_list_xattr_enumerates_names() {
             async fn _pin_shape() -> std::io::Result<Vec<u8>> {
                 let file = AsyncFile::open_at(
                     std::path::Path::new("/nonexistent"),
-                    rust_miniss::fs::OPEN_READ_WRITE,
+                    tidelock::fs::OPEN_READ_WRITE,
                 )
                 .await?;
                 file.list_xattr(64).await
@@ -1983,31 +1978,31 @@ fn test_async_file_path_xattr_round_trip() {
             std::fs::create_dir_all(&dir).expect("mkdir");
             let path = dir.join("probe.bin");
             std::fs::write(&path, b"x").expect("seed file");
-            rust_miniss::fs::set_xattr_at(&path, "user.gamma", b"abc", 0)
+            tidelock::fs::set_xattr_at(&path, "user.gamma", b"abc", 0)
                 .await
                 .expect("path setxattr must succeed");
-            let got = rust_miniss::fs::get_xattr_at(&path, "user.gamma", 64)
+            let got = tidelock::fs::get_xattr_at(&path, "user.gamma", 64)
                 .await
                 .expect("path getxattr must succeed");
             assert_eq!(got, b"abc", "path round trip returns the stored value");
-            let probe = rust_miniss::fs::get_xattr_at(&path, "user.gamma", 0)
+            let probe = tidelock::fs::get_xattr_at(&path, "user.gamma", 0)
                 .await
                 .expect("path size probe must succeed");
             assert_eq!(probe.len(), 3, "probe reports the required size");
-            let missing_attr = rust_miniss::fs::get_xattr_at(&path, "user.missing", 64).await;
+            let missing_attr = tidelock::fs::get_xattr_at(&path, "user.missing", 64).await;
             assert_eq!(
                 missing_attr.unwrap_err().raw_os_error(),
                 Some(libc::ENODATA),
                 "absent attribute on an existing path is ENODATA"
             );
             let missing_path =
-                rust_miniss::fs::get_xattr_at(&dir.join("nofile.bin"), "user.gamma", 64).await;
+                tidelock::fs::get_xattr_at(&dir.join("nofile.bin"), "user.gamma", 64).await;
             assert_eq!(
                 missing_path.unwrap_err().raw_os_error(),
                 Some(libc::ENOENT),
                 "absent path is ENOENT, distinct from absent attribute"
             );
-            let small = rust_miniss::fs::get_xattr_at(&path, "user.gamma", 2).await;
+            let small = tidelock::fs::get_xattr_at(&path, "user.gamma", 2).await;
             assert_eq!(
                 small.unwrap_err().raw_os_error(),
                 Some(libc::ERANGE),
@@ -2017,20 +2012,20 @@ fn test_async_file_path_xattr_round_trip() {
             // link lands on the target (measured VM probe), and the
             // fd form on the target sees the same value.
             let link = dir.join("link.bin");
-            rust_miniss::fs::sym_link_at(&path, &link)
+            tidelock::fs::sym_link_at(&path, &link)
                 .await
                 .expect("create symlink");
-            rust_miniss::fs::set_xattr_at(&link, "user.delta", b"z", 0)
+            tidelock::fs::set_xattr_at(&link, "user.delta", b"z", 0)
                 .await
                 .expect("setxattr through symlink must follow to the target");
-            let via_target = rust_miniss::fs::get_xattr_at(&path, "user.delta", 64)
+            let via_target = tidelock::fs::get_xattr_at(&path, "user.delta", 64)
                 .await
                 .expect("getxattr on target after link set");
             assert_eq!(
                 via_target, b"z",
                 "link-set attribute is visible on the target"
             );
-            let file = AsyncFile::open_at(&path, rust_miniss::fs::OPEN_READ_WRITE)
+            let file = AsyncFile::open_at(&path, tidelock::fs::OPEN_READ_WRITE)
                 .await
                 .expect("open target for fd cross-check");
             let via_fd = file
@@ -2047,8 +2042,8 @@ fn test_async_file_path_xattr_round_trip() {
         {
             async fn _pin_shape() -> std::io::Result<Vec<u8>> {
                 let path = std::path::Path::new("/nonexistent");
-                rust_miniss::fs::set_xattr_at(path, "user.gamma", b"abc", 0).await?;
-                rust_miniss::fs::get_xattr_at(path, "user.gamma", 64).await
+                tidelock::fs::set_xattr_at(path, "user.gamma", b"abc", 0).await?;
+                tidelock::fs::get_xattr_at(path, "user.gamma", 64).await
             }
             let _ = _pin_shape;
         }
@@ -2066,7 +2061,7 @@ fn test_async_file_kernel_timeout_fires_and_linked_read_cancels() {
             // Plain timeout: expires as an ETIME error after the bound, on
             // both backends (io_uring TIMEOUT CQE / epoll sleep bridge).
             let started = Instant::now();
-            let plain = rust_miniss::fs::kernel_timeout(Duration::from_millis(50)).await;
+            let plain = tidelock::fs::kernel_timeout(Duration::from_millis(50)).await;
             let elapsed = started.elapsed();
             let plain_err = plain.expect_err("plain kernel timeout must expire as an error");
             assert_eq!(
@@ -2096,13 +2091,13 @@ fn test_async_file_kernel_timeout_fires_and_linked_read_cancels() {
             std::fs::create_dir_all(&dir).expect("mkdir");
             let src_path = dir.join("seed.bin");
             std::fs::write(&src_path, b"late-data").expect("seed source");
-            let src = AsyncFile::open_at(&src_path, rust_miniss::fs::OPEN_READ_ONLY)
+            let src = AsyncFile::open_at(&src_path, tidelock::fs::OPEN_READ_ONLY)
                 .await
                 .expect("open source");
 
             // Race: timed-out read errors, then the pipe is still usable —
             // data spliced after the timeout is read back intact.
-            let timed = rust_miniss::timer::timeout(Duration::from_millis(80), async {
+            let timed = tidelock::timer::timeout(Duration::from_millis(80), async {
                 let mut buf = vec![0u8; 9];
                 // Positioned read on a pipe end is invalid; use the
                 // splice sink shape instead: read via splice into a
@@ -2111,11 +2106,11 @@ fn test_async_file_kernel_timeout_fires_and_linked_read_cancels() {
                 let sink_path = dir.join("sink.bin");
                 let sink = AsyncFile::open_at(
                     &sink_path,
-                    rust_miniss::fs::OPEN_WRITE_ONLY | rust_miniss::fs::OPEN_CREATE,
+                    tidelock::fs::OPEN_WRITE_ONLY | tidelock::fs::OPEN_CREATE,
                 )
                 .await?;
                 let moved = reader
-                    .splice_to(-1, &sink, 0, 9, rust_miniss::fs::SPLICE_F_MOVE)
+                    .splice_to(-1, &sink, 0, 9, tidelock::fs::SPLICE_F_MOVE)
                     .await?;
                 let _ = &mut buf;
                 Ok::<usize, std::io::Error>(moved)
@@ -2137,19 +2132,19 @@ fn test_async_file_kernel_timeout_fires_and_linked_read_cancels() {
 
             // The pipe survived the cancelled splice: feed it and read back.
             let moved_in = src
-                .splice_to(0, &writer, -1, 9, rust_miniss::fs::SPLICE_F_MOVE)
+                .splice_to(0, &writer, -1, 9, tidelock::fs::SPLICE_F_MOVE)
                 .await
                 .expect("file->pipe splice after timeout");
             assert_eq!(moved_in, 9);
             let sink_path = dir.join("sink2.bin");
             let sink2 = AsyncFile::open_at(
                 &sink_path,
-                rust_miniss::fs::OPEN_WRITE_ONLY | rust_miniss::fs::OPEN_CREATE,
+                tidelock::fs::OPEN_WRITE_ONLY | tidelock::fs::OPEN_CREATE,
             )
             .await
             .expect("create sink2");
             let moved_out = reader
-                .splice_to(-1, &sink2, 0, 9, rust_miniss::fs::SPLICE_F_MOVE)
+                .splice_to(-1, &sink2, 0, 9, tidelock::fs::SPLICE_F_MOVE)
                 .await
                 .expect("pipe->file splice after timeout");
             assert_eq!(moved_out, 9);
@@ -2164,7 +2159,7 @@ fn test_async_file_kernel_timeout_fires_and_linked_read_cancels() {
         #[cfg(not(target_os = "linux"))]
         {
             async fn _pin_shape() -> std::io::Result<()> {
-                rust_miniss::fs::kernel_timeout(std::time::Duration::from_millis(1)).await
+                tidelock::fs::kernel_timeout(std::time::Duration::from_millis(1)).await
             }
             let _ = _pin_shape;
         }
@@ -2182,8 +2177,8 @@ fn test_tcp_send_msg_zc_delivers_payload() {
     runtime.block_on(async {
         #[cfg(target_os = "linux")]
         {
-            use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
             use std::time::Duration;
+            use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
 
             let mut listener =
                 AsyncTcpListener::bind("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
@@ -2203,7 +2198,7 @@ fn test_tcp_send_msg_zc_delivers_payload() {
             drop(client);
 
             // Receiver: accept and read exactly the payload, bounded.
-            let read_back = rust_miniss::timer::timeout(Duration::from_secs(5), async {
+            let read_back = tidelock::timer::timeout(Duration::from_secs(5), async {
                 let (server, _) = listener.accept().await.expect("accept");
                 let mut got = Vec::new();
                 while got.len() < expected.len() {
@@ -2223,7 +2218,7 @@ fn test_tcp_send_msg_zc_delivers_payload() {
         #[cfg(not(target_os = "linux"))]
         {
             async fn _pin_shape(
-                s: &rust_miniss::net::AsyncTcpStream,
+                s: &tidelock::net::AsyncTcpStream,
             ) -> std::io::Result<(usize, Vec<u8>)> {
                 s.send_msg_zerocopy(Vec::<u8>::new(), None).await
             }

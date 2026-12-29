@@ -25,7 +25,7 @@ cp -f "$SCRIPT_DIR/http-server-mc.cpp" examples/perf/http/http-server-mc.cpp
 #    then append the current block. The perf targets are registered in
 #    examples/CMakeLists.txt (there is no examples/perf/CMakeLists.txt upstream).
 rm -f examples/perf/CMakeLists.txt   # orphan file created by an earlier revision
-sed -i '/# --- appended by rust-miniss/,$d' examples/CMakeLists.txt
+sed -i '/# --- appended by tidelock/,$d' examples/CMakeLists.txt
 sed -i '/^photon_add_example(http-perf-server-mc perf\/http\/http-server-mc.cpp)$/d' \
     examples/CMakeLists.txt
 if true; then
@@ -33,7 +33,7 @@ if true; then
 
 photon_add_example(http-perf-server-mc perf/http/http-server-mc.cpp)
 
-# --- appended by rust-miniss bench/photon/setup_photon.sh ---
+# --- appended by tidelock bench/photon/setup_photon.sh ---
 # The bundled curl (PHOTON_BUILD_DEPENDENCIES=ON) needs zlib+openssl at link
 # time. Prefer the vendored static libs built under CMAKE_BINARY_DIR; fall
 # back to system -l names.

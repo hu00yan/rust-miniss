@@ -11,7 +11,7 @@ baseline: main
 #   1. echo.rs -> examples/tokio_echo.rs (TCP echo; tokio::io AsyncReadExt on
 #      AsyncTcpStream, per-shard accept via the multicore listener recipe)
 #   2. chat.rs -> examples/tokio_chat.rs (adapt: tokio's broadcast becomes
-#      rust_miniss::sync watch/mpsc fan-out WITHIN one shard; document that a
+#      tidelock::sync watch/mpsc fan-out WITHIN one shard; document that a
 #      multi-shard chat would route via CoreMessage recipes and is out of
 #      scope for the tutorial)
 #   3. hello_world -> extend examples/hello_world.rs if it is minimal

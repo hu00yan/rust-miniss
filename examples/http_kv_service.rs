@@ -1,4 +1,4 @@
-//! A small HTTP/1.1 key–value service written as a *user* of rust-miniss.
+//! A small HTTP/1.1 key–value service written as a *user* of tidelock.
 //!
 //! It exercises the shape a real backend service needs:
 //!
@@ -39,8 +39,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use rust_miniss::timer;
-use rust_miniss::{HttpServer, MultiCoreRuntime};
+use tidelock::timer;
+use tidelock::{HttpServer, MultiCoreRuntime};
 
 const DRAIN_WINDOW: Duration = Duration::from_secs(5);
 const SIGNAL_DRAIN_WINDOW: Duration = Duration::from_secs(10);

@@ -44,7 +44,7 @@ type IoCompletion = (
 ///
 /// ```compile_fail
 /// fn requires_send<T: Send>(_: T) {}
-/// requires_send(rust_miniss::Runtime::new());
+/// requires_send(tidelock::Runtime::new());
 /// ```
 pub struct Runtime {
     executor: RefCell<Executor>, // Changed from Mutex to RefCell (single-threaded)

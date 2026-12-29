@@ -85,12 +85,12 @@
 //! # Example
 //!
 //! ```
-//! use rust_miniss::sim::{SimConfig, SimFailure, Simulator};
+//! use tidelock::sim::{SimConfig, SimFailure, Simulator};
 //! use std::time::Duration;
 //!
 //! let report = Simulator::run_scenario(SimConfig::seeded(1), |sim| {
 //!     sim.spawn(async {
-//!         rust_miniss::timer::sleep(Duration::from_millis(2)).await;
+//!         tidelock::timer::sleep(Duration::from_millis(2)).await;
 //!     });
 //! });
 //! assert_eq!(report.failure, None);

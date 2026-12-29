@@ -1,18 +1,18 @@
 //! HTTP echo server for benchmarking the miniss runtime.
 
-use rust_miniss::multicore::MultiCoreRuntime;
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-use rust_miniss::Buffer;
-use rust_miniss::RuntimeMetrics;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
+use tidelock::multicore::MultiCoreRuntime;
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+use tidelock::Buffer;
+use tidelock::RuntimeMetrics;
 
 #[path = "../bench/support/http_framing.rs"]
 mod http_framing;
 use http_framing::RequestFramer;
 
-static RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\nHello from rust-miniss";
+static RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\nHello from tidelock";
 
 async fn handle_client(stream: AsyncTcpStream) {
     let mut buf = Buffer::with_capacity(4096);
@@ -280,7 +280,7 @@ fn main() -> io::Result<()> {
                     }
                 };
 
-                println!("rust-miniss http_echo listening on {addr} with {cores} worker cores");
+                println!("tidelock http_echo listening on {addr} with {cores} worker cores");
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {

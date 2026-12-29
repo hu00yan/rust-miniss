@@ -16,10 +16,10 @@
 //! pass-line assert here (the O(1) admission regression guard is the
 //! deterministic scan-counter assertion in `src/waker.rs` tests).
 
-use rust_miniss::MultiCoreRuntime;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tidelock::MultiCoreRuntime;
 
 const SPAWN_BASE_TASKS: usize = 20_000;
 const COMPLETION_DEADLINE: Duration = Duration::from_secs(60);
@@ -109,7 +109,7 @@ async fn wait_bounded(completed: &AtomicUsize, spawns: usize, start: Instant, la
         // Yield through the runtime timer (never block the worker thread):
         // the spawned tasks run on this same shard and need an executor turn
         // to make progress.
-        rust_miniss::timer::sleep(Duration::from_micros(200)).await;
+        tidelock::timer::sleep(Duration::from_micros(200)).await;
     }
 }
 

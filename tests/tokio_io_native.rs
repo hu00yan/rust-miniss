@@ -3,13 +3,13 @@
 //!
 //! The compatibility surface under test is `src/compat.rs`: `tokio::io`
 //! `AsyncRead`/`AsyncWrite` implemented **directly on
-//! `rust_miniss::net::AsyncTcpStream`**, with no wrapper newtype and no
+//! `tidelock::net::AsyncTcpStream`**, with no wrapper newtype and no
 //! `tokio_util::compat` step. Every promise in that module's semantics mapping
 //! tables has a named test here; the rows that say "use the miniss name
 //! instead" (`timer`, `spawn_local`, `sync`, the listener, the datagram
 //! socket) are pinned against those native miniss APIs.
 //!
-//! Every wait is bounded with `rust_miniss::timer::timeout`, so a promise that
+//! Every wait is bounded with `tidelock::timer::timeout`, so a promise that
 //! is removed makes its test **fail** at the bound instead of hanging. No test
 //! here is skipped by an ignore attribute, and no wait is unbounded.
 //!
@@ -24,9 +24,9 @@ use std::time::Duration;
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use rust_miniss::error::RuntimeError;
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket};
-use rust_miniss::{timer, MultiCoreRuntime, Runtime};
+use tidelock::error::RuntimeError;
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket};
+use tidelock::{timer, MultiCoreRuntime, Runtime};
 
 /// Upper bound for any single wait in this file. Generous for loopback I/O and
 /// small enough that a broken promise fails the suite quickly.
@@ -490,7 +490,7 @@ fn native_timer_interval_ticks() {
 fn native_sync_oneshot_resolves_under_a_bounded_deadline() {
     let runtime = Runtime::new();
     runtime.block_on(async {
-        let (tx, rx) = rust_miniss::sync::oneshot::channel::<u8>();
+        let (tx, rx) = tidelock::sync::oneshot::channel::<u8>();
         tx.send(42).expect("send");
         let value = timer::timeout(BOUND, rx)
             .await

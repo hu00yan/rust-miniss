@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use rust_miniss::timer::*;
     use std::{task::*, time::*};
+    use tidelock::timer::*;
 
     fn init_tracing() {
         let _ = tracing_subscriber::fmt()
@@ -74,7 +74,7 @@ fn test_timer_schedule_across_cpus() {
 fn test_graceful_shutdown_no_leaks() {
     let _test_lock = runtime_test_lock();
     init_tracing();
-    let runtime = rust_miniss::multicore::MultiCoreRuntime::new(Some(2)).unwrap();
+    let runtime = tidelock::multicore::MultiCoreRuntime::new(Some(2)).unwrap();
 
     // Spawn a task to ensure there are active tasks when we drop the runtime
     runtime
@@ -93,13 +93,13 @@ fn test_graceful_shutdown_no_leaks() {
     // If we get here without hanging, the Drop implementation worked correctly
 }
 
-/// Integration tests for multi-core runtime functionality
-use rust_miniss::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::{Duration, Instant};
+/// Integration tests for multi-core runtime functionality
+use tidelock::*;
 
 #[path = "common/quiescent.rs"]
 mod quiescent;
@@ -492,7 +492,7 @@ fn test_shutdown_drains_running_timer_task() {
 
     runtime
         .start_on(0, move || async move {
-            rust_miniss::timer::sleep(Duration::from_millis(20)).await;
+            tidelock::timer::sleep(Duration::from_millis(20)).await;
             tx.send(()).unwrap();
         })
         .unwrap();
@@ -509,7 +509,7 @@ fn test_shutdown_drains_running_timer_task() {
 #[test]
 fn test_shutdown_deadline_escalates_permanently_pending_task() {
     let _test_lock = runtime_test_lock();
-    let runtime = rust_miniss::multicore::MultiCoreRuntime::new(Some(1)).unwrap();
+    let runtime = tidelock::multicore::MultiCoreRuntime::new(Some(1)).unwrap();
     runtime
         .start_on(0, || async {
             std::future::pending::<()>().await;
@@ -531,18 +531,18 @@ fn test_shutdown_deadline_escalates_permanently_pending_task() {
 
 /// Join a runtime before any assertion can unwind, so a failing expectation
 /// never leaves worker threads behind.
-struct RuntimeGuard(Arc<rust_miniss::multicore::MultiCoreRuntime>);
+struct RuntimeGuard(Arc<tidelock::multicore::MultiCoreRuntime>);
 
 impl RuntimeGuard {
     fn new(cores: usize) -> Self {
-        Self(rust_miniss::multicore::MultiCoreRuntime::new(Some(cores)).expect("create runtime"))
+        Self(tidelock::multicore::MultiCoreRuntime::new(Some(cores)).expect("create runtime"))
     }
 
     fn new_available() -> Self {
-        Self(rust_miniss::multicore::MultiCoreRuntime::new(None).expect("create available runtime"))
+        Self(tidelock::multicore::MultiCoreRuntime::new(None).expect("create available runtime"))
     }
 
-    fn runtime(&self) -> &rust_miniss::multicore::MultiCoreRuntime {
+    fn runtime(&self) -> &tidelock::multicore::MultiCoreRuntime {
         &self.0
     }
 }
@@ -685,12 +685,12 @@ fn steady_state_thread_inventory_is_exactly_the_workers() {
 #[test]
 fn test_task_builder_spawn_multi_core() {
     let _test_lock = runtime_test_lock();
-    let _ = rust_miniss::multicore::init_runtime(Some(2));
+    let _ = tidelock::multicore::init_runtime(Some(2));
 
     let completed = Arc::new(AtomicBool::new(false));
     let completed_clone = completed.clone();
 
-    let mut executor = rust_miniss::Executor::new();
+    let mut executor = tidelock::Executor::new();
     let handle = executor.spawn(async move {
         completed_clone.store(true, Ordering::Release);
         "hello from multicore"
@@ -705,13 +705,12 @@ fn test_task_builder_spawn_multi_core() {
 #[test]
 fn escaped_waker_wakes_from_other_thread_and_late_wake_is_harmless() {
     let queue = Arc::new(crossbeam_queue::ArrayQueue::new(16));
-    let (waker, state) =
-        rust_miniss::waker::create_waker(rust_miniss::waker::TaskId(88), queue.clone());
+    let (waker, state) = tidelock::waker::create_waker(tidelock::waker::TaskId(88), queue.clone());
     let thread_waker = waker.clone();
     std::thread::spawn(move || thread_waker.wake())
         .join()
         .unwrap();
-    assert_eq!(queue.pop(), Some(rust_miniss::waker::TaskId(88)));
+    assert_eq!(queue.pop(), Some(tidelock::waker::TaskId(88)));
     state.deactivate();
     waker.wake_by_ref();
     assert_eq!(queue.pop(), None);
@@ -741,7 +740,7 @@ fn escaped_wake_race_with_task_retirement_cannot_revive_reused_slot() {
         }
     }
 
-    let mut executor = rust_miniss::Executor::with_task_capacity(1);
+    let mut executor = tidelock::Executor::with_task_capacity(1);
     let ready = Arc::new(AtomicBool::new(false));
     let saved_waker = Arc::new(parking_lot::Mutex::new(None)); // arch-audit: allow
     executor.spawn(PendingUntil {
@@ -795,7 +794,7 @@ fn loaded_shutdown_helper_asserts_snapshot_and_fd_quiescence() {
     guard
         .runtime()
         .start_on(0, || async {
-            rust_miniss::timer::sleep(Duration::from_millis(5)).await;
+            tidelock::timer::sleep(Duration::from_millis(5)).await;
         })
         .expect("helper probe task admitted");
     guard.finish_quiescent("lib quiescence helper");
@@ -945,7 +944,7 @@ fn concurrent_shutdown_calls_are_idempotent() {
 
 #[test]
 fn shutdown_publishes_explicit_lifecycle_phases() {
-    use rust_miniss::multicore::ShutdownPhase;
+    use tidelock::multicore::ShutdownPhase;
     let _test_lock = runtime_test_lock();
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
     assert_eq!(runtime.stats().shutdown_phase, ShutdownPhase::Running);
@@ -976,7 +975,7 @@ fn termination_snapshot_is_zero_after_join() {
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();
     runtime
         .start_on(0, || async {
-            rust_miniss::timer::sleep(Duration::from_secs(5)).await;
+            tidelock::timer::sleep(Duration::from_secs(5)).await;
         })
         .unwrap();
     std::thread::sleep(Duration::from_millis(20));
@@ -1043,7 +1042,7 @@ fn metrics_slots_do_not_extend_runtime_lifetime() {
 
 #[test]
 fn metrics_slot_publication_survives_a_concurrent_reader() {
-    use rust_miniss::multicore::{CoreMetricsSlot, CoreMetricsSnapshot};
+    use tidelock::multicore::{CoreMetricsSlot, CoreMetricsSnapshot};
     const GENERATIONS: u64 = 20_000;
     let slot = Arc::new(CoreMetricsSlot::default());
     let writer_slot = Arc::clone(&slot);
@@ -1250,7 +1249,7 @@ fn start_on_constructor_and_poll_panics_leave_owner_alive() {
 #[test]
 fn multicore_task_distribution() {
     let _test_lock = runtime_test_lock();
-    let runtime = rust_miniss::MultiCoreRuntime::new(None).expect("create multicore runtime");
+    let runtime = tidelock::MultiCoreRuntime::new(None).expect("create multicore runtime");
 
     let counters = Arc::new([
         AtomicUsize::new(0),
@@ -1272,7 +1271,7 @@ fn multicore_task_distribution() {
                 .expect("spawn task");
         }
 
-        rust_miniss::timer::sleep(std::time::Duration::from_millis(50)).await;
+        tidelock::timer::sleep(std::time::Duration::from_millis(50)).await;
     });
 
     runtime
@@ -1291,7 +1290,7 @@ fn multicore_task_distribution() {
 #[test]
 fn multicore_sustained_cross_core_wake_pressure_drains_cleanly() {
     let _test_lock = runtime_test_lock();
-    let runtime = rust_miniss::MultiCoreRuntime::new(None).expect("create multicore runtime");
+    let runtime = tidelock::MultiCoreRuntime::new(None).expect("create multicore runtime");
     let shard_count = runtime
         .metrics_snapshot(Duration::from_secs(1))
         .expect("read available shard count")
@@ -1338,7 +1337,7 @@ fn multicore_sustained_cross_core_wake_pressure_drains_cleanly() {
 #[test]
 fn multicore_udp_owned_shards_exchange_and_close_cleanly() {
     let _test_lock = runtime_test_lock();
-    let runtime = rust_miniss::MultiCoreRuntime::new(Some(2)).expect("create multicore runtime");
+    let runtime = tidelock::MultiCoreRuntime::new(Some(2)).expect("create multicore runtime");
     let server_runtime = runtime.clone();
     let client_runtime = runtime.clone();
     let (addr_tx, addr_rx) = futures::channel::oneshot::channel();
@@ -1348,7 +1347,7 @@ fn multicore_udp_owned_shards_exchange_and_close_cleanly() {
 
     runtime
         .start_on(0, move || async move {
-            let socket = rust_miniss::net::AsyncUdpSocket::bind(
+            let socket = tidelock::net::AsyncUdpSocket::bind(
                 "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
             )
             .expect("bind server UDP socket");
@@ -1409,7 +1408,7 @@ fn multicore_udp_owned_shards_exchange_and_close_cleanly() {
                 client_runtime
                     .spawn_local(async move {
                         let result = async {
-                            let socket = rust_miniss::net::AsyncUdpSocket::bind(
+                            let socket = tidelock::net::AsyncUdpSocket::bind(
                                 "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
                             )
                             .expect("bind client UDP socket");

@@ -32,19 +32,19 @@
 mod quiescent;
 
 use quiescent::QuiescenceGuard;
-use rust_miniss::cpu::{with_io_state, CpuIoState, RuntimeContextGuard};
-use rust_miniss::io::{
-    arm_readiness, arm_readiness_reserved, unrouted_readiness_arm_releases, ReadinessArm,
-    ReleaseRoute, ResourceBalanceSnapshot, RetirementReservation,
-};
-use rust_miniss::lease::purge_quarantine_for_test;
-use rust_miniss::multicore::current_core_handle;
-use rust_miniss::timer::TimerWheel;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tidelock::cpu::{with_io_state, CpuIoState, RuntimeContextGuard};
+use tidelock::io::{
+    arm_readiness, arm_readiness_reserved, unrouted_readiness_arm_releases, ReadinessArm,
+    ReleaseRoute, ResourceBalanceSnapshot, RetirementReservation,
+};
+use tidelock::lease::purge_quarantine_for_test;
+use tidelock::multicore::current_core_handle;
+use tidelock::timer::TimerWheel;
 
 const BUDGET: Duration = Duration::from_secs(5);
 
@@ -199,7 +199,7 @@ fn foreign_thread_drop_reaches_the_owner_shard() {
                     "bounded wait expired: the foreign-thread drop never reached this shard's \
                      terminal-reclaim path (ledger {now:?}, armed {at_arm:?})"
                 );
-                rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                tidelock::timer::sleep(Duration::from_millis(1)).await;
             }
         })
         .expect("admit the readiness-arm task");
@@ -327,7 +327,7 @@ fn reserved_arm_foreign_drop_uses_the_retirement_lane() {
                     "bounded wait expired: the reserved foreign-thread drop never reached this \
                      shard's terminal-reclaim path (ledger {now:?}, armed {at_arm:?})"
                 );
-                rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                tidelock::timer::sleep(Duration::from_millis(1)).await;
             }
         })
         .expect("admit the reserved readiness-arm task");

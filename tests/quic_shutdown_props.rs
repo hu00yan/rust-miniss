@@ -26,11 +26,11 @@
 use crate::quiescent;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rust_miniss::quic::shutdown::{DrainState, QuicEndpointGuard};
-use rust_miniss::quic::{AcceptorCounters, QuicAcceptor};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::sync::Arc;
 use std::time::Duration;
+use tidelock::quic::shutdown::{DrainState, QuicEndpointGuard};
+use tidelock::quic::{AcceptorCounters, QuicAcceptor};
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const BOUND: Duration = Duration::from_secs(10);
@@ -44,7 +44,7 @@ const IDLE: Duration = Duration::from_secs(30);
 
 #[allow(dead_code)]
 struct DropInboundRuntime {
-    inner: rust_miniss::quic::MinissQuicRuntime,
+    inner: tidelock::quic::MinissQuicRuntime,
 }
 
 impl std::fmt::Debug for DropInboundRuntime {
@@ -54,9 +54,9 @@ impl std::fmt::Debug for DropInboundRuntime {
 }
 
 impl DropInboundRuntime {
-    fn new(runtime: Arc<rust_miniss::MultiCoreRuntime>) -> Self {
+    fn new(runtime: Arc<tidelock::MultiCoreRuntime>) -> Self {
         Self {
-            inner: rust_miniss::quic::MinissQuicRuntime::new(runtime),
+            inner: tidelock::quic::MinissQuicRuntime::new(runtime),
         }
     }
 }
@@ -192,7 +192,7 @@ async fn connect_client(
     client: &mut quinn::Endpoint,
     addr: std::net::SocketAddr,
 ) -> quinn::Connection {
-    rust_miniss::timer::timeout(BOUND, client.connect(addr, "localhost").expect("connect"))
+    tidelock::timer::timeout(BOUND, client.connect(addr, "localhost").expect("connect"))
         .await
         .expect("handshake bounded")
         .expect("handshake ok")
@@ -204,13 +204,12 @@ async fn connect_client(
 fn guard_drains_bounded_and_visible() {
     let guard_runtime = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard_runtime.runtime());
-    let app = rust_miniss::Runtime::new();
+    let app = tidelock::Runtime::new();
     let (cert, key) = certs();
 
     let (_client, drain_state) = app.block_on(async {
-        let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-            rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
-        );
+        let quic_runtime: Arc<dyn quinn::Runtime> =
+            Arc::new(tidelock::quic::MinissQuicRuntime::new(Arc::clone(&runtime)));
         let endpoint = quinn::Endpoint::new(
             Default::default(),
             Some(server_config(&cert, &key)),
@@ -231,7 +230,7 @@ fn guard_drains_bounded_and_visible() {
                 move || async move {
                     let mut acceptor = QuicAcceptor::new(
                         endpoint,
-                        Arc::new(rust_miniss::quic::QuicLimits::default()),
+                        Arc::new(tidelock::quic::QuicLimits::default()),
                     );
                     let _ = accepted_tx.send(acceptor.next_connection().await.is_some());
                 }
@@ -249,7 +248,7 @@ fn guard_drains_bounded_and_visible() {
         let connection = connect_client(&mut client, addr).await;
         drop(connection);
 
-        let accepted = rust_miniss::timer::timeout(BOUND, accepted_rx)
+        let accepted = tidelock::timer::timeout(BOUND, accepted_rx)
             .await
             .expect("acceptor verdict bounded")
             .expect("acceptor verdict delivered");
@@ -299,13 +298,12 @@ fn guard_drains_bounded_and_visible() {
 fn guard_drop_reports_drain_outcome() {
     let guard_runtime = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard_runtime.runtime());
-    let app = rust_miniss::Runtime::new();
+    let app = tidelock::Runtime::new();
     let (cert, key) = certs();
 
     app.block_on(async {
-        let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-            rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
-        );
+        let quic_runtime: Arc<dyn quinn::Runtime> =
+            Arc::new(tidelock::quic::MinissQuicRuntime::new(Arc::clone(&runtime)));
         let endpoint = quinn::Endpoint::new(
             Default::default(),
             Some(server_config(&cert, &key)),
@@ -328,7 +326,7 @@ fn guard_drop_reports_drain_outcome() {
                 move || async move {
                     let mut acceptor = QuicAcceptor::new(
                         endpoint,
-                        Arc::new(rust_miniss::quic::QuicLimits::default()),
+                        Arc::new(tidelock::quic::QuicLimits::default()),
                     );
                     let accepted = acceptor.next_connection().await;
                     let _ = receipt_tx.send(acceptor.counters());
@@ -354,7 +352,7 @@ fn guard_drop_reports_drain_outcome() {
         // Accept receipt (findings #66): the connection is accepted *and*
         // tracked by the endpoint before the guard is dropped. Bounded, and
         // loud if the race is lost instead of silently dropping early.
-        let counters = rust_miniss::timer::timeout(BOUND, receipt_rx)
+        let counters = tidelock::timer::timeout(BOUND, receipt_rx)
             .await
             .expect("accept receipt bounded")
             .expect("accept receipt delivered");
@@ -436,13 +434,12 @@ fn guard_drop_reports_drain_outcome() {
 fn drop_with_accept_in_flight_publishes_timed_out() {
     let guard_runtime = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard_runtime.runtime());
-    let app = rust_miniss::Runtime::new();
+    let app = tidelock::Runtime::new();
     let (cert, key) = certs();
 
     app.block_on(async {
-        let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-            rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
-        );
+        let quic_runtime: Arc<dyn quinn::Runtime> =
+            Arc::new(tidelock::quic::MinissQuicRuntime::new(Arc::clone(&runtime)));
         // Client runtime drops all inbound datagrams: its handshake can
         // never complete, so the server-side accept stays in flight by
         // construction (see the doc comment above) and no RTT sample can
@@ -499,7 +496,7 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
         // still unobserved by the application. The client's first flight
         // needs no freeze to be "in flight forever": its socket discards
         // the server's flight, so this state cannot progress.
-        let tracked = rust_miniss::timer::timeout(BOUND, tracked_rx)
+        let tracked = tidelock::timer::timeout(BOUND, tracked_rx)
             .await
             .expect("accept tracked receipt bounded")
             .expect("accept tracked receipt delivered");
@@ -530,7 +527,7 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
         // Release the accept only after the outcome was observed, then tear
         // the probe down in order: accept point, client connecting, client.
         let _ = release_tx.send(());
-        rust_miniss::timer::timeout(BOUND, done_rx)
+        tidelock::timer::timeout(BOUND, done_rx)
             .await
             .expect("accept point released bounded")
             .expect("accept point released");
@@ -547,14 +544,13 @@ fn drop_with_accept_in_flight_publishes_timed_out() {
 /// `TimedOut` within the bound instead of hanging forever.
 #[test]
 fn driver_loss_is_bounded_visible() {
-    let runtime = rust_miniss::MultiCoreRuntime::new(Some(1)).expect("runtime");
-    let app = rust_miniss::Runtime::new();
+    let runtime = tidelock::MultiCoreRuntime::new(Some(1)).expect("runtime");
+    let app = tidelock::Runtime::new();
     let (cert, key) = certs();
 
     let (guard, status) = app.block_on(async {
-        let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-            rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
-        );
+        let quic_runtime: Arc<dyn quinn::Runtime> =
+            Arc::new(tidelock::quic::MinissQuicRuntime::new(Arc::clone(&runtime)));
         let endpoint = quinn::Endpoint::new(
             Default::default(),
             Some(server_config(&cert, &key)),
@@ -573,7 +569,7 @@ fn driver_loss_is_bounded_visible() {
                 move || async move {
                     let mut acceptor = QuicAcceptor::new(
                         endpoint,
-                        Arc::new(rust_miniss::quic::QuicLimits::default()),
+                        Arc::new(tidelock::quic::QuicLimits::default()),
                     );
                     let accepted = acceptor.next_connection().await;
                     assert!(accepted.is_some(), "connection not accepted");

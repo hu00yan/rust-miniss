@@ -32,9 +32,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rust_miniss::buffer::Buffer;
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-use rust_miniss::MultiCoreRuntime;
+use tidelock::buffer::Buffer;
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+use tidelock::MultiCoreRuntime;
 
 use chaos::{
     assert_progress_floor, chaos_enabled, closed_port, h2::H2Wire, loopback_any, PerfSmoke, BOUND,
@@ -487,7 +487,7 @@ fn shutdown_with_timeout_reports_escalation_instead_of_ok() {
     if !chaos_enabled("shutdown_with_timeout_reports_escalation_instead_of_ok") {
         return;
     }
-    use rust_miniss::ShutdownOutcome;
+    use tidelock::ShutdownOutcome;
 
     // (a) Escalation: park a read, then give the graceful phase a window far
     // shorter than the drain can possibly take.

@@ -80,11 +80,11 @@ def run_tcp_benchmarks(core_counts, mode="pingpong"):
 
     servers = [
         ("photon", lambda c: f"~/photon-bins/net-perf -vcpu_num {c} -port 9527"),
-        ("miniss-rent", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/tcp_perf_miniss --ip 0.0.0.0 --port 9527 --cores {c} --mode rent --buf-size {buf_size}"),
-        ("miniss-borrowed", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/tcp_perf_miniss --ip 0.0.0.0 --port 9527 --cores {c} --mode borrowed --buf-size {buf_size}"),
-        ("monoio", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/tcp_perf_monoio --ip 0.0.0.0 --port 9527 --cores {c} --buf-size {buf_size}"),
-        ("tokio-uring", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/tcp_perf_tokio_uring --ip 0.0.0.0 --port 9527 --cores {c} --buf-size {buf_size}"),
-        ("tokio", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/tcp_perf_tokio --ip 0.0.0.0 --port 9527 --cores {c} --buf-size {buf_size}"),
+        ("miniss-rent", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/tcp_perf_miniss --ip 0.0.0.0 --port 9527 --cores {c} --mode rent --buf-size {buf_size}"),
+        ("miniss-borrowed", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/tcp_perf_miniss --ip 0.0.0.0 --port 9527 --cores {c} --mode borrowed --buf-size {buf_size}"),
+        ("monoio", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/tcp_perf_monoio --ip 0.0.0.0 --port 9527 --cores {c} --buf-size {buf_size}"),
+        ("tokio-uring", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/tcp_perf_tokio_uring --ip 0.0.0.0 --port 9527 --cores {c} --buf-size {buf_size}"),
+        ("tokio", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/tcp_perf_tokio --ip 0.0.0.0 --port 9527 --cores {c} --buf-size {buf_size}"),
     ]
 
     for c in core_counts:
@@ -137,9 +137,9 @@ def run_http_benchmarks(core_counts, conns=100):
 
     servers = [
         ("photon", lambda c: f"~/photon-bins/http-perf-server-mc -vcpus {c} -port 8080 --body_size 22"),
-        ("miniss", lambda c: f"~/rust-miniss/target/release/examples/http_echo --addr 0.0.0.0:8080 --cores {c}"),
-        ("tokio", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/hyper_tokio_echo --addr 0.0.0.0:8080 --cores {c}"),
-        ("monoio", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/monoio_echo --addr 0.0.0.0:8080 --cores {c}"),
+        ("miniss", lambda c: f"~/tidelock/target/release/examples/http_echo --addr 0.0.0.0:8080 --cores {c}"),
+        ("tokio", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/hyper_tokio_echo --addr 0.0.0.0:8080 --cores {c}"),
+        ("monoio", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/monoio_echo --addr 0.0.0.0:8080 --cores {c}"),
     ]
 
     for c in core_counts:
@@ -196,8 +196,8 @@ def run_udp_benchmarks(core_counts):
     print("="*70)
 
     servers = [
-        ("miniss", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/udp_perf_miniss --ip 0.0.0.0 --port 9528 --cores {c} --buf-size 512"),
-        ("tokio", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/udp_perf_tokio --ip 0.0.0.0 --port 9528 --cores {c} --buf-size 512"),
+        ("miniss", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/udp_perf_miniss --ip 0.0.0.0 --port 9528 --cores {c} --buf-size 512"),
+        ("tokio", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/udp_perf_tokio --ip 0.0.0.0 --port 9528 --cores {c} --buf-size 512"),
     ]
 
     for c in core_counts:
@@ -211,7 +211,7 @@ def run_udp_benchmarks(core_counts):
                 time.sleep(1)
 
                 client_cmd = (
-                    f"~/rust-miniss/bench/runtime_comparison/target/release/udp_perf_client "
+                    f"~/tidelock/bench/runtime_comparison/target/release/udp_perf_client "
                     f"--ip {SERVER_IP} --port 9528 --mode {mode} --connections 100 "
                     f"--duration 30 --warmup 3 --json"
                 )
@@ -246,8 +246,8 @@ def run_quic_benchmarks(core_counts):
     print("="*70)
 
     servers = [
-        ("miniss", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/quic_perf_server --runtime miniss --ip 0.0.0.0 --port 9528 --cores {c} --buf-size 512"),
-        ("quinn-tokio", lambda c: f"~/rust-miniss/bench/runtime_comparison/target/release/quic_perf_server --runtime quinn-tokio --ip 0.0.0.0 --port 9528 --cores {c} --buf-size 512"),
+        ("miniss", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/quic_perf_server --runtime miniss --ip 0.0.0.0 --port 9528 --cores {c} --buf-size 512"),
+        ("quinn-tokio", lambda c: f"~/tidelock/bench/runtime_comparison/target/release/quic_perf_server --runtime quinn-tokio --ip 0.0.0.0 --port 9528 --cores {c} --buf-size 512"),
     ]
 
     for c in core_counts:
@@ -260,7 +260,7 @@ def run_quic_benchmarks(core_counts):
             time.sleep(1)
 
             client_cmd = (
-                f"~/rust-miniss/bench/runtime_comparison/target/release/quic_perf_client "
+                f"~/tidelock/bench/runtime_comparison/target/release/quic_perf_client "
                 f"--ip {SERVER_IP} --port 9528 --mode churn --connections 32 "
                 # One client source port per server core so SO_REUSEPORT can
                 # spread the flows instead of funneling them to one shard.

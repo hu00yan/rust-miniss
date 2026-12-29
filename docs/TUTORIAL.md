@@ -1,4 +1,4 @@
-# Tutorial: writing services on rust-miniss
+# Tutorial: writing services on tidelock
 
 This is the entry point for **using** this runtime, not for hacking on it. It
 walks through the runnable examples in `examples/`, ports of Tokio's official
@@ -33,7 +33,7 @@ Three rules explain almost every difference from Tokio.
    (AGENTS.md MUST #2), not a style nit — it binds the calling thread.
 2. **A task belongs to one shard for its whole life.** There is no work
    stealing and no migration, so a task may hold `!Send` state — an
-   `AsyncTcpStream`, an `Rc<RefCell<_>>`, a `rust_miniss::sync` primitive.
+   `AsyncTcpStream`, an `Rc<RefCell<_>>`, a `tidelock::sync` primitive.
    Tokio's `tokio::spawn` requires `Send + 'static` because the task may be
    picked up by any worker thread. `spawn_local` has no such bound because that
    cannot happen here. The price: you may only call it **from** a worker shard.
@@ -147,7 +147,7 @@ The smallest correct program, and the tour of the four rules above: runtime
 created once, `block_on` on the control plane, a `start_on` construction recipe
 for shard work, and a lock-free `Rc<RefCell<u64>>` counter shared by four
 `spawn_local` tasks on one shard. The four tasks report completion over a
-bounded `rust_miniss::sync::mpsc`, so the count is deterministic — no sleeps.
+bounded `tidelock::sync::mpsc`, so the count is deterministic — no sleeps.
 
 ## Write an HTTP service
 
@@ -287,7 +287,7 @@ share state?" in a thread-per-core runtime:
 3. **`Mutex`/`RwLock` only when state must be held across `.await`** under
    contention (read shared state, await one I/O, write back, several tasks
    interleaving). These are the shard-local `!Send` primitives in
-   `rust_miniss::sync`, not `std::sync` or `tokio::sync` ones: uncontended
+   `tidelock::sync`, not `std::sync` or `tokio::sync` ones: uncontended
    bookkeeping with no atomic instructions.
 
 What is deliberately absent is any `Send` shared-mutable primitive. If you find
@@ -301,14 +301,14 @@ listed so you can recognise them early.
 
 | Not allowed | Why | What to do instead |
 |---|---|---|
-| Share `!Send` state (`AsyncTcpStream`, `Rc<_>`, `rust_miniss::sync` primitives) across shards | A task can never be migrated to the state's shard, so every access would be a wakeup of a task that cannot run there (MUST #3) | Give each shard its own copy and route messages, or keep the work on one shard |
+| Share `!Send` state (`AsyncTcpStream`, `Rc<_>`, `tidelock::sync` primitives) across shards | A task can never be migrated to the state's shard, so every access would be a wakeup of a task that cannot run there (MUST #3) | Give each shard its own copy and route messages, or keep the work on one shard |
 | `tokio::spawn` / work-stealing assumptions | There is no migration and no `JoinHandle`; a task that assumes it may resume on another thread will not compile or will not run (MUST NOT #11) | `spawn_local` for on-shard work, `start_on` recipes for startup topology, `sync::oneshot`/`mpsc` for completion |
 | Move a *running* future between cores | The only cross-core shape left is a `Send` construction recipe evaluated on the target shard | Send a factory, not a future |
 | `block_on`, `spawn_blocking`, `std::fs` / `std::net::TcpStream` in a handler | They block the shard thread, stalling every other task on that core (MUST NOT #3, #7) | `AsyncFile`, `AsyncTcpStream`, `timer::sleep` |
 | Create a runtime after startup | Each runtime binds a thread; construction in a handler is an ownership error (MUST #2) | One runtime in `main` |
 | Unbounded channels for data-plane traffic | They hide backpressure and end in OOM (MUST #4) | `sync::mpsc::bounded`, `watch` |
 | An `accept().await` loop with no bound, plus a bounded shutdown | Measured here: with an accept still armed, `shutdown_with_timeout(5s)` returns only after its full 5 s graceful deadline, then escalates and drops the future | End the accept loop first (idle window / stop condition), or size the shutdown bound for the escalation |
-| Tokio-only modules (`tokio::fs`, `tokio::process`, `tokio::signal`, `tokio::runtime`) | Not provided, on purpose | `rust_miniss::fs`, `rust_miniss::signal` (feature `signal`), and the runtime you already have |
+| Tokio-only modules (`tokio::fs`, `tokio::process`, `tokio::signal`, `tokio::runtime`) | Not provided, on purpose | `tidelock::fs`, `tidelock::signal` (feature `signal`), and the runtime you already have |
 
 Two things that *do* work unchanged and are worth relying on: `tokio::io`
 traits on miniss streams (`AsyncReadExt`/`AsyncWriteExt`, `read_exact`,
@@ -322,7 +322,7 @@ When you bring a Tokio program here, these five steps cover almost every case:
 1. **Runtime:** delete `#[tokio::main]`; create `MultiCoreRuntime` once in
    `main`. Keep `block_on` only on the control-plane thread.
 2. **Spawn:** every `tokio::spawn` that touches a miniss stream, an
-   `Rc<RefCell<_>>`, or a `rust_miniss::sync` primitive becomes `spawn_local`
+   `Rc<RefCell<_>>`, or a `tidelock::sync` primitive becomes `spawn_local`
    from the shard that owns it. Startup topology becomes `start_on(core,
    factory)`; a `JoinHandle` becomes `sync::oneshot` or a bounded
    `sync::mpsc` report.
@@ -331,8 +331,8 @@ When you bring a Tokio program here, these five steps cover almost every case:
    works, the state is on the wrong shard.
 4. **I/O:** keep `tokio::io` call sites as they are — they compile against
    `AsyncTcpStream`. Swap `tokio::net` for `AsyncTcpListener` /
-   `AsyncTcpStream` / `AsyncUdpSocket`, `tokio::time` for `rust_miniss::timer`,
-   `tokio::fs` for `rust_miniss::fs`.
+   `AsyncTcpStream` / `AsyncUdpSocket`, `tokio::time` for `tidelock::timer`,
+   `tokio::fs` for `tidelock::fs`.
 5. **Bounds:** every example, test, and shutdown path gets an explicit timeout
    (`timer::timeout`, `recv_timeout`, `shutdown_with_timeout` +
    `join_with_timeout`), so a stall is a reported error rather than a hung

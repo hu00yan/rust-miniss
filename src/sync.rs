@@ -71,7 +71,7 @@
 //! `tests/sync_primitives.rs::sync_primitives_are_not_send_or_sync`.
 //!
 //! ```
-//! use rust_miniss::sync::oneshot;
+//! use tidelock::sync::oneshot;
 //!
 //! // Handoff between two tasks on the same shard.
 //! fn make() -> (oneshot::Sender<u8>, oneshot::Receiver<u8>) {

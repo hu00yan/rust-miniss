@@ -1,15 +1,15 @@
 use futures::channel::oneshot;
 use quinn::udp::RecvMeta;
 use quinn::{AsyncUdpSocket, UdpPoller};
-use rust_miniss::cpu::with_io_state;
-use rust_miniss::multicore::{current_core_handle, CoreMessage, MultiCoreRuntime, TaskRecipe};
-use rust_miniss::quic::{MinissUdpPoller, MinissUdpSocket, QuicSocketBuffers};
-use rust_miniss::waker::{TaskId, TaskKey};
 use std::io::IoSliceMut;
 use std::net::UdpSocket;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tidelock::cpu::with_io_state;
+use tidelock::multicore::{current_core_handle, CoreMessage, MultiCoreRuntime, TaskRecipe};
+use tidelock::quic::{MinissUdpPoller, MinissUdpSocket, QuicSocketBuffers};
+use tidelock::waker::{TaskId, TaskKey};
 
 /// Normal bound applied to every bounded wait in this file. One second is
 /// generous for a healthy two-shard runtime and tight enough that a broken

@@ -10,9 +10,9 @@
 //! echo "Hello UDP" | nc -u 127.0.0.1 8081
 //! ```
 
-use rust_miniss::net::AsyncUdpSocket;
-use rust_miniss::MultiCoreRuntime;
 use std::net::SocketAddr;
+use tidelock::net::AsyncUdpSocket;
+use tidelock::MultiCoreRuntime;
 
 fn main() {
     let addr: SocketAddr = "127.0.0.1:8081".parse().unwrap();

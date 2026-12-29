@@ -35,8 +35,8 @@
 //! # Compile-time Prevention of In-flight Buffer Access
 //!
 //! ```compile_fail
-//! use rust_miniss::buffer::Buffer;
-//! use rust_miniss::lease::RentLease;
+//! use tidelock::buffer::Buffer;
+//! use tidelock::lease::RentLease;
 //!
 //! let buf = Buffer::from_slice(b"hello world");
 //! let lease = RentLease::new(buf);
@@ -48,8 +48,8 @@
 //! # Linearity: Single-use State Transitions
 //!
 //! ```compile_fail
-//! use rust_miniss::buffer::Buffer;
-//! use rust_miniss::lease::RentLease;
+//! use tidelock::buffer::Buffer;
+//! use tidelock::lease::RentLease;
 //!
 //! let buf = Buffer::from_slice(b"hello world");
 //! let lease = RentLease::new(buf);
@@ -61,7 +61,7 @@
 //! # Linearity: In-flight Descriptor Cannot Be Re-submitted
 //!
 //! ```compile_fail
-//! use rust_miniss::lease::{DescriptorInFlight, DescriptorLease};
+//! use tidelock::lease::{DescriptorInFlight, DescriptorLease};
 //!
 //! fn check(lease: DescriptorLease<DescriptorInFlight>) {
 //!     // Submitting an in-flight descriptor is forbidden at compile time:
@@ -922,7 +922,7 @@ macro_rules! impl_as_raw_fd_for_active_states {
                 /// [`DescriptorClosed`] instead of panicking.
                 ///
                 /// ```compile_fail
-                /// use rust_miniss::lease::{DescriptorLease, desc_state};
+                /// use tidelock::lease::{DescriptorLease, desc_state};
                 /// fn check(lease: DescriptorLease<desc_state::DescriptorClosed>) {
                 ///     // Compile error: method not found on the closed state.
                 ///     let _fd = lease.as_raw_fd();

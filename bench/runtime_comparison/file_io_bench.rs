@@ -506,15 +506,15 @@ fn bench_compio_rand_read(
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn bench_miniss_seq_write(path: &Path, file_size: usize, block_size: usize) -> f64 {
-    use rust_miniss::fs::AsyncFile;
-    use rust_miniss::Runtime;
+    use tidelock::fs::AsyncFile;
+    use tidelock::Runtime;
 
     let runtime = Runtime::new();
     let path = path.to_owned();
 
     runtime.block_on(async move {
         let file = AsyncFile::create(&path).expect("miniss create");
-        let mut buf = rust_miniss::Buffer::from_slice(&vec![0x37u8; block_size]);
+        let mut buf = tidelock::Buffer::from_slice(&vec![0x37u8; block_size]);
         let mut offset = 0u64;
         let t0 = Instant::now();
         while (offset as usize) < file_size {
@@ -532,8 +532,8 @@ fn bench_miniss_seq_write(path: &Path, file_size: usize, block_size: usize) -> f
 }
 
 fn bench_miniss_seq_read(path: &Path, file_size: usize, block_size: usize) -> f64 {
-    use rust_miniss::fs::AsyncFile;
-    use rust_miniss::Runtime;
+    use tidelock::fs::AsyncFile;
+    use tidelock::Runtime;
 
     let runtime = Runtime::new();
     let path = path.to_owned();
@@ -541,7 +541,7 @@ fn bench_miniss_seq_read(path: &Path, file_size: usize, block_size: usize) -> f6
     runtime.block_on(async move {
         let file = AsyncFile::open(&path).expect("miniss open");
         let mut offset = 0u64;
-        let mut buf = rust_miniss::Buffer::new_aligned_uninitialized(block_size, 4096);
+        let mut buf = tidelock::Buffer::new_aligned_uninitialized(block_size, 4096);
         let t0 = Instant::now();
         while (offset as usize) < file_size {
             let (n, rbuf) = file
@@ -566,8 +566,8 @@ fn bench_miniss_rand_read(
     duration: Duration,
     direct: bool,
 ) -> (f64, LatencyStats) {
-    use rust_miniss::fs::AsyncFile;
-    use rust_miniss::Runtime;
+    use tidelock::fs::AsyncFile;
+    use tidelock::Runtime;
 
     let runtime = Runtime::new();
     let std_file = open_for_read(path, direct);
@@ -583,7 +583,7 @@ fn bench_miniss_rand_read(
             let stop = stop.clone();
             async move {
                 let mut samples = Vec::new();
-                let mut buf = rust_miniss::Buffer::new_aligned_uninitialized(block_size, 4096);
+                let mut buf = tidelock::Buffer::new_aligned_uninitialized(block_size, 4096);
                 while !stop.load(Ordering::Relaxed) {
                     let blk = rand::random::<usize>() % max_blocks;
                     let offset = (blk * block_size) as u64;
@@ -602,7 +602,7 @@ fn bench_miniss_rand_read(
         });
 
         let timer = async {
-            rust_miniss::timer::sleep(duration).await;
+            tidelock::timer::sleep(duration).await;
             stop.store(true, Ordering::Relaxed);
         };
 

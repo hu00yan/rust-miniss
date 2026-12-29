@@ -13,7 +13,7 @@ Use `metrics_snapshot` when the application wants a fresh collection of all
 shard values:
 
 ```rust,no_run
-use rust_miniss::MultiCoreRuntime;
+use tidelock::MultiCoreRuntime;
 use std::time::Duration;
 
 let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
@@ -80,7 +80,7 @@ counters, published at the event-loop boundary, read by a scrape. Shutdown
 *accounting* is a separate, narrower surface with different consumers — gate
 tests and lifecycle regressions, not telemetry pipelines. It lives in
 `RuntimeTerminationSnapshot::cores[i].resources`
-([`ResourceBalanceSnapshot`] in `rust_miniss::io`), published once per worker on
+([`ResourceBalanceSnapshot`] in `tidelock::io`), published once per worker on
 exit from the same owner thread that mutated the tables.
 
 ### What is counted
@@ -155,13 +155,13 @@ descriptors — recorded as finding #49 in
 
 ### Readiness arms contribute no counters
 
-The readiness-arm guard (`rust_miniss::io::arm_readiness`, see
+The readiness-arm guard (`tidelock::io::arm_readiness`, see
 `src/io/readiness.rs`) adds **no** ledger counters. Its only effect is to force
 an abandoned arm through the backend's existing single release point, so one arm
 is one `lease_acquired` + `op_acquired` at submit and exactly one of each at
 retirement — that is what keeps the equation exact rather than double-counted.
 The one number it does maintain,
-`rust_miniss::io::unrouted_readiness_arm_releases()`, is a **drop-path
+`tidelock::io::unrouted_readiness_arm_releases()`, is a **drop-path
 diagnostic**, not telemetry: a thread-local count of arms this thread dropped
 with no route back to their owner shard (MUST #9's "routing failure must be
 observable"). It is zero on every clean thread and is never read by the data

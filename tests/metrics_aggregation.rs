@@ -25,14 +25,14 @@
 //! `findings67_mid_turn_receipt_does_not_imply_publication` pins the
 //! mechanism in a single deterministic run.
 
-use rust_miniss::metrics::{series_descriptors, Merge, MetricType, MetricsView};
-use rust_miniss::MultiCoreRuntime;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use tidelock::metrics::{series_descriptors, Merge, MetricType, MetricsView};
+use tidelock::MultiCoreRuntime;
 
 /// The shared shard-freeze primitive (see `tests/common/probe.rs`), reused here
 /// rather than re-implemented: this binary needs one poll that keeps a shard
@@ -424,7 +424,7 @@ fn publication_is_visible_without_any_sampler_pass() {
     let interval = runtime.metrics_interval();
     assert_eq!(
         interval,
-        rust_miniss::config::metrics_interval(),
+        tidelock::config::metrics_interval(),
         "the runtime must use the startup-resolved metrics cadence"
     );
 
@@ -838,11 +838,11 @@ fn http_server_and_kernel_timeout_counters_reach_the_metrics_slot() {
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper::{Request, Response};
-    use rust_miniss::HttpServer;
     use std::cell::Cell;
     use std::convert::Infallible;
     use std::io::{Read as _, Write as _};
     use std::rc::Rc;
+    use tidelock::HttpServer;
 
     let _test_lock = runtime_test_lock();
     init_tracing();
@@ -857,7 +857,7 @@ fn http_server_and_kernel_timeout_counters_reach_the_metrics_slot() {
         let (kt_tx, kt_rx) = mpsc::channel();
         runtime
             .start_on(0, move || async move {
-                let err = rust_miniss::fs::kernel_timeout(Duration::from_millis(10))
+                let err = tidelock::fs::kernel_timeout(Duration::from_millis(10))
                     .await
                     .expect_err("kernel timeout expires with ETIME");
                 assert_eq!(err.raw_os_error(), Some(libc::ETIME));
@@ -1007,9 +1007,9 @@ fn http2_handshake_deadline_evictions_reach_the_metrics_slot() {
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper::{Request, Response};
-    use rust_miniss::HttpServer;
     use std::convert::Infallible;
     use std::io::{Read as _, Write as _};
+    use tidelock::HttpServer;
 
     let _test_lock = runtime_test_lock();
     init_tracing();

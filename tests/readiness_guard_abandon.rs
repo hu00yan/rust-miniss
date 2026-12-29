@@ -1,4 +1,4 @@
-//! Pins for the readiness-arm guard (`rust_miniss::io::arm_readiness`).
+//! Pins for the readiness-arm guard (`tidelock::io::arm_readiness`).
 //!
 //! The defect these exist for is D24 / findings #43 in
 //! `docs/review/defect-forensics-2026-10.md`: an armed readiness registration
@@ -13,13 +13,13 @@
 //! the bounded wait times out and reports the snapshot instead of stalling the
 //! suite. Run serially with the rest of `just test-regular`.
 
-use rust_miniss::cpu::with_io_state;
-use rust_miniss::io::ResourceBalanceSnapshot;
-use rust_miniss::io::{arm_readiness, unrouted_readiness_arm_releases, ReleaseRoute};
-use rust_miniss::timer;
-use rust_miniss::Runtime;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
+use tidelock::cpu::with_io_state;
+use tidelock::io::ResourceBalanceSnapshot;
+use tidelock::io::{arm_readiness, unrouted_readiness_arm_releases, ReleaseRoute};
+use tidelock::timer;
+use tidelock::Runtime;
 
 /// Upper bound for every wait in this file. A retirable arm retires in
 /// microseconds on the readiness backend and within one drain turn on io_uring;

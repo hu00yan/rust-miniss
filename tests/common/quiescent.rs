@@ -26,9 +26,9 @@
 //! A real per-runtime descriptor leak still fails this oracle: retained
 //! descriptors and unbalanced leases are snapshot fields.
 
-use rust_miniss::MultiCoreRuntime;
 use std::sync::Arc;
 use std::time::Duration;
+use tidelock::MultiCoreRuntime;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Observation-only tolerance for the reported fd count; see module doc.
@@ -115,7 +115,7 @@ impl Drop for QuiescenceGuard {
 macro_rules! assert_quiescent {
     ($workers:expr, $context:expr, |$runtime:ident| $body:block) => {{
         let guard = $crate::quiescent::QuiescenceGuard::start($workers);
-        let $runtime: &std::sync::Arc<rust_miniss::MultiCoreRuntime> = guard.runtime();
+        let $runtime: &std::sync::Arc<tidelock::MultiCoreRuntime> = guard.runtime();
         $body
         guard.finish_quiescent($context);
     }};

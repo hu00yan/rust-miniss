@@ -1,13 +1,13 @@
 use futures::future;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
+use std::io;
+use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
-use rust_miniss::Buffer;
-use rust_miniss::{
+use tidelock::Buffer;
+use tidelock::{
     net::{AsyncTcpListener, AsyncTcpStream},
     HttpConnection, Request, Response, Runtime, StatusCode,
 };
-use std::io;
-use std::net::SocketAddr;
 
 async fn read_response(stream: &mut AsyncTcpStream) -> io::Result<Vec<u8>> {
     #[cfg(target_os = "linux")]
@@ -36,7 +36,7 @@ fn test_http_echo_integration() {
         let server = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
-            let result = rust_miniss::timer::timeout(
+            let result = tidelock::timer::timeout(
                 std::time::Duration::from_secs(1),
                 connection.read_request(),
             )
@@ -64,7 +64,7 @@ fn test_http_partial_request_eof_is_reported_and_connection_finishes() {
         let server = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
-            let result = rust_miniss::timer::timeout(
+            let result = tidelock::timer::timeout(
                 std::time::Duration::from_secs(1),
                 connection.read_request(),
             )
@@ -81,7 +81,7 @@ fn test_http_partial_request_eof_is_reported_and_connection_finishes() {
             stream.close().await.unwrap();
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             std::time::Duration::from_secs(2),
             futures::future::join(server, client),
         )
@@ -102,7 +102,7 @@ fn test_http_bare_lf_header_is_rejected_while_connection_stays_open() {
         let server = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
-            let result = rust_miniss::timer::timeout(
+            let result = tidelock::timer::timeout(
                 std::time::Duration::from_secs(1),
                 connection.read_request(),
             )
@@ -142,7 +142,7 @@ fn test_http_oversized_headers_are_rejected_and_connection_finishes() {
         let server = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
-            let result = rust_miniss::timer::timeout(
+            let result = tidelock::timer::timeout(
                 std::time::Duration::from_secs(1),
                 connection.read_request(),
             )
@@ -160,7 +160,7 @@ fn test_http_oversized_headers_are_rejected_and_connection_finishes() {
             stream.close().await.unwrap();
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             std::time::Duration::from_secs(2),
             futures::future::join(server, client),
         )
@@ -180,7 +180,7 @@ fn test_http_conflicting_content_length_is_rejected_and_connection_finishes() {
         let server = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
-            let result = rust_miniss::timer::timeout(
+            let result = tidelock::timer::timeout(
                 std::time::Duration::from_secs(1),
                 connection.read_request(),
             )
@@ -199,7 +199,7 @@ fn test_http_conflicting_content_length_is_rejected_and_connection_finishes() {
             stream.close().await.unwrap();
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             std::time::Duration::from_secs(2),
             futures::future::join(server, client),
         )
@@ -219,7 +219,7 @@ fn test_http_incomplete_body_eof_is_rejected_and_connection_finishes() {
         let server = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
-            let error = rust_miniss::timer::timeout(
+            let error = tidelock::timer::timeout(
                 std::time::Duration::from_secs(1),
                 connection.read_request(),
             )
@@ -237,7 +237,7 @@ fn test_http_incomplete_body_eof_is_rejected_and_connection_finishes() {
             stream.close().await.unwrap();
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             std::time::Duration::from_secs(2),
             futures::future::join(server, client),
         )
@@ -257,7 +257,7 @@ fn test_http_transfer_encoding_is_rejected_and_connection_finishes() {
         let server = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
-            let error = rust_miniss::timer::timeout(
+            let error = tidelock::timer::timeout(
                 std::time::Duration::from_secs(1),
                 connection.read_request(),
             )
@@ -277,7 +277,7 @@ fn test_http_transfer_encoding_is_rejected_and_connection_finishes() {
             stream.close().await.unwrap();
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             std::time::Duration::from_secs(2),
             futures::future::join(server, client),
         )
@@ -297,7 +297,7 @@ fn test_http_invalid_header_name_is_rejected_before_body_wait() {
         let server = async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
-            let error = rust_miniss::timer::timeout(
+            let error = tidelock::timer::timeout(
                 std::time::Duration::from_secs(1),
                 connection.read_request(),
             )
@@ -315,7 +315,7 @@ fn test_http_invalid_header_name_is_rejected_before_body_wait() {
             stream.close().await.unwrap();
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             std::time::Duration::from_secs(2),
             futures::future::join(server, client),
         )
@@ -364,9 +364,7 @@ fn test_http_send_response_vectored() {
         };
 
         let client = async move {
-            let mut stream = rust_miniss::net::AsyncTcpStream::connect(addr)
-                .await
-                .unwrap();
+            let mut stream = tidelock::net::AsyncTcpStream::connect(addr).await.unwrap();
             stream
                 .write_all(b"POST /one HTTP/1.1\r\nhost: localhost\r\ncontent-length: 3\r\n\r\nabc")
                 .await
@@ -384,7 +382,7 @@ fn test_http_send_response_vectored() {
             assert!(response.ends_with(b"\r\n\r\nhello"));
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             std::time::Duration::from_secs(5),
             futures::future::join(server, client),
         )
@@ -405,7 +403,7 @@ fn test_http_pipelined_requests_are_drained_from_one_connection() {
             let (stream, _) = listener.accept().await.unwrap();
             let mut connection = HttpConnection::new(stream);
             for expected_path in ["/one", "/two"] {
-                let request = rust_miniss::timer::timeout(
+                let request = tidelock::timer::timeout(
                     std::time::Duration::from_secs(1),
                     connection.read_request(),
                 )
@@ -442,7 +440,7 @@ fn test_http_pipelined_requests_are_drained_from_one_connection() {
             );
         };
 
-        rust_miniss::timer::timeout(
+        tidelock::timer::timeout(
             std::time::Duration::from_secs(5),
             futures::future::join(server, client),
         )
@@ -461,12 +459,12 @@ mod hyper_compat {
     use hyper::body::Incoming;
     use hyper::server::conn::{http1, http2};
     use hyper::service::service_fn;
-    use rust_miniss::compat::FuturesAsyncReadCompatExt;
-    use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-    use rust_miniss::{MinissHyperExecutor, MinissHyperTimer, MultiCoreRuntime, Runtime};
     use std::convert::Infallible;
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use tidelock::compat::FuturesAsyncReadCompatExt;
+    use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+    use tidelock::{MinissHyperExecutor, MinissHyperTimer, MultiCoreRuntime, Runtime};
 
     #[test]
     fn hyper_http1_connection_runs_on_miniss() {
@@ -511,7 +509,7 @@ mod hyper_compat {
                 );
             };
 
-            rust_miniss::timer::timeout(
+            tidelock::timer::timeout(
                 std::time::Duration::from_secs(5),
                 future::join(server, client),
             )
@@ -597,7 +595,7 @@ mod hyper_compat {
                                expected: Bytes| async move {
                     let request = Request::builder().uri(path).body(()).unwrap();
                     let (response_future, _) = sender.send_request(request, true).unwrap();
-                    let response = rust_miniss::timer::timeout(
+                    let response = tidelock::timer::timeout(
                         std::time::Duration::from_secs(2),
                         response_future,
                     )
@@ -645,7 +643,7 @@ mod hyper_compat {
                         sender.send_request(request, false).unwrap();
                     cancel_stream.send_reset(h2::Reason::CANCEL);
                     assert!(response.await.is_err(), "reset stream returned a response");
-                    rust_miniss::timer::timeout(std::time::Duration::from_secs(2), cancel_seen_rx)
+                    tidelock::timer::timeout(std::time::Duration::from_secs(2), cancel_seen_rx)
                         .await
                         .expect("HTTP/2 cancellation was not observed")
                         .expect("HTTP/2 cancellation notification dropped");
@@ -655,25 +653,21 @@ mod hyper_compat {
                 match future::select(connection.as_mut(), Box::pin(request_task)).await {
                     Either::Left((_connection, request_task)) => {
                         request_task.await;
-                        let _ = rust_miniss::timer::timeout(
-                            std::time::Duration::from_secs(2),
-                            connection,
-                        )
-                        .await
-                        .expect("HTTP/2 peer close was not observed by the client");
+                        let _ =
+                            tidelock::timer::timeout(std::time::Duration::from_secs(2), connection)
+                                .await
+                                .expect("HTTP/2 peer close was not observed by the client");
                     }
                     Either::Right((_request_task, connection)) => {
-                        let _ = rust_miniss::timer::timeout(
-                            std::time::Duration::from_secs(2),
-                            connection,
-                        )
-                        .await
-                        .expect("HTTP/2 peer close was not observed by the client");
+                        let _ =
+                            tidelock::timer::timeout(std::time::Duration::from_secs(2), connection)
+                                .await
+                                .expect("HTTP/2 peer close was not observed by the client");
                     }
                 }
             };
 
-            rust_miniss::timer::timeout(
+            tidelock::timer::timeout(
                 std::time::Duration::from_secs(5),
                 future::join(server, client),
             )
@@ -690,7 +684,7 @@ mod hyper_compat {
             .expect("worker join");
     }
 
-    /// Pin for the `HttpServer` facade (`rust_miniss::HttpServer`): the factory
+    /// Pin for the `HttpServer` facade (`tidelock::HttpServer`): the factory
     /// runs once per shard on that shard's thread (it hands out `!Send`
     /// `Rc<Cell<_>>` state), port 0 is resolved once to a concrete shared
     /// port, and `shutdown_with_timeout` blocks until an in-flight request has
@@ -700,12 +694,12 @@ mod hyper_compat {
     /// the client reads the full `200 OK` response after the shutdown call.
     #[test]
     fn http_server_serves_and_drains_inflight_requests() {
-        use rust_miniss::HttpServer;
         use std::cell::Cell;
         use std::io::{Read as _, Write as _};
         use std::rc::Rc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
+        use tidelock::HttpServer;
 
         let runtime = MultiCoreRuntime::new(Some(2)).expect("runtime");
         let factory_calls = Arc::new(AtomicUsize::new(0));
@@ -732,7 +726,7 @@ mod hyper_compat {
                         total_hits.fetch_add(1, Ordering::AcqRel);
                         if req.uri().path() == "/slow" {
                             slow_started.store(true, Ordering::Release);
-                            rust_miniss::timer::sleep(Duration::from_millis(200)).await;
+                            tidelock::timer::sleep(Duration::from_millis(200)).await;
                         }
                         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
                     }
@@ -815,11 +809,11 @@ mod hyper_compat {
     /// that did not wait fails the lower bound.
     #[test]
     fn http_server_http2_serves_and_drains_inflight_requests() {
-        use rust_miniss::HttpServer;
         use std::cell::Cell;
         use std::rc::Rc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
+        use tidelock::HttpServer;
 
         let runtime = MultiCoreRuntime::new(Some(2)).expect("runtime");
         let slow_started = Arc::new(AtomicBool::new(false));
@@ -842,7 +836,7 @@ mod hyper_compat {
                         total_hits.fetch_add(1, Ordering::AcqRel);
                         if req.uri().path() == "/slow" {
                             slow_started.store(true, Ordering::Release);
-                            rust_miniss::timer::sleep(Duration::from_millis(200)).await;
+                            tidelock::timer::sleep(Duration::from_millis(200)).await;
                         }
                         Ok::<_, Infallible>(
                             Response::builder()
@@ -899,7 +893,7 @@ mod hyper_compat {
                 }
                 assert_eq!(data, b"ok");
             };
-            rust_miniss::timer::timeout(Duration::from_secs(5), async {
+            tidelock::timer::timeout(Duration::from_secs(5), async {
                 futures::pin_mut!(request_fut);
                 futures::pin_mut!(connection);
                 match future::select(request_fut, connection).await {
@@ -944,13 +938,13 @@ mod hyper_compat {
     #[test]
     fn http_server_tls_serves_and_drains_inflight_requests() {
         use rcgen::generate_simple_self_signed;
-        use rust_miniss::tls::TlsStream;
-        use rust_miniss::{HttpServer, Runtime};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use std::cell::Cell;
         use std::rc::Rc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
+        use tidelock::tls::TlsStream;
+        use tidelock::{HttpServer, Runtime};
 
         let cert = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let certificate: CertificateDer<'static> = cert.cert.into();
@@ -986,7 +980,7 @@ mod hyper_compat {
                         hits.set(hits.get() + 1);
                         if req.uri().path() == "/slow" {
                             slow_started.store(true, Ordering::Release);
-                            rust_miniss::timer::sleep(Duration::from_millis(200)).await;
+                            tidelock::timer::sleep(Duration::from_millis(200)).await;
                         }
                         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
                     }
@@ -1024,7 +1018,7 @@ mod hyper_compat {
             .await
             .expect("write request");
             let mut response = Vec::new();
-            rust_miniss::timer::timeout(Duration::from_secs(5), tls.read_to_end(&mut response))
+            tidelock::timer::timeout(Duration::from_secs(5), tls.read_to_end(&mut response))
                 .await
                 .expect("TLS response timed out")
                 .expect("read response");
@@ -1064,13 +1058,13 @@ mod hyper_compat {
     #[test]
     fn http_server_tls_http2_serves_and_drains_inflight_requests() {
         use rcgen::generate_simple_self_signed;
-        use rust_miniss::tls::TlsStream;
-        use rust_miniss::{HttpServer, Runtime};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use std::cell::Cell;
         use std::rc::Rc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
+        use tidelock::tls::TlsStream;
+        use tidelock::{HttpServer, Runtime};
 
         let cert = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let certificate: CertificateDer<'static> = cert.cert.into();
@@ -1109,7 +1103,7 @@ mod hyper_compat {
                         hits.set(hits.get() + 1);
                         if req.uri().path() == "/slow" {
                             slow_started.store(true, Ordering::Release);
-                            rust_miniss::timer::sleep(Duration::from_millis(200)).await;
+                            tidelock::timer::sleep(Duration::from_millis(200)).await;
                         }
                         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
                     }
@@ -1163,7 +1157,7 @@ mod hyper_compat {
                 }
                 assert_eq!(data, b"ok");
             };
-            rust_miniss::timer::timeout(Duration::from_secs(5), async {
+            tidelock::timer::timeout(Duration::from_secs(5), async {
                 futures::pin_mut!(request_fut);
                 futures::pin_mut!(connection);
                 match future::select(request_fut, connection).await {

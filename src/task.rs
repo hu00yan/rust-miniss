@@ -583,7 +583,7 @@ where
 ///
 /// ```rust,no_run
 /// use std::time::Duration;
-/// use rust_miniss::task;
+/// use tidelock::task;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// // Spawn a task that prints "tick" every second

@@ -17,10 +17,10 @@
 //! Wiring a real exporter is one line: serve `runtime.metrics_view()` rendered
 //! as text with `Content-Type: text/plain; version=0.0.4`.
 
-use rust_miniss::MultiCoreRuntime;
 use std::io::{Read, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
+use tidelock::MultiCoreRuntime;
 
 /// How long the example keeps its endpoint up.
 const SERVE_WINDOW: Duration = Duration::from_secs(2);

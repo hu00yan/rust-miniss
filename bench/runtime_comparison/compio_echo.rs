@@ -32,7 +32,7 @@ fn parse_cores() -> usize {
     cores
 }
 
-const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\nHello from rust-miniss";
+const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\nHello from tidelock";
 
 async fn handle_client(mut stream: TcpStream, requests: Option<Arc<AtomicU64>>) {
     use std::os::fd::AsRawFd;

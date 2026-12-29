@@ -39,7 +39,7 @@ cancels; only the difference between arms is attributable to the code.
 
 | Arm | Revision | Tree |
 |---|---|---|
-| `main` | `c4f46a4` (the 7/15 baseline revision) | separate worktree `rust-miniss-main` |
+| `main` | `c4f46a4` (the 7/15 baseline revision) | separate worktree `tidelock-main` |
 | branch | `4c7d963` + uncommitted working-tree changes | the working repository |
 
 `examples/http_echo.rs` is byte-identical on both arms, so the measured

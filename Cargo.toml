@@ -1,5 +1,5 @@
 [package]
-name = "rust-miniss"
+name = "tidelock"
 version = "0.1.0"
 edition = "2021"
 authors = ["Tenghu Zhang <wuyan19981@gmail.com>"]

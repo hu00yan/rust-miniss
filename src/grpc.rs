@@ -1,4 +1,4 @@
-//! Native Tonic gRPC and Tower integration for rust-miniss.
+//! Native Tonic gRPC and Tower integration for tidelock.
 //!
 //! Provides thread-per-core, zero-lock gRPC serving on top of Hyper 1.0 HTTP/2,
 //! Tower service abstractions, shard-local concurrency limiting with zero atomics,
@@ -675,8 +675,8 @@ pub enum MinissGrpcClientError {
 ///
 /// ```no_run
 /// use std::sync::Arc;
-/// use rust_miniss::grpc::{EchoRequest, EchoResponse, MinissGrpcTransport};
-/// # use rust_miniss::MultiCoreRuntime;
+/// use tidelock::grpc::{EchoRequest, EchoResponse, MinissGrpcTransport};
+/// # use tidelock::MultiCoreRuntime;
 /// # async fn run(runtime: Arc<MultiCoreRuntime>, addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
 /// let transport = MinissGrpcTransport::connect(&runtime, addr).await?;
 /// let mut grpc = tonic::client::Grpc::new(transport);
@@ -966,9 +966,9 @@ pub(crate) const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// ```no_run
 /// use std::time::Duration;
-/// use rust_miniss::{MultiCoreRuntime, Runtime};
-/// use rust_miniss::grpc::{MinissGrpcServer, MinissTimeoutLayer, ShardConcurrencyLimitLayer};
-/// # use rust_miniss::grpc::{DefaultEcho, EchoServer};
+/// use tidelock::{MultiCoreRuntime, Runtime};
+/// use tidelock::grpc::{MinissGrpcServer, MinissTimeoutLayer, ShardConcurrencyLimitLayer};
+/// # use tidelock::grpc::{DefaultEcho, EchoServer};
 /// # let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
 /// # let addr = "127.0.0.1:0".parse().unwrap();
 /// let server = MinissGrpcServer::new(runtime.clone(), addr);
@@ -1392,9 +1392,9 @@ impl MinissGrpcServer {
 /// Designed as a direct drop-in replacement for `tonic::transport::Server`:
 ///
 /// ```no_run
-/// use rust_miniss::grpc::Server;
+/// use tidelock::grpc::Server;
 /// use std::time::Duration;
-/// # use rust_miniss::grpc::{DefaultEcho, EchoServer};
+/// # use tidelock::grpc::{DefaultEcho, EchoServer};
 /// # async fn doc_example() -> Result<(), Box<dyn std::error::Error>> {
 /// let addr = "127.0.0.1:50051".parse()?;
 /// Server::builder()

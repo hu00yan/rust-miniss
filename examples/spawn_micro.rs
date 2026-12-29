@@ -1,7 +1,7 @@
-use rust_miniss::MultiCoreRuntime;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tidelock::MultiCoreRuntime;
 
 fn main() {
     let iterations: u64 = 100_000;

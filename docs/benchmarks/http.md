@@ -36,7 +36,7 @@ This document captures benchmark results for the minimal HTTP/1.1 echo server ac
 
 ## How to Run Benchmarks
 
-### Running rust-miniss
+### Running tidelock
 
 ```bash
 # Build with io-uring support (Linux)
@@ -87,7 +87,7 @@ wrk -t2 -c50 -d10s http://127.0.0.1:8080/
 
 ## Performance Characteristics
 
-### rust-miniss Characteristics
+### tidelock Characteristics
 - **Strengths**:
   - Thread-per-core architecture eliminates contention
   - Lock-free cross-CPU communication
@@ -133,7 +133,7 @@ bench/scripts/bench_http_matrix.sh 15000
 # Build the glommio baseline (if available)
 cargo build --manifest-path bench/runtime_comparison/Cargo.toml --release --bin glommio_echo
 
-# Compare against rust-miniss
+# Compare against tidelock
 ./target/release/examples/http_echo --addr 0.0.0.0:8080 &
 wrk -t4 -c100 -d30s http://127.0.0.1:8080
 ```

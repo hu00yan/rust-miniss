@@ -48,7 +48,7 @@ baseline: 4a10e54
 #   necessity = drive the production single-shard loop from the simulator with
 #   !Send tasks and read the existing quiescence snapshot without a runtime or
 #   an inbox; production paths untouched.
-# - `rust_miniss::sim` public types: `Simulator`, `SimContext`, `SimConfig`,
+# - `tidelock::sim` public types: `Simulator`, `SimContext`, `SimConfig`,
 #   `SimFaults`, `IoProtocol`, `SimFailure`, `SimReport`, `SimCounters`;
 #   private: `SimKernel`, `SimIoProvider`, `SimDriver`, `SimEvent`,
 #   `DecisionSource`, `SimRng`, pipe/op models. Necessity = the requested

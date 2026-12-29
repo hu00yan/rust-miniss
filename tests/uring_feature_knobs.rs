@@ -9,7 +9,7 @@
 //! process makes the suite deterministic (the same hygiene rule
 //! `src/config.rs`'s env test follows).
 
-use rust_miniss::io::uring_features::{resolve_uring_flags, FeatureKnob, FeatureRequest};
+use tidelock::io::uring_features::{resolve_uring_flags, FeatureKnob, FeatureRequest};
 
 /// Every variable the feature-knob parser reads, so each section starts from
 /// and restores a known-empty environment.
@@ -221,7 +221,7 @@ fn knob_for(request: &FeatureRequest, var: &str) -> FeatureKnob {
 fn inertness_subtest() {
     set_knob_env("MINISS_URING_SQPOLL", "banana");
     set_knob_env("MINISS_URING_DEFER_TASKRUN", "on");
-    let backend = rust_miniss::io::MioBackend::new()
+    let backend = tidelock::io::MioBackend::new()
         .expect("the readiness backend must construct with MINISS_URING_* knobs set");
     drop(backend);
     clear_knob_env();
@@ -234,5 +234,5 @@ fn inertness_subtest() {
     // of this build. The resolver-side proof (knobs are pure inputs, the
     // environment is read only in `FeatureRequest::from_env`) is covered by
     // the exhaustive tests in `src/io/uring_features.rs`.
-    let _ = rust_miniss::io::uring_features::UringFeature::CoopTaskrun;
+    let _ = tidelock::io::uring_features::UringFeature::CoopTaskrun;
 }

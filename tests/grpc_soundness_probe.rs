@@ -17,11 +17,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::task::noop_waker;
-use rust_miniss::grpc::{
+use tidelock::grpc::{
     DefaultEcho, EchoServer, MinissGrpcServer, ShardConcurrencyLimit, ShardLocal,
 };
-use rust_miniss::net::AsyncTcpStream;
-use rust_miniss::{MultiCoreRuntime, Runtime};
+use tidelock::net::AsyncTcpStream;
+use tidelock::{MultiCoreRuntime, Runtime};
 
 fn assert_send<T: Send>() {}
 fn assert_sync<T: Sync>() {}
@@ -115,7 +115,7 @@ fn shard_concurrency_guard_foreign_drop_is_safe() {
 
 struct ServerGuard {
     runtime: Arc<MultiCoreRuntime>,
-    handle: Option<rust_miniss::grpc::MinissServerHandle>,
+    handle: Option<tidelock::grpc::MinissServerHandle>,
 }
 
 impl Drop for ServerGuard {

@@ -20,16 +20,16 @@
 // exist on io_uring builds; compile it to an empty target there.
 #![cfg(any(io_backend = "epoll", all(unix, not(target_os = "linux"))))]
 
-use rust_miniss::buffer::Buffer;
-use rust_miniss::io::mio_poll::MioBackend;
-use rust_miniss::io::{CompletionKind, IoProvider, Op};
-use rust_miniss::lease::{
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::task::Poll;
+use tidelock::buffer::Buffer;
+use tidelock::io::mio_poll::MioBackend;
+use tidelock::io::{CompletionKind, IoProvider, Op};
+use tidelock::lease::{
     confirm_all_terminal, drain_buffer_quarantine, premature_reclaims_detected,
     purge_quarantine_for_test, quarantined_buffer_count, quarantined_descriptor_count,
     reclaim_buffer_quarantine, reclaim_descriptor_quarantine, DescriptorLease, RentLease,
 };
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::task::Poll;
 
 /// Bounded pipe pair; both ends close on drop (including unwind).
 struct PipePair {
@@ -66,8 +66,8 @@ fn fd_is_open(raw_fd: i32) -> bool {
 fn drain_backend(
     backend: &MioBackend,
 ) -> Vec<(
-    rust_miniss::io::IoToken,
-    Result<CompletionKind, rust_miniss::io::IoError>,
+    tidelock::io::IoToken,
+    Result<CompletionKind, tidelock::io::IoError>,
 )> {
     match backend.drain_completions() {
         Poll::Ready(completions) => completions,
@@ -579,8 +579,8 @@ mod buffer_pool_attacks {
     fn drain(
         backend: &MioBackend,
     ) -> Vec<(
-        rust_miniss::io::IoToken,
-        Result<CompletionKind, rust_miniss::io::IoError>,
+        tidelock::io::IoToken,
+        Result<CompletionKind, tidelock::io::IoError>,
     )> {
         match backend.drain_completions() {
             Poll::Ready(completions) => completions,

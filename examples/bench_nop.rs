@@ -7,11 +7,11 @@
 //! Target: 10M+ NOPs/sec on modern hardware.
 
 use futures::future::poll_fn;
-use rust_miniss::MultiCoreRuntime;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::task::Poll;
 use std::time::Instant;
+use tidelock::MultiCoreRuntime;
 
 fn main() {
     let runtime = MultiCoreRuntime::new(Some(1))
@@ -27,11 +27,11 @@ fn main() {
 
     runtime
         .start_on(0, move || async move {
-            rust_miniss::cpu::with_io_state(|state| {
+            tidelock::cpu::with_io_state(|state| {
                 // Warmup: 2 batches
                 for _ in 0..2 {
                     for _ in 0..batch {
-                        let _ = state.io_backend.submit(rust_miniss::io::Op::Nop);
+                        let _ = state.io_backend.submit(tidelock::io::Op::Nop);
                     }
                     state.io_backend.flush();
                     let mut remaining: usize = batch;
@@ -54,7 +54,7 @@ fn main() {
 
                 for _ in 0..iterations {
                     for _ in 0..batch {
-                        let _ = state.io_backend.submit(rust_miniss::io::Op::Nop);
+                        let _ = state.io_backend.submit(tidelock::io::Op::Nop);
                     }
                     state.io_backend.flush();
                     let mut remaining: usize = batch;

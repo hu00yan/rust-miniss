@@ -23,17 +23,17 @@ use h3_quinn::Connection as H3QuinnConnection;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Endpoint, ServerConfig};
 use rcgen::generate_simple_self_signed;
-use rust_miniss::multicore::MultiCoreRuntime;
-use rust_miniss::quic::MinissQuicRuntime;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
+use tidelock::multicore::MultiCoreRuntime;
+use tidelock::quic::MinissQuicRuntime;
 
 /// Same 22-byte payload as the minimal-framer `http_echo.rs` response.
-const RESPONSE_BODY: &[u8] = b"Hello from rust-miniss";
+const RESPONSE_BODY: &[u8] = b"Hello from tidelock";
 
 const SERVER_NAME: &str = "localhost";
 
@@ -222,7 +222,7 @@ fn main() -> io::Result<()> {
                 };
 
                 println!(
-                    "rust-miniss http_h3_echo (quinn + h3) listening on {addr} with {cores} worker cores"
+                    "tidelock http_h3_echo (quinn + h3) listening on {addr} with {cores} worker cores"
                 );
                 while let Some(incoming) = endpoint.accept().await {
                     let connection = match incoming.accept() {
@@ -290,7 +290,7 @@ fn main() -> io::Result<()> {
                             .map_err(|e| format!("client endpoint: {e}"))?;
                     endpoint.set_default_client_config(client_config);
 
-                    let connection = rust_miniss::timer::timeout(
+                    let connection = tidelock::timer::timeout(
                         Duration::from_secs(5),
                         endpoint
                             .connect(server_addr, SERVER_NAME)
@@ -328,7 +328,7 @@ fn main() -> io::Result<()> {
                         assert!(request_stream.recv_data().await.unwrap().is_none());
                         Ok::<(), String>(())
                     };
-                    let outcome = rust_miniss::timer::timeout(
+                    let outcome = tidelock::timer::timeout(
                         Duration::from_secs(10),
                         futures::future::join(driver_task, request_task),
                     )

@@ -26,16 +26,16 @@ PORT = 8080
 
 RUNTIMES = {
     "miniss": {
-        "bin": "~/rust-miniss/target/release/examples/http_echo",
+        "bin": "~/tidelock/target/release/examples/http_echo",
     },
     "monoio": {
-        "bin": "~/rust-miniss/bench/runtime_comparison/target/release/monoio_echo",
+        "bin": "~/tidelock/bench/runtime_comparison/target/release/monoio_echo",
     },
     "tokio": {
-        "bin": "~/rust-miniss/bench/runtime_comparison/target/release/tokio_echo",
+        "bin": "~/tidelock/bench/runtime_comparison/target/release/tokio_echo",
     },
     "compio": {
-        "bin": "~/rust-miniss/bench/runtime_comparison/target/release/compio_echo",
+        "bin": "~/tidelock/bench/runtime_comparison/target/release/compio_echo",
     },
 }
 

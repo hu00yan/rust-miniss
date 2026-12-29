@@ -44,7 +44,7 @@ pub fn busy_spin_poll(
 /// run shutdown and the bounded-join fix pin mid-freeze, inside the body), so
 /// only the snapshot assertion is factored here.
 #[allow(dead_code)] // consumed by the shard-freeze binary only
-pub fn assert_termination_quiescent(runtime: &Arc<rust_miniss::MultiCoreRuntime>, context: &str) {
+pub fn assert_termination_quiescent(runtime: &Arc<tidelock::MultiCoreRuntime>, context: &str) {
     let snapshot = runtime
         .termination_snapshot()
         .expect("termination snapshot");

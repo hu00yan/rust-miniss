@@ -42,8 +42,8 @@ Options:
   --warmup <secs>        Warmup discard duration in seconds (default: 3)
   --base-port <port>     Base port to start tests on (default: 19520)
   --filter <regex>       Filter specific test cases (e.g. "tcp_pingpong", "udp", "quic")
-  --server-ws <dir>      Path to rust-miniss workspace on server (default: local path)
-  --client-ws <dir>      Path to rust-miniss workspace on client (default: local path)
+  --server-ws <dir>      Path to tidelock workspace on server (default: local path)
+  --client-ws <dir>      Path to tidelock workspace on client (default: local path)
   -h, --help             Show this help message
 EOF
 }
@@ -391,7 +391,7 @@ bench_file_io() {
     fi
 
     local bin="$SERVER_WORKSPACE/target/release/file_io_bench"
-    local tmp_dir="/tmp/rust_miniss_bench_io"
+    local tmp_dir="/tmp/tidelock_bench_io"
     run_ssh_server "mkdir -p $tmp_dir"
 
     echo "--> Running file_io_bench on server..."

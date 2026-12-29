@@ -13,14 +13,14 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use futures::io::{AsyncReadExt, AsyncWriteExt};
-use rust_miniss::buffer::Buffer;
-use rust_miniss::cpu::with_io_state;
-use rust_miniss::io::future::IoFuture;
-use rust_miniss::io::{arm_readiness, CompletionKind, IoError, Op};
-use rust_miniss::multicore::CoreMessage;
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket};
-use rust_miniss::sim::{IoProtocol, SimConfig, SimFailure, SimFaults, SimNetworkFaults, Simulator};
-use rust_miniss::timer::SleepFuture;
+use tidelock::buffer::Buffer;
+use tidelock::cpu::with_io_state;
+use tidelock::io::future::IoFuture;
+use tidelock::io::{arm_readiness, CompletionKind, IoError, Op};
+use tidelock::multicore::CoreMessage;
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket};
+use tidelock::sim::{IoProtocol, SimConfig, SimFailure, SimFaults, SimNetworkFaults, Simulator};
+use tidelock::timer::SleepFuture;
 
 const PROTOCOLS: [IoProtocol; 2] = [IoProtocol::Completion, IoProtocol::Readiness];
 
@@ -31,7 +31,7 @@ async fn submit_op(op: Op) -> Result<CompletionKind, IoError> {
 
 /// Closes a simulated fd, retrying a submit rejection (a legal injected
 /// fault). Returns whether the close was accepted.
-async fn close_fd(ctx: &rust_miniss::sim::SimContext, fd: i32) -> bool {
+async fn close_fd(ctx: &tidelock::sim::SimContext, fd: i32) -> bool {
     for _ in 0..8 {
         match submit_op(Op::Close { fd }).await {
             Ok(CompletionKind::Close) => return true,
@@ -140,7 +140,7 @@ fn pipe_workload(sim: &mut Simulator) {
                 }
                 if ctx.random_below(2) == 0 {
                     let ms = 1 + ctx.random_below(3);
-                    rust_miniss::timer::sleep(Duration::from_millis(ms)).await;
+                    tidelock::timer::sleep(Duration::from_millis(ms)).await;
                 }
             }
             let _ = close_fd(&ctx, write_fd).await;
@@ -167,7 +167,7 @@ fn pipe_workload(sim: &mut Simulator) {
                         oracle.borrow_mut().received.extend_from_slice(&buffer);
                         if ctx.random_below(3) == 0 {
                             let ms = 1 + ctx.random_below(2);
-                            rust_miniss::timer::sleep(Duration::from_millis(ms)).await;
+                            tidelock::timer::sleep(Duration::from_millis(ms)).await;
                         }
                     }
                     Ok(_) => {
@@ -330,7 +330,7 @@ fn cancellation_retires_ops_on_both_protocols() {
                 if submit_op(Op::Nop).await.is_err() {
                     ctx.fail("nop_failed");
                 }
-                rust_miniss::timer::sleep(Duration::from_millis(2)).await;
+                tidelock::timer::sleep(Duration::from_millis(2)).await;
                 let _ = submit_op(Op::Close { fd: read_fd }).await;
                 let _ = submit_op(Op::Close { fd: write_fd }).await;
             });
@@ -356,7 +356,7 @@ fn dropping_an_unpolled_completed_future_still_retires_cleanly() {
                 let pending = Box::pin(IoFuture::new(token));
                 // Never poll the future: the completion lands in the cpu slot
                 // while this branch sleeps, then the drop must reclaim it.
-                rust_miniss::timer::sleep(Duration::from_millis(2)).await;
+                tidelock::timer::sleep(Duration::from_millis(2)).await;
                 drop(pending);
                 let _ = submit_op(Op::Close { fd: read_fd }).await;
                 let _ = submit_op(Op::Close { fd: write_fd }).await;
@@ -380,7 +380,7 @@ fn readiness_arm_completes_when_peer_writes_and_drop_retires() {
             let (read_fd, write_fd) = sim.open_pipe(8);
             let ctx_writer = ctx.clone();
             sim.spawn(async move {
-                rust_miniss::timer::sleep(Duration::from_millis(2)).await;
+                tidelock::timer::sleep(Duration::from_millis(2)).await;
                 let data = Buffer::from_slice(b"x");
                 match submit_op(Op::WriteRent { fd: write_fd, data }).await {
                     Ok(CompletionKind::WriteRent {
@@ -404,7 +404,7 @@ fn readiness_arm_completes_when_peer_writes_and_drop_retires() {
                     with_io_state(|state| arm_readiness(state, read_fd, libc::POLLIN as u32))
                         .expect("arm readiness 2");
                 drop(dangling);
-                rust_miniss::timer::sleep(Duration::from_millis(2)).await;
+                tidelock::timer::sleep(Duration::from_millis(2)).await;
                 let _ = submit_op(Op::Close { fd: read_fd }).await;
             });
         });
@@ -421,7 +421,7 @@ fn timers_and_kernel_timeouts_respect_virtual_deadlines() {
             let ctx = sim.context();
             sim.spawn(async move {
                 let start = ctx.now_us();
-                rust_miniss::timer::sleep(Duration::from_millis(5)).await;
+                tidelock::timer::sleep(Duration::from_millis(5)).await;
                 if ctx.now_us().saturating_sub(start) < 5_000 {
                     ctx.fail("sleep_woke_early");
                 }
@@ -455,7 +455,7 @@ fn timers_and_kernel_timeouts_respect_virtual_deadlines() {
                     ctx.fail("long_timeout_not_pending");
                 }
                 drop(pending);
-                rust_miniss::timer::sleep(Duration::from_millis(2)).await;
+                tidelock::timer::sleep(Duration::from_millis(2)).await;
             });
         });
         assert!(report.is_ok(), "{protocol:?}: {}", report.failure_detail());
@@ -597,7 +597,7 @@ fn injected_faults_appear_in_counters() {
 
 #[test]
 fn production_async_file_roundtrips_on_simulated_disk() {
-    use rust_miniss::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_TRUNCATE};
+    use tidelock::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_TRUNCATE};
     let report = Simulator::run_scenario(SimConfig::seeded(1), |sim| {
         let ctx = sim.context();
         sim.spawn(async move {
@@ -681,7 +681,7 @@ fn is_transient_fs_error(err: &std::io::Error) -> bool {
 
 #[test]
 fn simulated_file_extended_ops_round_trip() {
-    use rust_miniss::fs::{
+    use tidelock::fs::{
         AsyncFile, OPEN_CREATE, OPEN_READ_WRITE, OPEN_TRUNCATE, POSIX_FADV_SEQUENTIAL,
         POSIX_FADV_WILLNEED, STATX_SIZE, SYNC_FILE_RANGE_WAIT_AFTER, SYNC_FILE_RANGE_WRITE,
     };
@@ -909,14 +909,14 @@ fn simulated_file_extended_ops_round_trip() {
                 }
             }
             let path = std::path::Path::new("/ext.bin");
-            if rust_miniss::fs::set_xattr_at(path, "user.path", b"v", 0)
+            if tidelock::fs::set_xattr_at(path, "user.path", b"v", 0)
                 .await
                 .is_err()
             {
                 ctx.fail("set_xattr_at");
                 return;
             }
-            match rust_miniss::fs::get_xattr_at(path, "user.path", 8).await {
+            match tidelock::fs::get_xattr_at(path, "user.path", 8).await {
                 Ok(value) if value == b"v" => {}
                 _ => {
                     ctx.fail("get_xattr_at");
@@ -960,25 +960,25 @@ fn simulated_file_extended_ops_round_trip() {
 
 #[test]
 fn simulated_filesystem_namespace_ops_match_name_model() {
-    use rust_miniss::fs::{
+    use tidelock::fs::{
         AsyncFile, OpenHow, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, RESOLVE_NO_SYMLINKS,
     };
     let report = Simulator::run_scenario(SimConfig::seeded(6), |sim| {
         let ctx = sim.context();
         sim.spawn(async move {
             let dir = std::path::Path::new("/dir");
-            if rust_miniss::fs::create_dir_at(dir, 0o755).await.is_err() {
+            if tidelock::fs::create_dir_at(dir, 0o755).await.is_err() {
                 ctx.fail("mkdir");
                 return;
             }
-            match rust_miniss::fs::create_dir_at(dir, 0o755).await {
+            match tidelock::fs::create_dir_at(dir, 0o755).await {
                 Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                 _ => {
                     ctx.fail("mkdir_duplicate");
                     return;
                 }
             }
-            if rust_miniss::fs::create_dir_at(std::path::Path::new("/dir/sub"), 0o755)
+            if tidelock::fs::create_dir_at(std::path::Path::new("/dir/sub"), 0o755)
                 .await
                 .is_err()
             {
@@ -996,7 +996,7 @@ fn simulated_filesystem_namespace_ops_match_name_model() {
                 ctx.fail("write_a");
                 return;
             }
-            if rust_miniss::fs::hard_link_at(&dir.join("sub/a"), &dir.join("b"))
+            if tidelock::fs::hard_link_at(&dir.join("sub/a"), &dir.join("b"))
                 .await
                 .is_err()
             {
@@ -1025,7 +1025,7 @@ fn simulated_filesystem_namespace_ops_match_name_model() {
                 ctx.fail("hard_link_shares_inode");
                 return;
             }
-            if rust_miniss::fs::sym_link_at(
+            if tidelock::fs::sym_link_at(
                 std::path::Path::new("b"),
                 std::path::Path::new("/dir/link"),
             )
@@ -1070,7 +1070,7 @@ fn simulated_filesystem_namespace_ops_match_name_model() {
                     return;
                 }
             }
-            if rust_miniss::fs::rename_at(&dir.join("sub/a"), &dir.join("moved"))
+            if tidelock::fs::rename_at(&dir.join("sub/a"), &dir.join("moved"))
                 .await
                 .is_err()
             {
@@ -1102,21 +1102,21 @@ fn simulated_filesystem_namespace_ops_match_name_model() {
                 ctx.fail("moved_bytes");
                 return;
             }
-            match rust_miniss::fs::remove_file_at(std::path::Path::new("/dir/sub")).await {
+            match tidelock::fs::remove_file_at(std::path::Path::new("/dir/sub")).await {
                 Err(err) if err.raw_os_error() == Some(libc::EISDIR) => {}
                 _ => {
                     ctx.fail("remove_dir_as_file");
                     return;
                 }
             }
-            match rust_miniss::fs::remove_dir_at(dir).await {
+            match tidelock::fs::remove_dir_at(dir).await {
                 Err(err) if err.raw_os_error() == Some(libc::ENOTEMPTY) => {}
                 _ => {
                     ctx.fail("remove_nonempty_dir");
                     return;
                 }
             }
-            if rust_miniss::fs::remove_file_at(std::path::Path::new("/dir/link"))
+            if tidelock::fs::remove_file_at(std::path::Path::new("/dir/link"))
                 .await
                 .is_err()
             {
@@ -1141,16 +1141,16 @@ fn simulated_filesystem_namespace_ops_match_name_model() {
             if n != 7 || &buf[..7] != b"CHANGED" {
                 ctx.fail("b_bytes");
             }
-            if rust_miniss::fs::remove_file_at(std::path::Path::new("/dir/b"))
+            if tidelock::fs::remove_file_at(std::path::Path::new("/dir/b"))
                 .await
                 .is_err()
-                || rust_miniss::fs::remove_file_at(std::path::Path::new("/dir/moved"))
+                || tidelock::fs::remove_file_at(std::path::Path::new("/dir/moved"))
                     .await
                     .is_err()
-                || rust_miniss::fs::remove_dir_at(std::path::Path::new("/dir/sub"))
+                || tidelock::fs::remove_dir_at(std::path::Path::new("/dir/sub"))
                     .await
                     .is_err()
-                || rust_miniss::fs::remove_dir_at(dir).await.is_err()
+                || tidelock::fs::remove_dir_at(dir).await.is_err()
             {
                 ctx.fail("cleanup_names");
                 return;
@@ -1172,7 +1172,7 @@ fn simulated_filesystem_namespace_ops_match_name_model() {
 
 #[test]
 fn simulated_async_file_pipe_round_trips() {
-    use rust_miniss::fs::AsyncFile;
+    use tidelock::fs::AsyncFile;
     let faults = SimFaults {
         latency_us: (1, 50),
         max_io_chunk: 7,
@@ -1249,7 +1249,7 @@ fn simulated_async_file_pipe_round_trips() {
 
 #[test]
 fn simulated_filesystem_under_faults_preserves_bytes_and_balances_leases() {
-    use rust_miniss::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_WRITE, OPEN_TRUNCATE};
+    use tidelock::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_WRITE, OPEN_TRUNCATE};
     let faults = SimFaults {
         latency_us: (1, 120),
         max_io_chunk: 9,
@@ -1396,7 +1396,7 @@ fn simulated_filesystem_under_faults_preserves_bytes_and_balances_leases() {
 
 #[test]
 fn simulated_filesystem_run_is_seed_deterministic_and_replayable() {
-    use rust_miniss::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_WRITE, OPEN_TRUNCATE};
+    use tidelock::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_WRITE, OPEN_TRUNCATE};
 
     fn workload(sim: &mut Simulator) {
         let ctx = sim.context();
@@ -1937,7 +1937,7 @@ fn udp_fault_workload(sim: &mut Simulator) {
         sim.spawn(async move {
             let mut seen = [0u32; UDP_FAULT_DATAGRAMS as usize];
             loop {
-                let result = rust_miniss::timer::timeout(
+                let result = tidelock::timer::timeout(
                     Duration::from_millis(20),
                     receiver.recv_from_rent(Buffer::with_capacity(16)),
                 )
@@ -2144,7 +2144,7 @@ fn simulated_network_partition_holds_tcp_and_drops_udp() {
                 }
                 let mut waited = 0u32;
                 while received.borrow().len() < 5 && waited < 50 {
-                    rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                    tidelock::timer::sleep(Duration::from_millis(1)).await;
                     waited += 1;
                 }
                 if received.borrow().as_slice() != b"aaaaa".as_slice() {
@@ -2160,7 +2160,7 @@ fn simulated_network_partition_holds_tcp_and_drops_udp() {
                     ctx.fail("partitioned_write_failed");
                     return;
                 }
-                rust_miniss::timer::sleep(Duration::from_millis(5)).await;
+                tidelock::timer::sleep(Duration::from_millis(5)).await;
                 if received.borrow().as_slice() != b"aaaaa".as_slice() {
                     ctx.fail("partition_leaked_tcp_data");
                 }
@@ -2170,7 +2170,7 @@ fn simulated_network_partition_holds_tcp_and_drops_udp() {
                 ctx.set_partitioned(false);
                 let mut waited = 0u32;
                 while received.borrow().len() < 10 && waited < 50 {
-                    rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                    tidelock::timer::sleep(Duration::from_millis(1)).await;
                     waited += 1;
                 }
                 if received.borrow().as_slice() != b"aaaaabbbbb".as_slice() {
@@ -2680,7 +2680,7 @@ fn simulated_multi_core_run_is_seed_deterministic_and_replayable() {
 
 #[test]
 fn simulated_multi_core_filesystem_is_shared() {
-    use rust_miniss::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_TRUNCATE};
+    use tidelock::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_TRUNCATE};
     let report = Simulator::run_scenario(SimConfig::seeded(13).with_cores(2), |sim| {
         let ctx = sim.context();
         let (written_tx, written_rx) = futures::channel::oneshot::channel::<()>();
@@ -2810,7 +2810,7 @@ fn simulated_multi_core_mailbox_recipe_and_owner_release() {
 
 #[test]
 fn simulated_multi_core_timer_cancel_routes_to_owner_shard() {
-    use rust_miniss::timer::SleepFuture;
+    use tidelock::timer::SleepFuture;
     let report = Simulator::run_scenario(SimConfig::seeded(7).with_cores(2), |sim| {
         let ctx = sim.context();
         let slot: Rc<RefCell<Option<SleepFuture>>> = Rc::new(RefCell::new(None));
@@ -2858,11 +2858,11 @@ fn simulated_multi_core_timer_cancel_routes_to_owner_shard() {
 
 #[test]
 fn simulated_multi_core_readiness_arm_foreign_drop_retires() {
-    use rust_miniss::io::arm_readiness;
+    use tidelock::io::arm_readiness;
     let report = Simulator::run_scenario(SimConfig::seeded(15).with_cores(2), |sim| {
         let ctx = sim.context();
         let (read_fd, write_fd) = sim.open_pipe(8);
-        let arm: Rc<RefCell<Option<rust_miniss::io::ReadinessArm>>> = Rc::new(RefCell::new(None));
+        let arm: Rc<RefCell<Option<tidelock::io::ReadinessArm>>> = Rc::new(RefCell::new(None));
         let (armed_tx, armed_rx) = futures::channel::oneshot::channel::<()>();
         {
             let arm = arm.clone();
@@ -2878,7 +2878,7 @@ fn simulated_multi_core_readiness_arm_foreign_drop_retires() {
                 *arm.borrow_mut() = armed;
                 let _ = armed_tx.send(());
                 // Keep shard 0 alive until shard 1 has dropped the arm.
-                rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                tidelock::timer::sleep(Duration::from_millis(1)).await;
             });
         }
         sim.spawn_on(1, async move {
@@ -2918,7 +2918,7 @@ fn simulated_multi_core_stuck_and_residue_are_reported() {
     let residue = Simulator::run_scenario(
         SimConfig::seeded(18).with_cores(2).with_max_steps(500),
         |sim| {
-            use rust_miniss::timer::SleepFuture;
+            use tidelock::timer::SleepFuture;
             sim.spawn_on(1, async {
                 let mut sleep = Box::new(SleepFuture::new(Duration::from_secs(5)));
                 let mut cx = Context::from_waker(Waker::noop());
@@ -2938,7 +2938,7 @@ fn idle_sleep_advances_time_in_one_jump_without_burning_steps() {
     for cores in [1usize, 2] {
         let report = Simulator::run_scenario(SimConfig::seeded(1).with_cores(cores), |sim| {
             sim.spawn(async {
-                rust_miniss::timer::sleep(Duration::from_secs(3600)).await;
+                tidelock::timer::sleep(Duration::from_secs(3600)).await;
             });
         });
         assert!(report.is_ok(), "cores={cores}: {}", report.failure_detail());
@@ -2970,16 +2970,16 @@ fn close_signal_does_not_cross_a_partition() {
             });
             sim.spawn(async move {
                 let stream = AsyncTcpStream::connect(addr).await.unwrap();
-                rust_miniss::timer::sleep(Duration::from_millis(10)).await;
+                tidelock::timer::sleep(Duration::from_millis(10)).await;
                 ctx.set_partitioned(true);
-                rust_miniss::timer::sleep(Duration::from_millis(10)).await;
+                tidelock::timer::sleep(Duration::from_millis(10)).await;
                 if close_by_drop {
                     drop(stream);
                 } else {
                     stream.shutdown_write().await.unwrap();
                     std::mem::forget(stream);
                 }
-                rust_miniss::timer::sleep(Duration::from_millis(500)).await;
+                tidelock::timer::sleep(Duration::from_millis(500)).await;
                 ctx.set_partitioned(false);
             });
         });
@@ -3038,13 +3038,13 @@ fn close_with_unread_data_resets_the_peer() {
         let addr = listener.local_addr().unwrap();
         sim.spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            rust_miniss::timer::sleep(Duration::from_millis(10)).await;
+            tidelock::timer::sleep(Duration::from_millis(10)).await;
             drop(stream);
         });
         sim.spawn(async move {
             let mut stream = AsyncTcpStream::connect(addr).await.unwrap();
             stream.write_all(b"unread").await.unwrap();
-            rust_miniss::timer::sleep(Duration::from_millis(50)).await;
+            tidelock::timer::sleep(Duration::from_millis(50)).await;
             let mut buf = [0u8; 8];
             *out.borrow_mut() = Some(
                 stream
@@ -3092,7 +3092,7 @@ fn cancelled_operation_settles_before_residue_is_declared() {
 
 #[test]
 fn fsync_is_the_durability_boundary_and_restart_keeps_only_synced_bytes() {
-    use rust_miniss::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_TRUNCATE};
+    use tidelock::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_TRUNCATE};
     let mut sim = Simulator::new(SimConfig::seeded(1));
     sim.spawn(async {
         let file = AsyncFile::open_at("/data", OPEN_READ_WRITE | OPEN_CREATE | OPEN_TRUNCATE)

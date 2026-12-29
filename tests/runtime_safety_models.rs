@@ -5,7 +5,7 @@
 //! contracts that implementation-specific regression tests tend to miss.
 
 use proptest::prelude::*;
-use rust_miniss::waker::{TaskArena, TaskKey};
+use tidelock::waker::{TaskArena, TaskKey};
 
 const SHARD: u16 = 3;
 const SLOT: u16 = 7;
@@ -890,11 +890,11 @@ proptest! {
 // empty `Vec` carries no resource at drop and never enters quarantine
 // (measured 2026-12-13: empty-vec drop leaves the count at 0), so the model
 // submits non-empty buffers only.
-use rust_miniss::lease::{
+use tidelock::lease::{
     confirm_all_terminal, confirm_terminal_token, purge_quarantine_for_test,
     quarantined_buffer_count, reclaim_buffer_quarantine, RentLease,
 };
-use rust_miniss::IoToken;
+use tidelock::IoToken;
 
 #[derive(Clone, Copy, Debug)]
 enum LeaseAction {
@@ -1051,11 +1051,11 @@ fn rent_lease_partial_confirm_reclaims_only_confirmed() {
     purge_quarantine_for_test();
 }
 
-use rust_miniss::timer::TimerWheel;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant};
+use tidelock::timer::TimerWheel;
 
 const WHEEL_SLOTS: usize = 4;
 const TICK_MS: u64 = 100;
@@ -1116,7 +1116,7 @@ struct WheelPair {
     now_tick: u64,
     /// mark -> deadline tick (oracle live set).
     deadlines: BTreeMap<u64, u64>,
-    ids: BTreeMap<u64, rust_miniss::TimerId>,
+    ids: BTreeMap<u64, tidelock::TimerId>,
     wakers: BTreeMap<u64, Waker>,
     fired: BTreeMap<u64, u64>,
 }
@@ -1320,7 +1320,7 @@ fn timer_wheel_deadline_at_base_fires_on_first_expire() {
 //   A mutation that drops any conjunct (e.g. balance without emptiness)
 //   fails this pin by name, not by hang.
 
-use rust_miniss::io::ResourceBalanceSnapshot;
+use tidelock::io::ResourceBalanceSnapshot;
 
 fn balance(
     d_acq: u64,
@@ -1377,7 +1377,7 @@ fn resource_balance_equation_pins_quiescence_form() {
 //   Mutation witnesses: dropping the emptiness clause from `all_zero` or
 //   any counter from `is_zero` fails the first pin by name.
 
-use rust_miniss::multicore::{CoreTerminationSnapshot, RuntimeTerminationSnapshot};
+use tidelock::multicore::{CoreTerminationSnapshot, RuntimeTerminationSnapshot};
 
 fn core_with(resources: ResourceBalanceSnapshot) -> CoreTerminationSnapshot {
     CoreTerminationSnapshot {

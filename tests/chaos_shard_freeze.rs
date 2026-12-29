@@ -32,7 +32,7 @@ mod probe;
 fn chaos_five_second_shard_freeze() {
     use std::time::{Duration, Instant};
 
-    use rust_miniss::MultiCoreRuntime;
+    use tidelock::MultiCoreRuntime;
 
     use probe::{assert_termination_quiescent, busy_spin_poll};
     if std::env::var("MINISS_CHAOS_FREEZE").as_deref() != Ok("1") {

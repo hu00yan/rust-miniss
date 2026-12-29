@@ -1,10 +1,10 @@
-# rust-miniss
+# tidelock
 
 一个最小的线程每核异步运行时，最初受 [Seastar](https://github.com/scylladb/seastar) 启发，但已演变为 Rust 特定的实现。
 
 ## 概览
 
-rust-miniss 是一个最小化的异步运行时，展示了高性能服务器设计原理：
+tidelock 是一个最小化的异步运行时，展示了高性能服务器设计原理：
 
 - **线程每核架构**：每个 CPU 核心独立运行自己的事件循环
 - **有界跨核心通信**：新任务、取消、指标采样和 I/O 资源回收通过显式有界消息或唤醒路径处理；已接收任务不会被偷取或迁移。
@@ -17,12 +17,12 @@ rust-miniss 是一个最小化的异步运行时，展示了高性能服务器�
 ### 基本用法
 
 ```rust
-use rust_miniss::Runtime;
+use tidelock::Runtime;
 
 fn main() {
     let runtime = Runtime::new();
     runtime.block_on(async {
-        println!("Hello from rust-miniss!");
+        println!("Hello from tidelock!");
     });
 }
 ```
@@ -30,7 +30,7 @@ fn main() {
 ### 多核用法
 
 ```rust
-use rust_miniss::multicore::MultiCoreRuntime;
+use tidelock::multicore::MultiCoreRuntime;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = MultiCoreRuntime::new(Some(4))?; // 4 个 CPU 核心
@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### 定时器工具
 
 ```rust
-use rust_miniss::{timer, Runtime};
+use tidelock::{timer, Runtime};
 use std::time::Duration;
 
 fn main() {
@@ -187,7 +187,7 @@ wrk -t4 -c100 -d30s http://127.0.0.1:8080
 UDP、多核生命周期和 Loom 取消模型均有自动化回归。TLS 根证书平台矩阵、持续多核
 QUIC/UDP 压力和长期性能矩阵仍未完成；这些状态以 `TODO.md` 为准。
 
-确定性模拟器（`rust_miniss::sim`，TigerBeetle/VOPR 风格：虚拟时钟、模拟内核含
+确定性模拟器（`tidelock::sim`，TigerBeetle/VOPR 风格：虚拟时钟、模拟内核含
 管道与持久化内存文件系统、模拟 TCP/UDP 网络与丢包/重复/分区故障、共享世界的
 多 shard 确定性调度与跨核消息/owner 路由清理、故障注入、每回合活锁/静默/记账/
 oracle、种子日程重放与收缩）用 `just sim` 运行，设计与语义映射见
@@ -201,7 +201,7 @@ oracle、种子日程重放与收缩）用 `just sim` 运行，设计与语义�
 
 除了性能，当前差距主要在成熟度和 API 范围，不在核心调度模型：
 
-- 和 monoio、compio 一样，`rust-miniss` 的数据面采用 thread-per-core，
+- 和 monoio、compio 一样，`tidelock` 的数据面采用 thread-per-core，
   不是 Tokio 那种 work-stealing 加透明任务迁移模型。若有跨线程 dispatch 或
   blocking offload，那是显式的操作，不是把已有任务偷偷迁移到另一个核心；
 - 公开 API、生态适配、文档、发布版本和生产案例都比成熟运行时少；

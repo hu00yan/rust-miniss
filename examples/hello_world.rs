@@ -1,4 +1,4 @@
-//! Hello World for rust-miniss — the "smallest correct program" tour.
+//! Hello World for tidelock — the "smallest correct program" tour.
 //!
 //! This example is the entry point of `docs/TUTORIAL.md`. It shows the four
 //! things a miniss program has to get right, in the order you meet them:
@@ -24,14 +24,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crossbeam::channel::{bounded, Receiver, Sender};
-use rust_miniss::sync::mpsc;
-use rust_miniss::MultiCoreRuntime;
+use tidelock::sync::mpsc;
+use tidelock::MultiCoreRuntime;
 
 /// Bounded wait for anything the control plane asks a shard to report back.
 const BOUND: Duration = Duration::from_secs(5);
 
 fn main() {
-    println!("rust-miniss Hello World Example");
+    println!("tidelock Hello World Example");
 
     // ── 1. The runtime is created exactly once, at startup ──────────────────
     let runtime = MultiCoreRuntime::new(Some(1)).unwrap();

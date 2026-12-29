@@ -16,10 +16,10 @@
 mod quiescent;
 
 use quiescent::assert_quiescent;
-use rust_miniss::net::AsyncUdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tidelock::net::AsyncUdpSocket;
 
 /// Bounded promotion of
 /// `stress_test::test_multicore_loaded_shutdown_reclaims_all_state`
@@ -36,13 +36,13 @@ fn loaded_shutdown_with_timer_tasks_reclaims_state_quiescently() {
             runtime
                 .start_on(i % cores, move || async move {
                     while !stop.load(Ordering::Acquire) {
-                        rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                        tidelock::timer::sleep(Duration::from_millis(1)).await;
                     }
                 })
                 .expect("loaded shutdown task admission");
         }
         runtime.block_on(async {
-            rust_miniss::timer::sleep(Duration::from_millis(50)).await;
+            tidelock::timer::sleep(Duration::from_millis(50)).await;
         });
         stop.store(true, Ordering::Release);
     });
@@ -79,7 +79,7 @@ fn pending_udp_shutdown_reclaims_socket_leases_quiescently() {
             let deadline = Instant::now() + Duration::from_secs(2);
             while ready.load(Ordering::Acquire) != 8 {
                 assert!(Instant::now() < deadline, "UDP tasks did not become ready");
-                rust_miniss::timer::sleep(Duration::from_millis(1)).await;
+                tidelock::timer::sleep(Duration::from_millis(1)).await;
             }
         });
     });

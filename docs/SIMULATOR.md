@@ -1,6 +1,6 @@
 # Deterministic simulator
 
-`rust_miniss::sim` is a TigerBeetle/VOPR-inspired deterministic simulator for
+`tidelock::sim` is a TigerBeetle/VOPR-inspired deterministic simulator for
 the single-shard runtime. It runs the **production** event loop
 (`CpuCore::run_one_turn` — task arena, ready/owner queues, wakers, `IoFuture`
 and `ReadinessArm` slot protocols, the timer wheel, `ResourceLedger`) against a

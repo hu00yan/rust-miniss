@@ -12,7 +12,7 @@ Candidate: `b581f63` (host HEAD at verification time; later host commits are doc
 
 | Item | Value |
 |---|---|
-| Host | macOS arm64, repo `/Users/huyan00/mycode/rust-miniss` |
+| Host | macOS arm64, repo `/Users/huyan00/mycode/tidelock` |
 | VM | OrbStack `ubuntu`, arm64 Ubuntu plucky, 7 vCPU, 15 GB RAM, up 1 min at resume |
 | Access | `ssh ubuntu@orb` (OrbStack proxy) |
 | Toolchain in VM | cargo/rustc 1.96.0, just 1.59.0, wrk 4.1.0, taskset, perl, ss |

@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
-use rust_miniss::multicore::MultiCoreRuntime;
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
+use tidelock::multicore::MultiCoreRuntime;
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()

@@ -3,15 +3,15 @@
 //! The connection keeps one owned buffer alive and hands it back and forth
 //! between user space and the kernel.
 
-use rust_miniss::net::AsyncTcpListener;
-use rust_miniss::MultiCoreRuntime;
+use tidelock::net::AsyncTcpListener;
+use tidelock::MultiCoreRuntime;
 
 use std::io;
 use std::net::SocketAddr;
 
-static RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\nHello from rust-miniss";
+static RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: keep-alive\r\n\r\nHello from tidelock";
 
-async fn handle_client(stream: rust_miniss::net::AsyncTcpStream) {
+async fn handle_client(stream: tidelock::net::AsyncTcpStream) {
     let mut buf = Vec::with_capacity(8192);
 
     loop {

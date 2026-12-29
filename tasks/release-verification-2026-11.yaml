@@ -16,10 +16,10 @@ candidate: b581f63  # local HEAD, 61 commits ahead of origin/main
 # tasks/relax-eval.yaml); they are ignored, not touched.
 
 environment:
-  host: macOS (arm64), repo at /Users/huyan00/mycode/rust-miniss
+  host: macOS (arm64), repo at /Users/huyan00/mycode/tidelock
   vm: OrbStack machine "ubuntu" (arm64 Ubuntu plucky, 7 vCPU, 15 GB RAM)
   access: ssh ubuntu@orb (OrbStack ssh-proxy; direct 192.168.139.22:22 is closed)
-  code_transfer: virtiofs mount /mnt/mac/Users/huyan00/mycode/rust-miniss -> git clone inside the VM
+  code_transfer: virtiofs mount /mnt/mac/Users/huyan00/mycode/tidelock -> git clone inside the VM
   toolchain: rustc/cargo 1.96.0, just 1.59.0, wrk, taskset, perl (all preinstalled)
 
 deliverables:

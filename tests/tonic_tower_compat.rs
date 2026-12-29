@@ -12,11 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderValue, Request, Response};
-use rust_miniss::grpc::{
+use tidelock::grpc::{
     DefaultEcho, EchoServer, IntoGrpcResponse, MinissGrpcServer, MinissServerHandle,
     MinissTimeoutLayer, ShardLocalTowerService,
 };
-use rust_miniss::MultiCoreRuntime;
+use tidelock::MultiCoreRuntime;
 use tower::{service_fn, Service, ServiceBuilder, ServiceExt};
 
 fn grpc_ok_body() -> Response<tonic::body::BoxBody> {
@@ -75,7 +75,7 @@ fn service_fn_composes_with_hyper_adapter() {
     });
     let hyper_svc = ShardLocalTowerService::new(svc);
 
-    let runtime = rust_miniss::Runtime::new();
+    let runtime = tidelock::Runtime::new();
     runtime.block_on(async move {
         let resp =
             hyper::service::Service::call(&hyper_svc, Request::new(tonic::body::empty_body()))
@@ -159,7 +159,7 @@ fn error_mapping_into_grpc_status() {
 /// `ServiceExt` combinators work over our shard-local layers.
 #[test]
 fn service_ext_and_layers_compose() {
-    let runtime = rust_miniss::Runtime::new();
+    let runtime = tidelock::Runtime::new();
     runtime.block_on(async {
         let svc = ServiceBuilder::new()
             .layer(MinissTimeoutLayer::new(Duration::from_secs(1)))

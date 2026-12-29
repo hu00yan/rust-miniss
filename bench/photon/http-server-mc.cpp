@@ -1,5 +1,5 @@
 /*
-Photon HTTP perf server, multi-vCPU variant for the rust-miniss comparison.
+Photon HTTP perf server, multi-vCPU variant for the tidelock comparison.
 
 Base: PhotonLibOS examples/perf/http/http-server.cpp (Apache-2.0, Alibaba).
 This file is THEIR benchmark with two additive knobs, following the

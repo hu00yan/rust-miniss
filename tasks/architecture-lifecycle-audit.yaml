@@ -10,7 +10,7 @@ objective: >-
 
 baseline:
   commit: 2d3e6ce
-  branch: reason/rust-miniss-5a59f2a6
+  branch: reason/tidelock-5a59f2a6
 
 architecture_contract:
   - Keep task execution shard-affine; do not add work-stealing or migration.

@@ -128,7 +128,7 @@ fn run_miniss(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> io::Result<()> {
-    let runtime = rust_miniss::multicore::MultiCoreRuntime::new(Some(cores))
+    let runtime = tidelock::multicore::MultiCoreRuntime::new(Some(cores))
         .map_err(|e| io::Error::other(format!("failed to create runtime: {e}")))?;
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -149,7 +149,7 @@ fn run_miniss(
                     }
                 };
 
-                let quic_rt = Arc::new(rust_miniss::quic::MinissQuicRuntime::new(
+                let quic_rt = Arc::new(tidelock::quic::MinissQuicRuntime::new(
                     worker_runtime.clone(),
                 ));
                 let endpoint = match quinn::Endpoint::new(

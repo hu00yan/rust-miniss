@@ -31,7 +31,7 @@ status: done
 - `build.rs` 重写：`Backend` 枚举 + `requested_backend()` + `probed_backend()`；
   Linux < 6.12 与探测失败均回退 epoll（带警告）；`MINISS_IO_BACKEND` 覆盖并对
   非法值/不匹配目标 OS 的值 panic。
-- 验证方式（不是「看着像对」）：`cargo clean -p rust-miniss` 后
+- 验证方式（不是「看着像对」）：`cargo clean -p tidelock` 后
   `cargo check --lib -v`，直接读 rustc 命令行里的 cfg：
   - `MINISS_IO_BACKEND=epoll` → `--cfg 'io_backend="epoll"'`，**无** `has_io_uring`；
   - 缺省（本机 7.2 内核）→ `--cfg has_io_uring --cfg 'io_backend="io_uring"'`。

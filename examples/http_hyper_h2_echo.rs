@@ -22,19 +22,19 @@ use hyper::body::Incoming;
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use rust_miniss::hyper_rt::{
-    gate_http2_handshake, handshake_deadline_expired, HandshakeRole, MinissHyperExecutor,
-    MinissHyperTimer, DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
-};
-use rust_miniss::multicore::MultiCoreRuntime;
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tidelock::hyper_rt::{
+    gate_http2_handshake, handshake_deadline_expired, HandshakeRole, MinissHyperExecutor,
+    MinissHyperTimer, DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
+};
+use tidelock::multicore::MultiCoreRuntime;
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
 
 /// Same 22-byte payload as the minimal-framer `http_echo.rs` response.
-const RESPONSE_BODY: &[u8] = b"Hello from rust-miniss";
+const RESPONSE_BODY: &[u8] = b"Hello from tidelock";
 
 async fn echo_service(_req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let response = Response::builder()
@@ -135,7 +135,7 @@ fn main() -> io::Result<()> {
                 };
 
                 println!(
-                    "rust-miniss http_hyper_h2_echo (hyper http2, h2c) listening on {addr} with {cores} worker cores"
+                    "tidelock http_hyper_h2_echo (hyper http2, h2c) listening on {addr} with {cores} worker cores"
                 );
                 loop {
                     match listener.accept().await {

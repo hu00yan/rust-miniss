@@ -23,14 +23,14 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use rust_miniss::multicore::MultiCoreRuntime;
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
+use tidelock::multicore::MultiCoreRuntime;
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
 
 /// Same 22-byte payload as the minimal-framer `http_echo.rs` response.
-const RESPONSE_BODY: &[u8] = b"Hello from rust-miniss";
+const RESPONSE_BODY: &[u8] = b"Hello from tidelock";
 
 async fn echo_service(_req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let response = Response::builder()
@@ -115,7 +115,7 @@ fn main() -> io::Result<()> {
                 };
 
                 println!(
-                    "rust-miniss http_hyper_echo (hyper http1) listening on {addr} with {cores} worker cores"
+                    "tidelock http_hyper_echo (hyper http1) listening on {addr} with {cores} worker cores"
                 );
                 loop {
                     match listener.accept().await {

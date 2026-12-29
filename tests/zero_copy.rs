@@ -1,9 +1,9 @@
 use futures::io::AsyncReadExt;
-use rust_miniss::net::AsyncTcpStream;
-use rust_miniss::Runtime;
 use std::io::Write;
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
+use tidelock::net::AsyncTcpStream;
+use tidelock::Runtime;
 
 fn accept_ready(listener: &TcpListener) -> std::net::TcpStream {
     let mut pfd = libc::pollfd {
@@ -286,7 +286,7 @@ fn test_tcp_write_zerocopy_cancellation_safety() {
         }
 
         // Drain pending cancellation completions and verify clean resource recovery across both CQEs
-        rust_miniss::cpu::with_io_state(|state| {
+        tidelock::cpu::with_io_state(|state| {
             for _ in 0..10 {
                 let _ = state.io_backend.park(std::time::Duration::from_millis(10));
                 let _ = state.io_backend.drain_completions();

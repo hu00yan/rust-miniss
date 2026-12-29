@@ -2,14 +2,14 @@
 mod tls_flows {
     use futures::io::{AsyncReadExt, AsyncWriteExt};
     use rcgen::generate_simple_self_signed;
-    use rust_miniss::net::AsyncTcpStream;
-    use rust_miniss::tls::TlsStream;
-    use rust_miniss::Runtime as MinissRuntime;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use std::future::Future;
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::time::Duration;
+    use tidelock::net::AsyncTcpStream;
+    use tidelock::tls::TlsStream;
+    use tidelock::Runtime as MinissRuntime;
 
     const CLIENT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -25,14 +25,14 @@ mod tls_flows {
 
         fn block_on<F: Future>(&self, future: F) -> F::Output {
             self.0
-                .block_on(rust_miniss::timer::timeout(CLIENT_TIMEOUT, future))
+                .block_on(tidelock::timer::timeout(CLIENT_TIMEOUT, future))
                 .unwrap_or_else(|_| panic!("TLS client flow exceeded its 4-second bound"))
         }
     }
 
     #[test]
     fn test_tls_compiles() {
-        static_assertions::assert_not_impl_any!(rust_miniss::tls::TlsStream: Send, Sync);
+        static_assertions::assert_not_impl_any!(tidelock::tls::TlsStream: Send, Sync);
     }
 
     fn tls_configs(trust_server: bool) -> (rustls::ServerConfig, rustls::ClientConfig) {
@@ -320,7 +320,7 @@ mod tls_flows {
 
     #[test]
     fn default_client_configuration_negotiates_tls12_with_tls12_only_peer() {
-        use rust_miniss::tls::default_client_config;
+        use tidelock::tls::default_client_config;
 
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let certificate: CertificateDer<'static> = cert.cert.into();
@@ -362,7 +362,7 @@ mod tls_flows {
         });
 
         let runtime = MinissRuntime::new();
-        let client_result = runtime.block_on(rust_miniss::timer::timeout(
+        let client_result = runtime.block_on(tidelock::timer::timeout(
             Duration::from_secs(4),
             async move {
                 let tcp = AsyncTcpStream::connect(addr).await.unwrap();

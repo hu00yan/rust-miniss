@@ -41,8 +41,8 @@ use chaos::{
 };
 use quiescent::QuiescenceGuard;
 
-use rust_miniss::grpc::{DefaultEcho, MinissGrpcClientError, MinissGrpcTransport};
-use rust_miniss::MultiCoreRuntime;
+use tidelock::grpc::{DefaultEcho, MinissGrpcClientError, MinissGrpcTransport};
+use tidelock::MultiCoreRuntime;
 
 /// Bound for one healthy RPC.
 const RPC_BOUND: Duration = Duration::from_secs(10);
@@ -615,7 +615,7 @@ fn grpc_foreign_thread_permit_drop_witness() {
         .start_on(0, move || async move {
             // Created on the owning shard, like `MinissGrpcServer`'s per-core
             // factory does.
-            let layer = rust_miniss::grpc::ShardConcurrencyLimitLayer::new(1);
+            let layer = tidelock::grpc::ShardConcurrencyLimitLayer::new(1);
             let mut service = layer.layer(NullService);
             // Acquire the only permit.
             let acquired = futures::future::poll_fn(|cx| service.poll_ready(cx)).await;
@@ -631,13 +631,13 @@ fn grpc_foreign_thread_permit_drop_witness() {
             // loop run one turn so the routed release is processed. Bounded, so
             // a lost route fails the scenario instead of hanging it.
             while !dropped_on_shard.load(Ordering::Acquire) {
-                rust_miniss::timer::sleep(Duration::from_millis(5)).await;
+                tidelock::timer::sleep(Duration::from_millis(5)).await;
             }
             // Bounded, and shorter than the test thread's own bound, so a lost
             // route reports the assertion below instead of a bare recv timeout.
             let deadline = Instant::now() + Duration::from_secs(2);
             while layer.current() != 0 && Instant::now() < deadline {
-                rust_miniss::timer::sleep(Duration::from_millis(5)).await;
+                tidelock::timer::sleep(Duration::from_millis(5)).await;
             }
             let _ = result_tx.send((layer.current(), layer.routed_releases()));
         })
@@ -648,7 +648,7 @@ fn grpc_foreign_thread_permit_drop_witness() {
         .expect("the shard must hand out the permit-holding service");
     // The foreign-thread drop: the permit's release must now route home.
     drop(service);
-    let unrouted_before = rust_miniss::grpc::unrouted_shard_permit_releases();
+    let unrouted_before = tidelock::grpc::unrouted_shard_permit_releases();
     dropped.store(true, Ordering::Release);
 
     let (current, routed) = result_rx
@@ -669,7 +669,7 @@ fn grpc_foreign_thread_permit_drop_witness() {
          observability half is missing (routed_releases() must count it exactly once)"
     );
     assert_eq!(
-        rust_miniss::grpc::unrouted_shard_permit_releases(),
+        tidelock::grpc::unrouted_shard_permit_releases(),
         unrouted_before,
         "a route existed (the shard's bounded inbox), so the unroutable counter must not move"
     );

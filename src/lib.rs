@@ -1,4 +1,4 @@
-//! rust-miniss: A minimal async runtime inspired by Seastar
+//! tidelock: A minimal async runtime inspired by Seastar
 //!
 //! This crate provides a high-performance async runtime with:
 //! - Thread-per-core architecture (one thread per CPU core)
@@ -9,7 +9,7 @@
 //! # Quick Start
 //!
 //! ```rust,no_run
-//! use rust_miniss::MultiCoreRuntime;
+//! use tidelock::MultiCoreRuntime;
 //!
 //! let runtime = MultiCoreRuntime::new(Some(4)).unwrap();
 //!
@@ -34,7 +34,7 @@
 //!
 //! ```rust,no_run
 //! use std::time::Duration;
-//! use rust_miniss::MultiCoreRuntime;
+//! use tidelock::MultiCoreRuntime;
 //!
 //! let runtime = MultiCoreRuntime::new(Some(4)).unwrap();
 //! runtime

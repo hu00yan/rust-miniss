@@ -64,26 +64,26 @@ classDiagram
 ```
 
 ### 1. 任务与调度（Task & Waker）
-* **[`TaskKey`](file:///Users/huyan00/mycode/rust-miniss/src/waker.rs#L29-L35)**:
+* **[`TaskKey`](file:///Users/huyan00/mycode/tidelock/src/waker.rs#L29-L35)**:
   `64-bit` 复合结构：
   - `runtime_generation: u16`: 运行时世代号（全局递增，用于防止跨 Runtime 实例的任务混淆）；
   - `shard: u16`: 物理 CPU 核心 / Shard 编号；
   - `slot: u16`: 任务在 `TaskArena` 中的槽位索引；
   - `generation: u16`: 该槽位的复用世代号（防止 ABA）。
-* **[`Task`](file:///Users/huyan00/mycode/rust-miniss/src/task.rs)** / **`TaskArena`**:
+* **[`Task`](file:///Users/huyan00/mycode/tidelock/src/task.rs)** / **`TaskArena`**:
   单核本地的任务数组池。每个 Task 持有用户的顶层 `Future`。
 * **`MinissWaker`**:
   将 `TaskId` 编码为标准 `std::task::Waker`，唤醒时将 `TaskId` 推入分片本地的 `ReadyQueue`（无锁 `ArrayQueue`）。
 
 ### 2. 内存与租约（Buffer & Lease）
-* **[`Buffer`](file:///Users/huyan00/mycode/rust-miniss/src/buffer.rs#L20-L25)**:
+* **[`Buffer`](file:///Users/huyan00/mycode/tidelock/src/buffer.rs#L20-L25)**:
   - `inner: ManuallyDrop<Vec<u8>>`: 物理连续内存；
   - `offset: usize`: 硬件对齐偏移（针对 Direct I/O 扇区/页对齐）；
   - `max_publish_len: usize`: 允许向上暴露的最大有效长度；
   - 析构时自动通过 `BUFFER_POOL` 回收到线程本地池（容量上限 256，单 Buffer 最大 64KB），零跨核争用。
-* **[`RentBuffer`](file:///Users/huyan00/mycode/rust-miniss/src/buffer.rs#L31-L34)**:
+* **[`RentBuffer`](file:///Users/huyan00/mycode/tidelock/src/buffer.rs#L31-L34)**:
   多态 Trait（`Into<Buffer> + From<Buffer>`），`Buffer`、`Vec<u8>`、`Box<[u8]>` 及 `RentLease<B, Unsubmitted>` 均实现了该 Trait。
-* **[`DescriptorLease<State>`](file:///Users/huyan00/mycode/rust-miniss/src/lease.rs#L637-L642)**:
+* **[`DescriptorLease<State>`](file:///Users/huyan00/mycode/tidelock/src/lease.rs#L637-L642)**:
   - `RegisteredDescriptor` (`State = DescriptorOpen`): 顶层连接/文件句柄持有，表示空闲可提交；
   - `DescriptorLease` (`State = DescriptorInFlight`): 提交给驱动后由底层持有，内部持 `Arc<OwnedFd>`，即使上层 Socket 在读写中途被 Drop，底层的 OS 文件描述符依然保持开启，直到 CQE/完成事件返回才释放，彻底杜绝操作系统 FD 编号被内核立刻复用导致的 ABA 串门漏洞。
 

@@ -1154,7 +1154,7 @@ async fn serve_h2c_connection<S, B>(
 /// use hyper::body::Incoming;
 /// use hyper::service::service_fn;
 /// use hyper::{Request, Response};
-/// use rust_miniss::{HttpServer, MultiCoreRuntime};
+/// use tidelock::{HttpServer, MultiCoreRuntime};
 ///
 /// # let runtime = MultiCoreRuntime::new(Some(2)).unwrap();
 /// let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -1180,7 +1180,7 @@ async fn serve_h2c_connection<S, B>(
 /// The `factory` produces one cloneable service per shard; each accepted
 /// connection serves with a clone, and connection tasks stay on the accepting
 /// shard (`spawn_local`). The service does **not** need to be `Send`: a
-/// closure holding an `Rc<RefCell<_>>`, a `rust_miniss::sync` primitive or
+/// closure holding an `Rc<RefCell<_>>`, a `tidelock::sync` primitive or
 /// any other shard-local state is accepted as-is. Hyper's connection timer is
 /// wired to [`MinissHyperTimer`], so `http1::Builder`'s header-read timeout
 /// runs on the shard's timer wheel instead of a Tokio reactor.

@@ -146,7 +146,7 @@
   `is_write_vectored() = true`。**没有** wrapper newtype，也**没有**
   `miniss::tokio` namespace；`time`/`task`/`sync` 用 miniss 原名
   （`timer::sleep` / `timer::timeout` / `MultiCoreRuntime::spawn_local` /
-  `rust_miniss::sync`）。
+  `tidelock::sync`）。
 - 监听器/UDP 不做适配器：`tokio::io` 没有 listener/datagram trait 可实现；原生
   `AsyncTcpListener::accept` 与 `AsyncUdpSocket::{recv_from, send_to}` 已是
   async fn 形状，且 `AsyncUdpSocket` 本就 `Send + Sync`。
@@ -243,7 +243,7 @@ tonic::client::Grpc<MinissGrpcTransport>            (src/grpc.rs)
   stash 掉后同一全量跑 1 次通过——这条对照只能说明**不是本 diff 引入**，不能
   说明 flake 消失。结论：findings #66 记录的「一次性」不成立，该用例在**全量
   负载**下可复现。因果面核对：QUIC 走 `quinn::AsyncUdpSocket`（`src/quic.rs`
-  自己的 `MinissUdpSocket`），不经过 `rust_miniss::net::AsyncTcpStream`，且
+  自己的 `MinissUdpSocket`），不经过 `tidelock::net::AsyncTcpStream`，且
   `tokio_io_native` 二进制按字母序在 QUIC 用例之后运行。findings #66 需要一条
   附记，但 `docs/review/runtime-safety-findings.md` 不在本批次 allowed_files
   内，交由 findings 归属线程登记。

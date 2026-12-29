@@ -10,8 +10,8 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use rust_miniss::timer::SleepFuture;
-use rust_miniss::MultiCoreRuntime;
+use tidelock::timer::SleepFuture;
+use tidelock::MultiCoreRuntime;
 
 /// Poll `sleep` exactly once so it registers on the current thread's timer
 /// wheel, then hand the registered future back for the caller to move/drop.
@@ -96,7 +96,7 @@ fn naturally_expired_timer_leaves_no_residual() {
 
     runtime
         .start_on(0, move || async move {
-            rust_miniss::timer::sleep(Duration::from_millis(50)).await;
+            tidelock::timer::sleep(Duration::from_millis(50)).await;
             tx.send(()).expect("test channel");
         })
         .expect("spawn failed");
@@ -119,8 +119,8 @@ fn naturally_expired_timer_leaves_no_residual() {
 /// A foreign drop must never interpret that identity against the current wheel.
 #[test]
 fn foreign_sleep_drop_does_not_cancel_colliding_local_timer() {
-    use rust_miniss::cpu::{CpuIoState, RuntimeContextGuard};
-    use rust_miniss::timer::TimerWheel;
+    use tidelock::cpu::{CpuIoState, RuntimeContextGuard};
+    use tidelock::timer::TimerWheel;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let owner = std::thread::spawn(move || {
         let io = CpuIoState::default();

@@ -48,13 +48,13 @@ use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 
-use rust_miniss::grpc::{
+use tidelock::grpc::{
     Echo, EchoRequest, EchoResponse, EchoServer, MinissGrpcServer, MinissServerHandle,
     ShardConcurrencyLimitLayer,
 };
-use rust_miniss::hyper_rt::{MinissHyperExecutor, MinissHyperTimer};
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-use rust_miniss::MultiCoreRuntime;
+use tidelock::hyper_rt::{MinissHyperExecutor, MinissHyperTimer};
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+use tidelock::MultiCoreRuntime;
 
 use crate::quiescent::QuiescenceGuard;
 
@@ -78,7 +78,7 @@ const STARTUP_BOUND: Duration = Duration::from_secs(10);
 /// `examples/http_hyper_h2_echo.rs`. The `http_hyper_h2_echo` shape is
 /// reproduced here (in-process, so the chaos suite owns its lifetime).
 #[allow(dead_code)] // consumed by tests/chaos_harness_http.rs
-pub const HTTP_ECHO_BODY: &[u8] = b"Hello from rust-miniss";
+pub const HTTP_ECHO_BODY: &[u8] = b"Hello from tidelock";
 
 /// The `MINISS_CHAOS=1` gate. Returns `false` (and says why) when the suite is
 /// compiled and run by an ordinary `cargo test`/`just test-regular` pass, which
@@ -215,11 +215,11 @@ pub struct ChaosHttpServer {
 #[allow(dead_code)] // consumed by tests/chaos_harness_http.rs
 impl ChaosHttpServer {
     /// Start the echo server with the production handshake deadline
-    /// ([`rust_miniss::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE`]).
+    /// ([`tidelock::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE`]).
     pub fn start(cores: usize) -> io::Result<ChaosHttpServer> {
         Self::start_with_handshake_deadline(
             cores,
-            rust_miniss::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
+            tidelock::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE,
         )
     }
 
@@ -369,10 +369,8 @@ async fn serve_http_connection(
 ) {
     let mut builder = http2::Builder::new(executor);
     builder.timer(MinissHyperTimer);
-    let (stream, handshake) = rust_miniss::hyper_rt::gate_http2_handshake(
-        stream,
-        rust_miniss::hyper_rt::HandshakeRole::Server,
-    );
+    let (stream, handshake) =
+        tidelock::hyper_rt::gate_http2_handshake(stream, tidelock::hyper_rt::HandshakeRole::Server);
     let conn = builder.serve_connection(stream, service_fn(echo_service));
     tokio::pin!(conn);
     tokio::select! {
@@ -381,7 +379,7 @@ async fn serve_http_connection(
         }
         // Pending forever once the handshake completed: this evicts unfinished
         // handshakes only, never an established-but-idle connection.
-        _ = rust_miniss::hyper_rt::handshake_deadline_expired(&handshake, handshake_deadline) => {
+        _ = tidelock::hyper_rt::handshake_deadline_expired(&handshake, handshake_deadline) => {
             eprintln!(
                 "[chaos-observation] evicting an unfinished HTTP/2 handshake after                  {handshake_deadline:?} (handshake deadline, findings #70)"
             );
@@ -464,7 +462,7 @@ impl Echo for InstrumentedEcho {
     ) -> Result<tonic::Response<EchoResponse>, tonic::Status> {
         let _inflight = InflightGuard::enter(self.clone());
         if !self.delay.is_zero() {
-            rust_miniss::timer::sleep(self.delay).await;
+            tidelock::timer::sleep(self.delay).await;
         }
         let message = request.into_inner().message;
         Ok(tonic::Response::new(EchoResponse { message }))

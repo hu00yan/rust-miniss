@@ -13,10 +13,10 @@ use crate::quiescent;
 
 use quic_sim::{SimFaultSchedule, SimNetwork};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rust_miniss::quic::{AcceptDecision, QuicAcceptor, QuicLimits};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::sync::Arc;
 use std::time::Duration;
+use tidelock::quic::{AcceptDecision, QuicAcceptor, QuicLimits};
 
 const CAP: usize = 2;
 const ATTEMPTS: usize = 5;
@@ -516,7 +516,7 @@ fn inv2_idle_timeout_reclaims_slot_sim() {
 fn inv2_cap_enforced_and_accounted_real() {
     let guard = quiescent::QuiescenceGuard::start(Some(1));
     let runtime = Arc::clone(guard.runtime());
-    let app = rust_miniss::Runtime::new();
+    let app = tidelock::Runtime::new();
     let (cert, key) = certs();
     let limits = Arc::new(QuicLimits {
         max_connections: CAP,
@@ -524,9 +524,8 @@ fn inv2_cap_enforced_and_accounted_real() {
     });
 
     let outcome = app.block_on(async {
-        let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-            rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
-        );
+        let quic_runtime: Arc<dyn quinn::Runtime> =
+            Arc::new(tidelock::quic::MinissQuicRuntime::new(Arc::clone(&runtime)));
         let server = quinn::Endpoint::new(
             Default::default(),
             Some(sim_server_config(
@@ -567,8 +566,8 @@ fn inv2_cap_enforced_and_accounted_real() {
                     }
                     let _ = hold_rx.await;
                     // Closure propagation, then reclaim, then report.
-                    rust_miniss::timer::timeout(Duration::from_millis(20), async {
-                        rust_miniss::timer::sleep(Duration::from_millis(20)).await;
+                    tidelock::timer::timeout(Duration::from_millis(20), async {
+                        tidelock::timer::sleep(Duration::from_millis(20)).await;
                     })
                     .await
                     .ok();
@@ -582,7 +581,7 @@ fn inv2_cap_enforced_and_accounted_real() {
         for _ in 0..ATTEMPTS {
             let client = client_endpoint.clone();
             clients.push(async move {
-                let handshake = rust_miniss::timer::timeout(
+                let handshake = tidelock::timer::timeout(
                     SCENARIO_BOUND,
                     client.connect(server_addr, "localhost").expect("connect"),
                 )
@@ -590,22 +589,20 @@ fn inv2_cap_enforced_and_accounted_real() {
                 if let Ok(Ok(connection)) = handshake {
                     // Hold until the scenario tears down.
                     let _ =
-                        rust_miniss::timer::timeout(Duration::from_secs(2), connection.closed())
-                            .await;
+                        tidelock::timer::timeout(Duration::from_secs(2), connection.closed()).await;
                     drop(connection);
                 }
             });
         }
-        let _ =
-            rust_miniss::timer::timeout(SCENARIO_BOUND, futures::future::join_all(clients)).await;
+        let _ = tidelock::timer::timeout(SCENARIO_BOUND, futures::future::join_all(clients)).await;
 
         server.close(0u32.into(), b"inv2 real done");
         server.close(0u32.into(), b"inv2 real done");
         client_endpoint.close(0u32.into(), b"inv2 real done");
-        let _ = rust_miniss::timer::timeout(SCENARIO_BOUND, server.wait_idle()).await;
-        let _ = rust_miniss::timer::timeout(SCENARIO_BOUND, client_endpoint.wait_idle()).await;
+        let _ = tidelock::timer::timeout(SCENARIO_BOUND, server.wait_idle()).await;
+        let _ = tidelock::timer::timeout(SCENARIO_BOUND, client_endpoint.wait_idle()).await;
         let _ = hold_tx.send(());
-        rust_miniss::timer::timeout(SCENARIO_BOUND, verdict_rx)
+        tidelock::timer::timeout(SCENARIO_BOUND, verdict_rx)
             .await
             .expect("acceptor verdict bounded")
             .expect("verdict delivered")
@@ -648,7 +645,7 @@ fn inv4_metrics_fold_and_generator_truth() {
     let _publish_guard = set_publish_min_ms("0");
     let guard = quiescent::QuiescenceGuard::start(Some(2));
     let runtime = Arc::clone(guard.runtime());
-    let app = rust_miniss::Runtime::new();
+    let app = tidelock::Runtime::new();
     const SHARDS: usize = 2;
     const CLIENTS_PER_SHARD: usize = 2;
     const PAYLOAD: usize = 1000;
@@ -677,9 +674,8 @@ fn inv4_metrics_fold_and_generator_truth() {
                 let cert = cert.clone();
                 let key = key.clone_key();
                 let limits = Arc::clone(&limits);
-                let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-                    rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
-                );
+                let quic_runtime: Arc<dyn quinn::Runtime> =
+                    Arc::new(tidelock::quic::MinissQuicRuntime::new(Arc::clone(&runtime)));
                 move || async move {
                     let server = quinn::Endpoint::new(
                         Default::default(),
@@ -727,9 +723,8 @@ fn inv4_metrics_fold_and_generator_truth() {
         runtime
             .start_on(shard, {
                 let cert = cert.clone();
-                let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(
-                    rust_miniss::quic::MinissQuicRuntime::new(Arc::clone(&runtime)),
-                );
+                let quic_runtime: Arc<dyn quinn::Runtime> =
+                    Arc::new(tidelock::quic::MinissQuicRuntime::new(Arc::clone(&runtime)));
                 move || async move {
                     let addr = addr_rx.await.expect("server address delivered");
                     let mut client = quinn::Endpoint::new(
@@ -744,7 +739,7 @@ fn inv4_metrics_fold_and_generator_truth() {
                         sim_transport(HOLD_IDLE, Some(KEEP_ALIVE)),
                     ));
                     for _ in 0..CLIENTS_PER_SHARD {
-                        let connection = rust_miniss::timer::timeout(
+                        let connection = tidelock::timer::timeout(
                             SCENARIO_BOUND,
                             client.connect(addr, "localhost").expect("connect"),
                         )
@@ -774,7 +769,7 @@ fn inv4_metrics_fold_and_generator_truth() {
     // thread-safe) so the acceptor loops drain and report.
     let (server_handles, view, verdicts) = app.block_on(async {
         for done in client_done_rxs {
-            rust_miniss::timer::timeout(SCENARIO_BOUND, done)
+            tidelock::timer::timeout(SCENARIO_BOUND, done)
                 .await
                 .expect("client shard task bounded")
                 .expect("client shard task completed");
@@ -790,7 +785,7 @@ fn inv4_metrics_fold_and_generator_truth() {
         let mut verdicts = Vec::new();
         for verdict_rx in verdict_rxs {
             verdicts.push(
-                rust_miniss::timer::timeout(SCENARIO_BOUND, verdict_rx)
+                tidelock::timer::timeout(SCENARIO_BOUND, verdict_rx)
                     .await
                     .expect("acceptor verdict bounded")
                     .expect("acceptor verdict delivered"),
@@ -879,7 +874,7 @@ fn inv4_metrics_fold_and_generator_truth() {
 /// sim observes stays inside the documented per-endpoint memory formula.
 #[test]
 fn inv7_profile_bounds_sim() {
-    use rust_miniss::quic::profile::{
+    use tidelock::quic::profile::{
         memory_bound_bytes, recommended_transport_config, QuicSocketBuffers,
     };
 
@@ -915,7 +910,7 @@ fn inv7_profile_bounds_sim() {
             // by the profile windows.
             let server_task = async move {
                 let mut acceptor =
-                    QuicAcceptor::new(server, Arc::new(rust_miniss::quic::QuicLimits::default()));
+                    QuicAcceptor::new(server, Arc::new(tidelock::quic::QuicLimits::default()));
                 let mut bodies = Vec::new();
                 for _ in 0..2 {
                     let connection = acceptor.next_connection().await.expect("connection");
@@ -984,16 +979,16 @@ fn inv7_profile_bounds_sim() {
 /// kernel reports doubled SO_SNDBUF values, macOS the requested ones).
 #[test]
 fn socket_buffers_are_configurable() {
-    use rust_miniss::quic::profile::QuicSocketBuffers;
     use std::os::fd::AsRawFd;
+    use tidelock::quic::profile::QuicSocketBuffers;
 
-    let runtime = rust_miniss::MultiCoreRuntime::new(Some(1)).expect("runtime");
+    let runtime = tidelock::MultiCoreRuntime::new(Some(1)).expect("runtime");
     let configured = QuicSocketBuffers {
         send_bytes: 1024 * 1024,
         recv_bytes: 2 * 1024 * 1024,
     };
     let quic_runtime =
-        rust_miniss::quic::MinissQuicRuntime::with_socket_buffers(Arc::clone(&runtime), configured);
+        tidelock::quic::MinissQuicRuntime::with_socket_buffers(Arc::clone(&runtime), configured);
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
     let wrapped =
         quinn::Runtime::wrap_udp_socket(&quic_runtime, socket.try_clone().expect("clone"))

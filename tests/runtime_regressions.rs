@@ -1,7 +1,7 @@
-use rust_miniss::multicore::RuntimeTerminationSnapshot;
-use rust_miniss::{AsyncFile, Executor, MultiCoreRuntime, Runtime, TaskError};
 use std::sync::Arc;
 use std::time::Duration;
+use tidelock::multicore::RuntimeTerminationSnapshot;
+use tidelock::{AsyncFile, Executor, MultiCoreRuntime, Runtime, TaskError};
 
 /// Keep worker cleanup ahead of assertions.  Dropping a live runtime joins
 /// workers, so an assertion panic must first send the bounded force-shutdown
@@ -123,8 +123,8 @@ fn async_file_sync_data_completes_after_write() {
 #[test]
 #[cfg(all(target_os = "linux", io_backend = "io_uring"))]
 fn tcp_read_rent_reads_into_empty_capacity_buffer() {
-    use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
     use std::net::SocketAddr;
+    use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
 
     let runtime = Runtime::new();
 
@@ -162,9 +162,9 @@ fn tcp_read_rent_reads_into_empty_capacity_buffer() {
 fn tcp_accept_multishot_completes_after_delayed_connect() {
     use futures::future::{select, Either};
     use futures::pin_mut;
-    use rust_miniss::net::AsyncTcpListener;
     use std::net::{SocketAddr, TcpStream};
     use std::thread;
+    use tidelock::net::AsyncTcpListener;
 
     let runtime = Runtime::new();
 
@@ -179,7 +179,7 @@ fn tcp_accept_multishot_completes_after_delayed_connect() {
         });
 
         let accept = listener.accept();
-        let timeout = rust_miniss::sleep(Duration::from_secs(1));
+        let timeout = tidelock::sleep(Duration::from_secs(1));
         pin_mut!(accept);
         pin_mut!(timeout);
 
@@ -200,9 +200,9 @@ fn tcp_accept_multishot_completes_after_delayed_connect() {
 #[test]
 #[cfg(all(target_os = "linux", io_backend = "io_uring"))]
 fn tcp_accept_multishot_rearms_for_a_bounded_burst() {
-    use rust_miniss::net::AsyncTcpListener;
     use std::net::{SocketAddr, TcpStream};
     use std::thread;
+    use tidelock::net::AsyncTcpListener;
 
     const CLIENTS: usize = 64;
     let runtime = Runtime::new();
@@ -220,7 +220,7 @@ fn tcp_accept_multishot_rearms_for_a_bounded_burst() {
             .collect::<Vec<_>>();
 
         for _ in 0..CLIENTS {
-            let accepted = rust_miniss::timer::timeout(Duration::from_secs(1), listener.accept())
+            let accepted = tidelock::timer::timeout(Duration::from_secs(1), listener.accept())
                 .await
                 .expect("accept burst timed out")
                 .expect("accept burst failed");
@@ -235,9 +235,9 @@ fn tcp_accept_multishot_rearms_for_a_bounded_burst() {
 #[test]
 #[cfg(all(target_os = "linux", io_backend = "io_uring"))]
 fn tcp_multishot_accept_shutdown_drains_pending_listener() {
-    use rust_miniss::net::AsyncTcpListener;
     use std::net::{SocketAddr, TcpStream};
     use std::thread;
+    use tidelock::net::AsyncTcpListener;
 
     const CLIENTS: usize = 64;
     let runtime = MultiCoreRuntime::new(Some(1)).expect("runtime");
@@ -286,9 +286,9 @@ fn tcp_multishot_accept_shutdown_drains_pending_listener() {
 #[test]
 #[cfg(all(target_os = "linux", io_backend = "io_uring"))]
 fn tcp_multishot_accept_reclaims_multiple_overflow_bursts_on_listener_drop() {
-    use rust_miniss::net::AsyncTcpListener;
     use std::net::{SocketAddr, TcpStream};
     use std::thread;
+    use tidelock::net::AsyncTcpListener;
 
     const BURSTS: usize = 3;
     const CLIENTS_PER_BURST: usize = 128;
@@ -309,7 +309,7 @@ fn tcp_multishot_accept_reclaims_multiple_overflow_bursts_on_listener_drop() {
             let (stream, _) = listener.accept().await.expect("arm multishot accept");
             drop(stream);
             armed_tx.send(()).expect("accept arm signal");
-            rust_miniss::timer::sleep(Duration::from_millis(500)).await;
+            tidelock::timer::sleep(Duration::from_millis(500)).await;
             drop(listener);
         })
         .expect("admit overflow accept task");
@@ -350,8 +350,8 @@ fn tcp_multishot_accept_reclaims_multiple_overflow_bursts_on_listener_drop() {
 #[cfg(all(target_os = "linux", io_backend = "io_uring"))]
 fn tcp_pending_read_drop_is_drained_before_late_data_arrives() {
     use futures::io::{AsyncReadExt, AsyncWriteExt};
-    use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
     use std::net::SocketAddr;
+    use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
 
     let runtime = Runtime::new();
     runtime.block_on(async {
@@ -363,14 +363,13 @@ fn tcp_pending_read_drop_is_drained_before_late_data_arrives() {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buffer = [0u8; 4];
             let result =
-                rust_miniss::timer::timeout(Duration::from_millis(20), stream.read(&mut buffer))
-                    .await;
+                tidelock::timer::timeout(Duration::from_millis(20), stream.read(&mut buffer)).await;
             assert!(result.is_err(), "read completed before the late write");
         };
 
         let client = async move {
             let mut stream = AsyncTcpStream::connect(addr).await.unwrap();
-            rust_miniss::sleep(Duration::from_millis(50)).await;
+            tidelock::sleep(Duration::from_millis(50)).await;
             stream.write_all(b"late").await.unwrap();
         };
 
@@ -386,7 +385,7 @@ fn multicore_spawned_timer_future_completes() {
     guard
         .runtime()
         .start_on(0, move || async move {
-            rust_miniss::sleep(Duration::from_millis(5)).await;
+            tidelock::sleep(Duration::from_millis(5)).await;
             tx.send(()).expect("send completion");
         })
         .expect("spawn");
@@ -401,7 +400,7 @@ fn multicore_block_on_drives_timer_future() {
     let guard = RuntimeGuard::new(MultiCoreRuntime::new(Some(1)).expect("runtime"));
 
     let result = guard.runtime().block_on(async {
-        rust_miniss::sleep(Duration::from_millis(5)).await;
+        tidelock::sleep(Duration::from_millis(5)).await;
         7
     });
 
@@ -454,7 +453,7 @@ fn multicore_loaded_timer_shutdown_publishes_zero_termination_snapshot() {
         guard
             .runtime()
             .start_on(task_number % cores, move || async move {
-                rust_miniss::sleep(Duration::from_millis((task_number % 4 + 1) as u64)).await;
+                tidelock::sleep(Duration::from_millis((task_number % 4 + 1) as u64)).await;
                 tx.send(task_number)
                     .expect("completion receiver remains live");
             })
@@ -490,8 +489,8 @@ fn multicore_loaded_timer_shutdown_publishes_zero_termination_snapshot() {
 fn async_read_that_waits_returns_the_full_payload_over_several_waits() {
     use futures::future::join;
     use futures::io::{AsyncReadExt, AsyncWriteExt};
-    use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
     use std::net::SocketAddr;
+    use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
 
     let runtime = Runtime::new();
 
@@ -517,7 +516,7 @@ fn async_read_that_waits_returns_the_full_payload_over_several_waits() {
         let client = async {
             let mut stream = AsyncTcpStream::connect(addr).await.unwrap();
             for chunk in ["first", "second", "third"] {
-                rust_miniss::sleep(Duration::from_millis(50)).await;
+                tidelock::sleep(Duration::from_millis(50)).await;
                 stream.write_all(chunk.as_bytes()).await.unwrap();
             }
         };
@@ -528,15 +527,15 @@ fn async_read_that_waits_returns_the_full_payload_over_several_waits() {
 
 #[cfg(target_os = "linux")]
 mod completion_connect_tests {
-    use rust_miniss::cpu::{test_io_state, RuntimeContextGuard};
-    use rust_miniss::io::{CompletionKind, IoError, IoProvider, IoToken, Op};
-    use rust_miniss::net::{socket_addr_len, socket_addr_to_storage, AsyncTcpStream};
-    use rust_miniss::timer::TimerWheel;
     use std::cell::Cell;
     use std::future::Future;
     use std::net::TcpListener;
     use std::rc::Rc;
     use std::task::{Context, Poll};
+    use tidelock::cpu::{test_io_state, RuntimeContextGuard};
+    use tidelock::io::{CompletionKind, IoError, IoProvider, IoToken, Op};
+    use tidelock::net::{socket_addr_len, socket_addr_to_storage, AsyncTcpStream};
+    use tidelock::timer::TimerWheel;
 
     type SyscallResultCell = Rc<Cell<Option<(i32, Option<i32>)>>>;
 
@@ -639,9 +638,9 @@ mod completion_connect_tests {
 
 #[cfg(target_os = "macos")]
 mod macos_sigpipe_tests {
-    use rust_miniss::net::AsyncTcpStream;
     use std::net::TcpStream;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use tidelock::net::AsyncTcpStream;
 
     #[test]
     fn created_tcp_streams_disable_sigpipe() {
@@ -672,10 +671,10 @@ mod macos_sigpipe_tests {
 
 #[cfg(target_os = "linux")]
 mod sigpipe_tests {
-    use rust_miniss::net::{try_write, try_write_vectored};
     use std::io::IoSlice;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::process::Command;
+    use tidelock::net::{try_write, try_write_vectored};
 
     const CHILD_MODE: &str = "RUST_MINISS_SIGPIPE_CHILD_MODE";
 
@@ -732,14 +731,14 @@ mod sigpipe_tests {
 }
 
 mod canceled_accept_tests {
-    use rust_miniss::cpu::{test_io_state, RuntimeContextGuard};
-    use rust_miniss::io::{CompletionKind, IoError, IoProvider, IoToken, Op};
-    use rust_miniss::net::AsyncTcpListener;
-    use rust_miniss::timer::TimerWheel;
     use std::cell::Cell;
     use std::future::Future;
     use std::rc::Rc;
     use std::task::{Context, Poll};
+    use tidelock::cpu::{test_io_state, RuntimeContextGuard};
+    use tidelock::io::{CompletionKind, IoError, IoProvider, IoToken, Op};
+    use tidelock::net::AsyncTcpListener;
+    use tidelock::timer::TimerWheel;
 
     struct AcceptBackend {
         submissions: Rc<Cell<usize>>,
@@ -801,16 +800,16 @@ mod canceled_accept_tests {
 }
 
 mod borrowed_repoll_tests {
-    use rust_miniss::cpu::{test_io_state, RuntimeContextGuard};
-    use rust_miniss::io::{
-        CompletionKind, DescriptorLease, IoError, IoProvider, IoToken, Op, RegisteredDescriptor,
-    };
-    use rust_miniss::net::borrowed::BorrowedRead;
-    use rust_miniss::timer::TimerWheel;
     use std::cell::RefCell;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::rc::Rc;
     use std::task::{Context, Poll};
+    use tidelock::cpu::{test_io_state, RuntimeContextGuard};
+    use tidelock::io::{
+        CompletionKind, DescriptorLease, IoError, IoProvider, IoToken, Op, RegisteredDescriptor,
+    };
+    use tidelock::net::borrowed::BorrowedRead;
+    use tidelock::timer::TimerWheel;
 
     #[derive(Default)]
     struct BackendState {
@@ -948,7 +947,7 @@ mod borrowed_repoll_tests {
             if let Some(waker) = io_state.insert_completed_and_take_waker(
                 token,
                 Ok(CompletionKind::ReadRent {
-                    buffer: rust_miniss::Buffer::from_slice(b"data"),
+                    buffer: tidelock::Buffer::from_slice(b"data"),
                 }),
             ) {
                 drop(waker);
@@ -1009,8 +1008,7 @@ fn accept_fin_closed_client_payload_is_still_delivered() {
     let runtime = Runtime::new();
     runtime.block_on(async {
         let mut listener =
-            rust_miniss::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .unwrap();
+            tidelock::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
         let server_addr = listener.local_addr().unwrap();
 
         let spawn_result = std::thread::spawn(move || {
@@ -1023,7 +1021,7 @@ fn accept_fin_closed_client_payload_is_still_delivered() {
 
         let (server_stream, _) = listener.accept().await.expect("accept fin-closed client");
         let (n, buf) = server_stream
-            .read_rent(rust_miniss::Buffer::with_capacity(32))
+            .read_rent(tidelock::Buffer::with_capacity(32))
             .await
             .expect("read fin payload");
         assert_eq!(&buf[..n], FIN_PAYLOAD);
@@ -1039,8 +1037,7 @@ fn accept_transient_client_rst_does_not_break_listener() {
     let runtime = Runtime::new();
     runtime.block_on(async {
         let mut listener =
-            rust_miniss::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .unwrap();
+            tidelock::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
         let server_addr = listener.local_addr().unwrap();
 
         // 1. Transient aborts: 5 clients connect, set SO_LINGER(0) and abort before accept().
@@ -1059,7 +1056,7 @@ fn accept_transient_client_rst_does_not_break_listener() {
 
         let (server_stream, _) = listener.accept().await.expect("accept probe");
         let (n, buf) = server_stream
-            .read_rent(rust_miniss::Buffer::with_capacity(32))
+            .read_rent(tidelock::Buffer::with_capacity(32))
             .await
             .expect("read probe");
         assert_eq!(&buf[..n], b"PING");
@@ -1090,17 +1087,17 @@ fn completion_arriving_during_another_wait_is_kept_for_the_next_read() {
     guard
         .runtime()
         .start_on(0, move || async move {
-            let mut stream = rust_miniss::AsyncTcpStream::connect(addr)
+            let mut stream = tidelock::AsyncTcpStream::connect(addr)
                 .await
                 .expect("connect");
             let mut buf = [0u8; 16];
-            let first = rust_miniss::timeout(Duration::from_millis(30), stream.read(&mut buf))
+            let first = tidelock::timeout(Duration::from_millis(30), stream.read(&mut buf))
                 .await
                 .is_err();
             // The bytes arrive while the task sleeps here, not while it awaits
             // the read.
-            rust_miniss::sleep(Duration::from_millis(200)).await;
-            let second = rust_miniss::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+            tidelock::sleep(Duration::from_millis(200)).await;
+            let second = tidelock::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
             tx.send((first, second.map(|r| r.map(|n| buf[..n].to_vec()))))
                 .expect("send result");
         })
@@ -1148,7 +1145,7 @@ fn concurrent_reads_through_a_wrapper_future_all_complete() {
             let mut streams = Vec::new();
             for _ in 0..CONNECTIONS {
                 streams.push(
-                    rust_miniss::AsyncTcpStream::connect(addr)
+                    tidelock::AsyncTcpStream::connect(addr)
                         .await
                         .expect("connect"),
                 );
@@ -1162,7 +1159,7 @@ fn concurrent_reads_through_a_wrapper_future_all_complete() {
                 .collect();
             let mut completed = 0usize;
             while let Ok(Some(result)) =
-                rust_miniss::timeout(Duration::from_secs(2), pending.next()).await
+                tidelock::timeout(Duration::from_secs(2), pending.next()).await
             {
                 result.expect("read");
                 completed += 1;
@@ -1198,10 +1195,10 @@ fn spawn_admits_every_task_after_the_slot_field_wraps() {
                     })
                     .expect("spawn");
                 if index % 64 == 0 {
-                    rust_miniss::sleep(Duration::from_micros(1)).await;
+                    tidelock::sleep(Duration::from_micros(1)).await;
                 }
             }
-            rust_miniss::sleep(Duration::from_millis(500)).await;
+            tidelock::sleep(Duration::from_millis(500)).await;
             tx.send(counter.load(std::sync::atomic::Ordering::Relaxed))
                 .expect("send count");
             std::future::pending::<()>().await;

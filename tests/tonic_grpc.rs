@@ -1,4 +1,4 @@
-//! Integration and DST tests for Tonic gRPC over rust-miniss thread-per-core runtime.
+//! Integration and DST tests for Tonic gRPC over tidelock thread-per-core runtime.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -10,14 +10,14 @@ use futures::future;
 use http::Request;
 use prost::Message;
 
-use rust_miniss::compat::FuturesAsyncReadCompatExt;
-use rust_miniss::grpc::{
+use tidelock::compat::FuturesAsyncReadCompatExt;
+use tidelock::grpc::{
     serve_grpc_connection, DefaultEcho, Echo, EchoRequest, EchoResponse, EchoServer,
     MinissTimeoutLayer,
 };
-use rust_miniss::net::fault::{FaultInjector, FaultTcpStream, SocketFault};
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-use rust_miniss::{MultiCoreRuntime, Runtime};
+use tidelock::net::fault::{FaultInjector, FaultTcpStream, SocketFault};
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+use tidelock::{MultiCoreRuntime, Runtime};
 
 fn encode_grpc_message<M: Message>(msg: &M) -> Bytes {
     let mut buf = BytesMut::new();
@@ -138,7 +138,7 @@ fn tonic_grpc_unary_echo_over_miniss() {
                     sender.send_request(request, false).expect("send request");
                 send_stream.send_data(body_bytes, true).expect("send data");
 
-                let response = rust_miniss::timer::timeout(Duration::from_secs(3), resp_fut)
+                let response = tidelock::timer::timeout(Duration::from_secs(3), resp_fut)
                     .await
                     .expect("response timed out")
                     .expect("response future");
@@ -217,7 +217,7 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
             let client_res = async move {
                 let stream = AsyncTcpStream::connect(addr).await.expect("connect");
                 let handshake = h2::client::Builder::new().handshake::<_, Bytes>(stream.compat());
-                match rust_miniss::timer::timeout(Duration::from_secs(2), handshake).await {
+                match tidelock::timer::timeout(Duration::from_secs(2), handshake).await {
                     Ok(Ok((mut sender, conn))) => {
                         let conn_task = async move {
                             let _ = conn.await;
@@ -241,7 +241,7 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
                     }
                 }
             };
-            rust_miniss::timer::timeout(Duration::from_secs(3), client_res)
+            tidelock::timer::timeout(Duration::from_secs(3), client_res)
                 .await
                 .expect("reset sub-test did not hang");
         }
@@ -257,7 +257,7 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
                     request: tonic::Request<EchoRequest>,
                 ) -> Result<tonic::Response<EchoResponse>, tonic::Status> {
                     // Sleep for 60ms, which exceeds the 20ms timeout layer
-                    rust_miniss::timer::sleep(Duration::from_millis(60)).await;
+                    tidelock::timer::sleep(Duration::from_millis(60)).await;
                     Ok(tonic::Response::new(EchoResponse {
                         message: request.into_inner().message,
                     }))
@@ -284,9 +284,8 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
                             let timeout_layer = MinissTimeoutLayer::new(Duration::from_millis(20));
                             let timed_echo = timeout_layer.layer(EchoServer::new(SlowEcho));
 
-                            let builder =
-                                rust_miniss::grpc::grpc_http2_builder(shard_runtime.clone());
-                            let svc = rust_miniss::grpc::TonicRoutesService::new(timed_echo);
+                            let builder = tidelock::grpc::grpc_http2_builder(shard_runtime.clone());
+                            let svc = tidelock::grpc::TonicRoutesService::new(timed_echo);
                             let conn = builder.serve_connection(stream, svc);
 
                             let _ = future::select(Box::pin(conn), done_rx).await;
@@ -319,7 +318,7 @@ fn tonic_grpc_injected_fault_reset_and_timeout() {
                 let (resp_fut, mut send_stream) = sender.send_request(request, false).unwrap();
                 send_stream.send_data(body_bytes, true).unwrap();
 
-                let resp_res = rust_miniss::timer::timeout(Duration::from_secs(2), resp_fut)
+                let resp_res = tidelock::timer::timeout(Duration::from_secs(2), resp_fut)
                     .await
                     .expect("response arrived before client timeout");
 
@@ -427,7 +426,7 @@ fn tonic_grpc_injected_fault_delay_recovery() {
             let (resp_fut, mut send_stream) = sender.send_request(request, false).unwrap();
             send_stream.send_data(body_bytes, true).unwrap();
 
-            let response = rust_miniss::timer::timeout(Duration::from_secs(3), resp_fut)
+            let response = tidelock::timer::timeout(Duration::from_secs(3), resp_fut)
                 .await
                 .expect("response arrived before timeout")
                 .expect("response ok");
@@ -560,7 +559,7 @@ fn tonic_grpc_multicore_reuseport_accept_loop() {
                     let (resp_fut, mut send_stream) = sender.send_request(request, false).unwrap();
                     send_stream.send_data(body, true).unwrap();
 
-                    let response = rust_miniss::timer::timeout(Duration::from_secs(3), resp_fut)
+                    let response = tidelock::timer::timeout(Duration::from_secs(3), resp_fut)
                         .await
                         .expect("response arrived")
                         .expect("response ok");
@@ -603,7 +602,7 @@ fn tonic_grpc_server_guard_panic_safety_cleanup() {
 #[test]
 fn test_hyper_executor_load_shed_on_spawn_failure() {
     let io_runtime = MultiCoreRuntime::new(Some(1)).expect("io runtime");
-    let executor = rust_miniss::hyper_rt::MinissHyperExecutor::new(io_runtime.clone());
+    let executor = tidelock::hyper_rt::MinissHyperExecutor::new(io_runtime.clone());
 
     // Shut down runtime so spawn fails
     io_runtime
@@ -640,7 +639,7 @@ fn miniss_timeout_layer_times_out_slow_requests() {
 
         fn call(&mut self, _req: ()) -> Self::Future {
             Box::pin(async {
-                rust_miniss::timer::sleep(Duration::from_millis(150)).await;
+                tidelock::timer::sleep(Duration::from_millis(150)).await;
                 Ok(())
             })
         }
@@ -653,10 +652,7 @@ fn miniss_timeout_layer_times_out_slow_requests() {
 
         svc.ready().await.unwrap();
         let err = svc.call(()).await.unwrap_err();
-        assert!(matches!(
-            err,
-            rust_miniss::grpc::MinissTimeoutError::Timeout
-        ));
+        assert!(matches!(err, tidelock::grpc::MinissTimeoutError::Timeout));
 
         // Verify conversion to tonic::Status
         let status: tonic::Status = err.into();

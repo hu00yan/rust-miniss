@@ -28,18 +28,18 @@ baseline: main
 #   thread-per-core means user code can never be identical anyway; the goal
 #   is "users do as little low-level work and worry as little as possible",
 #   not "write tokio verbatim". Instead: implement
-#   `tokio::io::AsyncRead`/`AsyncWrite` DIRECTLY on `rust_miniss::net` types
+#   `tokio::io::AsyncRead`/`AsyncWrite` DIRECTLY on `tidelock::net` types
 #   (orphan rule allows: foreign trait, local type), living in the existing
 #   `src/compat.rs`. time/task/sync keep their own miniss names — no
 #   tokio-shaped re-export namespace.
 # - Owner ruling 2026-11-11 (locks): Mutex/RwLock/Semaphore/Notify are
-#   demoted from crate-root re-exports; they stay in `rust_miniss::sync` for
+#   demoted from crate-root re-exports; they stay in `tidelock::sync` for
 #   the rare same-shard shared-mutable case (e.g. tonic service state shared
 #   across per-connection clones), with docs steering users to ownership
 #   transfer / Cell / message passing first.
 # - Phase 2 (delivered shape, owner ruling 2026-11-11): native
 #   `tokio::io::AsyncRead`/`AsyncWrite` impls ON
-#   `rust_miniss::net::AsyncTcpStream`, living in `src/compat.rs` (orphan rule:
+#   `tidelock::net::AsyncTcpStream`, living in `src/compat.rs` (orphan rule:
 #   foreign trait, local type). No wrapper newtype and NO `miniss::tokio`
 #   namespace: `time`/`task`/`sync` keep their miniss names. The listener and
 #   datagram poll adapters were deleted (no consumer, and `tokio::io` defines no

@@ -24,7 +24,7 @@
 //! Tokio verbatim. So there is no re-export namespace for `time` / `task` /
 //! `sync`; use the miniss names that already exist:
 //! `timer::sleep` / `timer::timeout` / `timer::Interval` /
-//! `MultiCoreRuntime::spawn_local` / `rust_miniss::sync`.
+//! `MultiCoreRuntime::spawn_local` / `tidelock::sync`.
 //!
 //! What remains, and is the real porting win, is that the *trait surface*
 //! ecosystem libraries bound on is satisfied by the miniss types themselves.
@@ -70,7 +70,7 @@
 //! | `tokio::task::spawn_local` | `MultiCoreRuntime::spawn_local(&runtime, future) -> Result<TaskId>`: the runtime handle is an argument (no thread-local runtime lookup) and there is no `JoinHandle` — signal completion with `sync::oneshot` | `native_spawn_local_runs_on_a_worker_shard`, `native_spawn_local_rejects_a_non_worker_thread` |
 //! | `tokio::net::TcpListener` | `AsyncTcpListener::{bind, bind_reuse_port, local_addr, accept}` — already async fns; `accept` yields `(AsyncTcpStream, Option<SocketAddr>)` where the address is `None` on completions that do not decode it | `native_tcp_listener_accept_returns_a_connected_stream` |
 //! | `tokio::net::UdpSocket` | `AsyncUdpSocket::{bind, local_addr, recv_from, send_to, recv_from_rent, send_to_rent}` — already native async fns, and the type is `Send + Sync` (no wrapper needed) | `native_udp_socket_roundtrip`, `native_udp_socket_truncates_a_long_datagram` |
-//! | `tokio::sync::{oneshot, mpsc, watch, Notify, Semaphore, Mutex, RwLock}` | `rust_miniss::sync` (shard-local `!Send` primitives, own semantics tables) | `native_sync_oneshot_resolves_under_a_bounded_deadline`, plus `tests/sync_primitives.rs` |
+//! | `tokio::sync::{oneshot, mpsc, watch, Notify, Semaphore, Mutex, RwLock}` | `tidelock::sync` (shard-local `!Send` primitives, own semantics tables) | `native_sync_oneshot_resolves_under_a_bounded_deadline`, plus `tests/sync_primitives.rs` |
 //! | `tokio::task::spawn` (multi-thread), `spawn_blocking`, `tokio::process`, `tokio::signal`, `tokio::fs`, `tokio::runtime`/`Builder` | **not provided**: cross-core task shipping is retired (AGENTS.md MUST NOT #11), blocking a shard is forbidden (MUST NOT #3), and creating a runtime after startup is forbidden (MUST #2) | — |
 //!
 //! # Example
@@ -78,7 +78,7 @@
 //! Hand the miniss stream straight to Tokio-shaped code — no `Compat`:
 //!
 //! ```rust,no_run
-//! use rust_miniss::net::AsyncTcpStream;
+//! use tidelock::net::AsyncTcpStream;
 //! use std::net::SocketAddr;
 //! use tokio::io::{AsyncReadExt, AsyncWriteExt};
 //!
@@ -94,7 +94,7 @@
 //! Wrap a *foreign* `futures::io` type when a `tokio::io` consumer demands it:
 //!
 //! ```rust,no_run
-//! use rust_miniss::compat::FuturesAsyncReadCompatExt;
+//! use tidelock::compat::FuturesAsyncReadCompatExt;
 //! // `foreign` implements futures::io::AsyncRead/AsyncWrite, not tokio::io.
 //! # fn example<F: futures::io::AsyncRead + futures::io::AsyncWrite>(foreign: F) {
 //! let mut compat = foreign.compat();

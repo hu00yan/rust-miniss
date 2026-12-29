@@ -13,13 +13,13 @@
 //!    verifying permanent slot retirement at `u16::MAX` without wrapping.
 
 use crossbeam_queue::ArrayQueue;
-use rust_miniss::waker::{MinissWaker, ReadyQueue, TaskArena, TaskId, TaskKey};
-use rust_miniss::Task;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use tidelock::waker::{MinissWaker, ReadyQueue, TaskArena, TaskId, TaskKey};
+use tidelock::Task;
 
 /// A test future that yields `Poll::Pending` a configured number of times
 /// before completing with `Poll::Ready(())`.

@@ -20,7 +20,7 @@
 //!    stays on that shard for its whole life (AGENTS.md MUST #7).
 //! 3. The connection body is ordinary `tokio::io` code:
 //!    `AsyncReadExt::read` / `AsyncWriteExt::write_all` are implemented
-//!    natively on [`rust_miniss::net::AsyncTcpStream`] (`src/compat.rs`), so
+//!    natively on [`tidelock::net::AsyncTcpStream`] (`src/compat.rs`), so
 //!    there is no `.compat()` wrapper and no adapter type.
 //! 4. Nothing is shared between shards: `served` is a plain `usize` owned by
 //!    the accept loop that incremented it.
@@ -42,8 +42,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crossbeam::channel::{bounded, Receiver, Sender};
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-use rust_miniss::{timer, MultiCoreRuntime};
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+use tidelock::{timer, MultiCoreRuntime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Upper bound for one wait in this example (startup ack, one echo round-trip,

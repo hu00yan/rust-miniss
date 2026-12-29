@@ -355,8 +355,8 @@ are not silently mixed into the implementation batch.
 
 42. The Linux/epoll investigation behind #40 and #41 left a test binary running
     for **19 h 21 m** with a worker thread **busy-spinning at 100% of a core**.
-    The process (`cargo test --lib` from `/mnt/mac/.../rust-miniss`, binary
-    `target/debug/deps/rust_miniss-24beb5d344a06b46`, PID 78612) started
+    The process (`cargo test --lib` from `/mnt/mac/.../tidelock`, binary
+    `target/debug/deps/tidelock-24beb5d344a06b46`, PID 78612) started
     2026-10-16 14:06:38 and was still alive on 2026-10-17 09:28. Its started
     test was `quic::tests::dr…` (the test in #41) and its parked threads sat in
     `arm64_sys_epoll_pwait`/`futex_wait`, so it was an **epoll-backend** build.
@@ -516,7 +516,7 @@ are not silently mixed into the implementation batch.
     dropped" — is the DECISION_LOG 2026-10-17 row's own overturn clause firing
     ("a real workload abandons never-completing registrations repeatedly within
     one runtime's life"). It is now closed by making the abandonment
-    unrepresentable instead of mitigated: `rust_miniss::io::arm_readiness`
+    unrepresentable instead of mitigated: `tidelock::io::arm_readiness`
     returns a linear `ReadinessArm` guard that *is* the registration, and
     dropping it without awaiting it retires the arm through the backend's single
     terminal-reclaim point (`CpuIoState::cancel_and_discard`), or — off the

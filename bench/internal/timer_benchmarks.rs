@@ -1,9 +1,9 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use futures::executor::block_on;
-use rust_miniss::multicore::MultiCoreRuntime;
-use rust_miniss::timer::{Interval, SleepFuture, TimerWheel};
 use std::task::Waker;
 use std::time::{Duration, Instant};
+use tidelock::multicore::MultiCoreRuntime;
+use tidelock::timer::{Interval, SleepFuture, TimerWheel};
 
 fn create_bench_waker() -> Waker {
     Waker::noop().clone()

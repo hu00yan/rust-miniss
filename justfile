@@ -1,4 +1,4 @@
-# rust-miniss justfile — gate definitions
+# tidelock justfile — gate definitions
 #
 # [DRAFT refactor/gate-hierarchy — 三层 gate 层级,待业主评审后生效。
 #  设计与逐条理由见 docs/review/gate-hierarchy-2026-10.md;AGENTS.md 的合同

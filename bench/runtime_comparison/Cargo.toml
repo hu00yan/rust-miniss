@@ -67,7 +67,7 @@ default = []
 linux-bench = ["dep:monoio", "dep:glommio", "dep:tokio-uring"]
 
 [dependencies]
-rust-miniss = { path = "../.." }
+tidelock = { path = "../.." }
 # compio 0.12 — last version that compiles on stable Rust (1.88+).
 # Use minimal features for echo server and file benchmarks.
 compio = { version = "0.12", features = ["event", "runtime", "io", "time"] }

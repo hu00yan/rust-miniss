@@ -1,4 +1,4 @@
-//! Build script for rust-miniss
+//! Build script for tidelock
 //!
 //! This build script detects the target platform and kernel version to determine
 //! which IO backend to enable. The selection logic is as follows:
@@ -59,7 +59,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_io_uring)");
     println!("cargo:rustc-check-cfg=cfg(loom)");
     if std::env::var_os("MINISS_LOOM").is_some() {
-        // This cfg is emitted only for rust-miniss.  RUSTFLAGS would also
+        // This cfg is emitted only for tidelock.  RUSTFLAGS would also
         // enable it in dependencies such as Tokio, changing their APIs.
         println!("cargo:rustc-cfg=loom");
     }
@@ -137,10 +137,10 @@ fn probed_backend() -> Backend {
     }
 
     if cfg!(unix) {
-        panic!("unsupported Unix target: rust-miniss currently supports Linux and macOS only");
+        panic!("unsupported Unix target: tidelock currently supports Linux and macOS only");
     }
 
-    panic!("unsupported target: rust-miniss currently supports Linux and macOS only");
+    panic!("unsupported target: tidelock currently supports Linux and macOS only");
 }
 
 /// Gets the Linux kernel version as a tuple of (major, minor, patch)

@@ -1,5 +1,5 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use rust_miniss::Runtime;
+use tidelock::Runtime;
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()

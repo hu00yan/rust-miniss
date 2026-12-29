@@ -181,11 +181,11 @@ fn http_slow_loris_partial_preface_is_bounded() {
     // seconds to every chaos run for no extra evidence.
     let handshake_deadline = Duration::from_millis(800);
     assert!(
-        rust_miniss::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE <= Duration::from_secs(10)
-            && !rust_miniss::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE.is_zero(),
+        tidelock::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE <= Duration::from_secs(10)
+            && !tidelock::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE.is_zero(),
         "the production handshake deadline must be a finite, non-zero bound \
          (findings #70): {:?}",
-        rust_miniss::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE
+        tidelock::hyper_rt::DEFAULT_HTTP2_HANDSHAKE_DEADLINE
     );
     let server = ChaosHttpServer::start_with_handshake_deadline(1, handshake_deadline)
         .expect("h2c echo server");

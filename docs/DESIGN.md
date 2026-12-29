@@ -565,7 +565,7 @@ compio 把 `compio-driver`（管理 ring、提交 SQE、收割 CQE）和 `compio
 当前实现中 `IoProvider` trait 的接口边界本质上也做到了类似的分离（
 `submit`/`poll_complete`/`flush`/`park`），区别在于 executor 驱动方式不同。
 
-上表比较的是后端实现和分层方式，不是要求 `rust-miniss` 把内核机制暴露给业务代码。
+上表比较的是后端实现和分层方式，不是要求 `tidelock` 把内核机制暴露给业务代码。
 
 #### IoBuf / IoBufMut 所有权模型
 

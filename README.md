@@ -1,4 +1,4 @@
-# rust-miniss
+# tidelock
 
 A thread-per-core async runtime for Linux and macOS. Linux uses **io_uring** for the performance path; macOS uses kqueue for the correctness and development path. Inspired by [Seastar](https://github.com/scylladb/seastar) and [Monoio](https://github.com/bytedance/monoio).
 
@@ -62,7 +62,7 @@ API and the optional Prometheus example in `examples/metrics_export.rs`.
 
 ## Deterministic simulator
 
-`rust_miniss::sim` is a TigerBeetle/VOPR-inspired deterministic simulator for
+`tidelock::sim` is a TigerBeetle/VOPR-inspired deterministic simulator for
 the runtime: it runs one or several production shard event loops against a
 simulated kernel (pipes, a persistent in-memory filesystem for the production
 `AsyncFile` API, a simulated TCP/UDP network with packet faults and partitions

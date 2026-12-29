@@ -5,8 +5,8 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use rust_miniss::net::AsyncTcpStream;
-//! use rust_miniss::tls::TlsStream;
+//! use tidelock::net::AsyncTcpStream;
+//! use tidelock::tls::TlsStream;
 //!
 //! # async fn example() {
 //! let addr: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();

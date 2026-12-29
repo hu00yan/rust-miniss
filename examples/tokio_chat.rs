@@ -13,7 +13,7 @@
 //!
 //! 1. **Fan-out without a broadcast primitive.** Tokio's example keeps a
 //!    `tokio::sync::broadcast::Sender` and calls `subscribe()` per connection.
-//!    Here every peer owns a bounded `rust_miniss::sync::mpsc` queue, and the
+//!    Here every peer owns a bounded `tidelock::sync::mpsc` queue, and the
 //!    registry is an `Rc<RefCell<Vec<mpsc::Sender<String>>>>` — plain
 //!    shard-local shared state, no lock, no atomic, no `Send` bound
 //!    (`src/sync.rs` "Choosing a sharing tool", steps 1–2).
@@ -48,9 +48,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crossbeam::channel::{bounded, Receiver, Sender};
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-use rust_miniss::sync::mpsc;
-use rust_miniss::{timer, MultiCoreRuntime};
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+use tidelock::sync::mpsc;
+use tidelock::{timer, MultiCoreRuntime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Upper bound for one wait in this example.

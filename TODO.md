@@ -1,4 +1,4 @@
-# rust-miniss Roadmap
+# tidelock Roadmap
 
 提交前默认门禁是 `just test-fast`。Linux/io_uring 生命周期、长时间压力、
 Loom、Miri 和性能矩阵必须使用各自的显式命令，不得偷偷并入默认快速测试。

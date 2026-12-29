@@ -93,7 +93,7 @@ pub(crate) fn create_default_io_backend() -> Box<IoBackend> {
 ///
 /// ```compile_fail
 /// fn requires_send<T: Send>(_: T) {}
-/// requires_send(rust_miniss::cpu::CpuIoState::default());
+/// requires_send(tidelock::cpu::CpuIoState::default());
 /// ```
 #[repr(C)]
 pub struct CpuIoState {
@@ -816,7 +816,7 @@ impl Drop for RuntimeContextGuard {
 /// stack-owned runtime state.
 ///
 /// ```compile_fail
-/// let escaped = rust_miniss::cpu::with_io_state(|state| state);
+/// let escaped = tidelock::cpu::with_io_state(|state| state);
 /// let _ = escaped.io_backend.pending_submission_count();
 /// ```
 #[inline(always)]

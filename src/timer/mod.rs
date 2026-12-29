@@ -28,7 +28,7 @@ pub async fn sleep(duration: Duration) {
 /// # Examples
 ///
 /// ```rust,no_run
-/// use rust_miniss::timer;
+/// use tidelock::timer;
 /// use std::time::Duration;
 ///
 /// # async fn example() {

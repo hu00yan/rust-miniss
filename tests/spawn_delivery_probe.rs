@@ -15,8 +15,8 @@
 mod probe;
 
 use probe::busy_spin_poll;
-use rust_miniss::MultiCoreRuntime;
 use std::time::{Duration, Instant};
+use tidelock::MultiCoreRuntime;
 
 #[test]
 fn foreign_start_on_returns_while_owner_shard_is_busy() {

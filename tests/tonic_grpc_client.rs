@@ -9,7 +9,7 @@
 //!   └── MinissGrpcTransport  (GrpcService<BoxBody>)
 //!         └── hyper::client::conn::http2::SendRequest / Connection
 //!               ├── executor: MinissLocalHyperExecutor  (spawn_local, !Send ok)
-//!               └── I/O:      rust_miniss::net::AsyncTcpStream
+//!               └── I/O:      tidelock::net::AsyncTcpStream
 //!                                (hyper::rt::{Read, Write} + tokio::io impls)
 //! ```
 //!
@@ -33,11 +33,11 @@ use std::time::Duration;
 
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 
-use rust_miniss::grpc::{
+use tidelock::grpc::{
     DefaultEcho, EchoRequest, EchoResponse, EchoServer, MinissGrpcClientError, MinissGrpcServer,
     MinissGrpcTransport, MinissServerHandle,
 };
-use rust_miniss::{timer, MultiCoreRuntime};
+use tidelock::{timer, MultiCoreRuntime};
 
 /// Upper bound for any single wait in this file.
 const BOUND: Duration = Duration::from_secs(20);

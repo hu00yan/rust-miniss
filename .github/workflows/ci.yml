@@ -1,4 +1,4 @@
-name: rust-miniss checks
+name: tidelock checks
 
 on:
   push:
@@ -99,7 +99,7 @@ jobs:
           kernel="$(uname -r | cut -d. -f1-2)"
           printf 'kernel=%s\n' "$kernel"
           if [[ "$(printf '%s\n' 6.12 "$kernel" | sort -V | head -n1)" != "6.12" ]]; then
-            echo 'rust-miniss Linux CI requires kernel 6.12+ for io_uring.' >&2
+            echo 'tidelock Linux CI requires kernel 6.12+ for io_uring.' >&2
             exit 1
           fi
       - name: Format

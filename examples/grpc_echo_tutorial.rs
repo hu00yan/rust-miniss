@@ -35,10 +35,10 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use crossbeam::channel::{bounded, Receiver, Sender};
-use rust_miniss::grpc::{
+use tidelock::grpc::{
     DefaultEcho, EchoRequest, EchoResponse, EchoServer, MinissGrpcServer, MinissGrpcTransport,
 };
-use rust_miniss::{timer, MultiCoreRuntime};
+use tidelock::{timer, MultiCoreRuntime};
 
 /// Upper bound for the client session, the server drain and the runtime join.
 const BOUND: Duration = Duration::from_secs(10);

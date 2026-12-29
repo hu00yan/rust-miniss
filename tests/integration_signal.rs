@@ -29,14 +29,14 @@ fn signal_handling_sigterm_graceful() {
         std::thread::yield_now();
     }
 
-    let runtime = rust_miniss::Runtime::new();
+    let runtime = tidelock::Runtime::new();
     runtime.block_on(async {
         // SAFETY: Sending SIGTERM to the current process is the behavior under
         // test; libc::kill is called with a valid pid from getpid().
         unsafe {
             libc::kill(libc::getpid(), libc::SIGTERM);
         }
-        rust_miniss::timer::sleep(Duration::from_millis(100)).await;
+        tidelock::timer::sleep(Duration::from_millis(100)).await;
     });
 
     assert!(term_received.load(Ordering::Acquire));

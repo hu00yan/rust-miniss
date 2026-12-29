@@ -1,6 +1,6 @@
 # Tonic + Tower compatibility matrix
 
-This document is the honest contract for what `rust_miniss::grpc` supports, what
+This document is the honest contract for what `tidelock::grpc` supports, what
 is only partially supported, and what is explicitly out of scope. It is written
 for someone porting a Tokio/Hyper/Tonic service onto the miniss thread-per-core
 runtime.
@@ -80,7 +80,7 @@ with the reason.
 ## Tokio-ecosystem interop: native impls, no facade namespace
 
 Phase 2 of `tasks/tokio-compat-surface.yaml`. Owner ruling (2026-11-11): a
-Tokio-shaped namespace (`rust_miniss::tokio`) would be a pretense — work
+Tokio-shaped namespace (`tidelock::tokio`) would be a pretense — work
 stealing versus thread-per-core means ported code can never be identical, and
 the goal is that users do as little low-level work as possible, not that they
 write Tokio verbatim. So there is **no** re-export tree. The compatibility work
@@ -89,12 +89,12 @@ name it already has.
 
 | Interface | Status | Notes |
 |---|---|---|
-| `tokio::io::AsyncRead` on `AsyncTcpStream` | Supported | `src/compat.rs`: implemented **directly on `rust_miniss::net::AsyncTcpStream`** (foreign trait, local type). Hand the stream to a `tokio::io` consumer as-is — **no `.compat()`, no wrapper type**. `poll_read` zeroes the unfilled `ReadBuf` tail (`initialize_unfilled`, exactly what tokio's own default `poll_read` does) and then delegates to the borrowed-slice read family. |
+| `tokio::io::AsyncRead` on `AsyncTcpStream` | Supported | `src/compat.rs`: implemented **directly on `tidelock::net::AsyncTcpStream`** (foreign trait, local type). Hand the stream to a `tokio::io` consumer as-is — **no `.compat()`, no wrapper type**. `poll_read` zeroes the unfilled `ReadBuf` tail (`initialize_unfilled`, exactly what tokio's own default `poll_read` does) and then delegates to the borrowed-slice read family. |
 | `tokio::io::AsyncWrite` on `AsyncTcpStream` | Supported | Same impl block: `poll_write`/`poll_flush` delegate, `poll_shutdown` is the `shutdown(SHUT_WR)` half-close, `is_write_vectored() == true` because the write path does a real `writev`. |
 | `hyper::rt::Read`/`Write` on `AsyncTcpStream` | Supported | Already implemented in `src/net.rs`. Hyper 1.x's `client::conn` handshake bounds are `Read + Write + Unpin` — **no `Send`** — so a `!Send` miniss stream drives a Hyper client connection on its own shard; that is exactly what `MinissGrpcTransport` does (see “The client leg”). |
-| `tokio::time::{sleep, timeout, Interval}` | Use miniss names | `rust_miniss::timer::{sleep, timeout, Interval}`; `timeout` returns `timer::TimeoutError`. No `reset`/`sleep_until`/`MissedTickBehavior`. |
+| `tokio::time::{sleep, timeout, Interval}` | Use miniss names | `tidelock::timer::{sleep, timeout, Interval}`; `timeout` returns `timer::TimeoutError`. No `reset`/`sleep_until`/`MissedTickBehavior`. |
 | `tokio::task::spawn_local` | Use miniss names | `MultiCoreRuntime::spawn_local(&runtime, future) -> Result<TaskId>`: the runtime handle is an argument (no thread-local lookup) and there is no `JoinHandle` — signal completion through `sync::oneshot`. |
-| `tokio::sync::{oneshot, mpsc::bounded, watch, Notify, Semaphore, Mutex, RwLock}` | Use miniss names | `rust_miniss::sync` (phase 1) — shard-local, all `!Send`; per-primitive semantics tables live in `src/sync.rs`. |
+| `tokio::sync::{oneshot, mpsc::bounded, watch, Notify, Semaphore, Mutex, RwLock}` | Use miniss names | `tidelock::sync` (phase 1) — shard-local, all `!Send`; per-primitive semantics tables live in `src/sync.rs`. |
 | `tokio::net::TcpListener` / `UdpSocket` | Use miniss names | `AsyncTcpListener::{bind, bind_reuse_port, local_addr, accept}` and `AsyncUdpSocket::{bind, local_addr, recv_from, send_to, recv_from_rent, send_to_rent}` are already async fns; no trait impl exists for a listener or a datagram socket, and `AsyncUdpSocket` is `Send + Sync` as-is. `accept` yields `(AsyncTcpStream, Option<SocketAddr>)` — `None` on completions that do not decode the address. |
 | `tokio_util::compat` (`Compat`, `.compat()`, `.compat_write()`) | Still supported | Needed in the other direction: a **foreign** `futures::io` type must still be wrapped before a `tokio::io` consumer accepts it (`src/tls.rs` uses `TokioAsyncReadCompatExt`). |
 | `tokio::task::spawn` / `spawn_blocking` / `tokio::process` / `tokio::signal` / `tokio::fs` / `tokio::runtime` | Out of scope | Cross-core task shipping is retired (AGENTS.md MUST NOT #11), blocking a shard is forbidden (MUST NOT #3), runtime creation after startup is forbidden (MUST #2); miniss has its own `signal` module and `AsyncFile`. |
@@ -117,7 +117,7 @@ tonic::client::Grpc<MinissGrpcTransport>          tonic::client::GrpcService<Box
   └── hyper::client::conn::http2::SendRequest     (request multiplexing)
         └── hyper::client::conn::http2::Connection (driven as a shard task)
               ├── MinissLocalHyperExecutor          spawn_local, accepts !Send futures
-              └── rust_miniss::net::AsyncTcpStream  hyper::rt::{Read, Write}
+              └── tidelock::net::AsyncTcpStream  hyper::rt::{Read, Write}
 ```
 
 ```rust

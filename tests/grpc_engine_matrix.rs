@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rust_miniss::grpc::{DefaultEcho, Echo, EchoRequest, EchoResponse, EchoServer, Server};
-use rust_miniss::MultiCoreRuntime;
+use tidelock::grpc::{DefaultEcho, Echo, EchoRequest, EchoResponse, EchoServer, Server};
+use tidelock::MultiCoreRuntime;
 
 /// Hand-written tonic client for the `echo.Echo` service (same shape as the
 /// generated client: `Grpc<Channel>` + `ProstCodec`).
@@ -79,7 +79,7 @@ impl Echo for SlowEcho {
         request: tonic::Request<EchoRequest>,
     ) -> Result<tonic::Response<EchoResponse>, tonic::Status> {
         if request.into_inner().message == "slow" {
-            rust_miniss::timer::sleep(Duration::from_secs(3)).await;
+            tidelock::timer::sleep(Duration::from_secs(3)).await;
         }
         Ok(tonic::Response::new(EchoResponse {
             message: "done".to_string(),
@@ -363,14 +363,14 @@ async fn miniss_timeout_some_maps_to_timeout_error() {
         }
     }
 
-    let mut svc = rust_miniss::grpc::MinissTimeout::new(Pending, Duration::from_millis(20));
+    let mut svc = tidelock::grpc::MinissTimeout::new(Pending, Duration::from_millis(20));
     assert!(
         futures::future::poll_fn(|cx| tower_service::Service::poll_ready(&mut svc, cx))
             .await
             .is_ok()
     );
     match tower_service::Service::call(&mut svc, "x").await {
-        Err(rust_miniss::grpc::MinissTimeoutError::Timeout) => {}
+        Err(tidelock::grpc::MinissTimeoutError::Timeout) => {}
         other => panic!("expected MinissTimeoutError::Timeout, got {other:?}"),
     }
 }
@@ -518,14 +518,13 @@ async fn engine_shutdown_waits_for_inflight_handler_drop() {
 fn fatal_accept_error_on_one_shard_stops_the_siblings() {
     let runtime = MultiCoreRuntime::new(Some(2)).expect("two worker cores");
 
-    let good =
-        rust_miniss::net::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-            .expect("bind the healthy shard listener");
+    let good = tidelock::net::AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .expect("bind the healthy shard listener");
     let addr = good.local_addr().expect("healthy listener local_addr");
-    let broken = rust_miniss::net::AsyncTcpListener::from_std(bound_but_not_listening())
+    let broken = tidelock::net::AsyncTcpListener::from_std(bound_but_not_listening())
         .expect("adopt the not-listening socket");
 
-    let server = rust_miniss::grpc::MinissGrpcServer::new(runtime.clone(), addr);
+    let server = tidelock::grpc::MinissGrpcServer::new(runtime.clone(), addr);
     let handle = server
         .serve_with_listeners(vec![good, broken], || {
             tonic::service::Routes::new(EchoServer::new(DefaultEcho))
@@ -535,7 +534,7 @@ fn fatal_accept_error_on_one_shard_stops_the_siblings() {
     // No shutdown signal: the fatal accept on shard 1 must stop shard 0 by
     // itself, after which every DoneGuard drops and the watch closes.
     let stopped = runtime.block_on(async {
-        rust_miniss::timer::timeout(Duration::from_secs(5), handle.wait_stopped()).await
+        tidelock::timer::timeout(Duration::from_secs(5), handle.wait_stopped()).await
     });
     assert!(
         stopped.is_ok(),

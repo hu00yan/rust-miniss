@@ -1,11 +1,11 @@
 use futures::io::{AsyncReadExt, AsyncWriteExt};
-use rust_miniss::cpu::with_io_state;
-use rust_miniss::net::fault::{
+use std::time::Duration;
+use tidelock::cpu::with_io_state;
+use tidelock::net::fault::{
     fault_tcp_pair, fault_udp_pair, FaultInjector, FaultSchedule, SocketFault,
 };
-use rust_miniss::timer;
-use rust_miniss::{Buffer, Runtime};
-use std::time::Duration;
+use tidelock::timer;
+use tidelock::{Buffer, Runtime};
 
 #[test]
 fn test_delayed_packet_delivery() {

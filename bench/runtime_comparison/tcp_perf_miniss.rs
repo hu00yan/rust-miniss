@@ -12,9 +12,9 @@
 //! - SO_SNDBUF/SO_RCVBUF 256 KB set in bind_tcp_listener (same as tokio/monoio peers).
 
 use futures::io::{AsyncReadExt, AsyncWriteExt};
-use rust_miniss::multicore::MultiCoreRuntime;
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-use rust_miniss::Buffer;
+use tidelock::multicore::MultiCoreRuntime;
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+use tidelock::Buffer;
 use std::io;
 use std::net::SocketAddr;
 use std::thread::available_parallelism;

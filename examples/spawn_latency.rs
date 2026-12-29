@@ -1,10 +1,10 @@
 //! Task spawn + wakeup roundtrip latency benchmark.
 //! Measures pure scheduling overhead: spawn → poll → complete.
 
-use rust_miniss::MultiCoreRuntime;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tidelock::MultiCoreRuntime;
 
 fn main() {
     let iterations: u64 = 100_000;
@@ -27,7 +27,7 @@ fn main() {
     // Block until all tasks complete
     runtime.block_on(async move {
         while counter.load(Ordering::Relaxed) < iterations {
-            rust_miniss::timer::sleep(std::time::Duration::from_micros(10)).await;
+            tidelock::timer::sleep(std::time::Duration::from_micros(10)).await;
         }
     });
 

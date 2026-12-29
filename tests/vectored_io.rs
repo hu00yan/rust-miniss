@@ -1,7 +1,7 @@
 #![cfg(test)]
 
-use rust_miniss::net::{AsyncTcpListener, AsyncTcpStream};
-use rust_miniss::Runtime;
+use tidelock::net::{AsyncTcpListener, AsyncTcpStream};
+use tidelock::Runtime;
 
 /// Stand-in for `libc::iovec` so this integration test stays free of direct
 /// dependency on `libc` / `smallvec` (not re-exported by the library crate).
@@ -93,7 +93,7 @@ fn test_tcp_read_vectored_returns_pending() {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
 
-        use rust_miniss::AsyncRead;
+        use tidelock::AsyncRead;
         let result = std::pin::Pin::new(&mut stream).poll_read_vectored(&mut cx, &mut bufs);
         assert!(
             matches!(result, std::task::Poll::Pending),
@@ -118,7 +118,7 @@ fn test_tcp_write_vectored_returns_pending() {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
 
-        use rust_miniss::AsyncWrite;
+        use tidelock::AsyncWrite;
         let result = std::pin::Pin::new(&mut stream).poll_write_vectored(&mut cx, &bufs);
         assert!(
             matches!(
@@ -290,7 +290,7 @@ fn linux_uring_delayed_submit_readv_survives_relocation_pressure() {
             .expect("peer connected before accept");
 
         runtime.block_on(async {
-            use rust_miniss::AsyncRead;
+            use tidelock::AsyncRead;
 
             let (mut reader, _) = listener.accept().await.expect("accept peer");
             let mut chunks: Vec<Vec<u8>> = (0..count).map(|_| vec![0; 23]).collect();
@@ -406,7 +406,7 @@ fn linux_uring_delayed_submit_writev_survives_relocation_pressure() {
             .expect("peer accepted client");
 
         runtime.block_on(async {
-            use rust_miniss::AsyncWrite;
+            use tidelock::AsyncWrite;
 
             let mut writer = AsyncTcpStream::from(client);
             let send_buffer = 4096i32;
@@ -532,7 +532,7 @@ fn linux_uring_poll_write_blocks_until_the_peer_drains() {
         .expect("peer accepted client");
 
     runtime.block_on(async {
-        use rust_miniss::AsyncWrite;
+        use tidelock::AsyncWrite;
 
         let mut writer = AsyncTcpStream::from(client);
         let send_buffer = 4096i32;

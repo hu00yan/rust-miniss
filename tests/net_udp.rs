@@ -1,7 +1,7 @@
 use futures::future::{join, join_all};
-use rust_miniss::{net::AsyncUdpSocket, timer, Buffer, Runtime};
 use std::net::SocketAddr;
 use std::time::Duration;
+use tidelock::{net::AsyncUdpSocket, timer, Buffer, Runtime};
 
 #[test]
 fn test_udp_bind_and_local_addr() {
