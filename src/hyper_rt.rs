@@ -623,6 +623,32 @@ where
     }
 }
 
+/// Runtime-free Hyper executor: admits a Hyper child task on the shard this
+/// code is running on through [`crate::task::spawn`].
+///
+/// Unlike [`MinissHyperExecutor`] and [`MinissLocalHyperExecutor`] it needs no
+/// `Arc<MultiCoreRuntime>`, so the same Hyper connection code also runs in the
+/// deterministic simulator, where shards are driven directly without a runtime
+/// object. Admission uses the same bounded local spawn queue as
+/// `spawn_local`; a full queue or a non-shard caller is reported and the child
+/// is shed, never blocked on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MinissShardExecutor;
+
+impl<F> Executor<F> for MinissShardExecutor
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        if let Err(error) = crate::task::spawn(fut) {
+            tracing::warn!(
+                error = %error,
+                "hyper child task admission failed; shedding load"
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MinissHyperTimer;
 

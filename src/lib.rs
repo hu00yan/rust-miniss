@@ -88,7 +88,9 @@ pub use http::{
     EchoHandler, HttpConnection, HttpHandler, HttpServer, HttpServerHandle, Method, Request,
     Response, StaticHandler, StatusCode,
 };
-pub use hyper_rt::{MinissHyperExecutor, MinissHyperTimer, MinissLocalHyperExecutor};
+pub use hyper_rt::{
+    MinissHyperExecutor, MinissHyperTimer, MinissLocalHyperExecutor, MinissShardExecutor,
+};
 pub use io::{
     CompletionKind, DefaultEventLoopDriver, EventLoopDriver, IoContext, IoError, IoProvider,
     IoToken, NoopIoProvider, Op, ResourceBalanceSnapshot, SimulatedLoopDriver,
