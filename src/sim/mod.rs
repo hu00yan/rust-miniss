@@ -300,6 +300,39 @@ pub enum SimFailure {
     TaskPanic,
 }
 
+/// Durable disk contents observed from a simulated run: every file that was
+/// `fsync`/`fdatasync`ed at least once, with the bytes that were stable at its
+/// last sync. This is the state a power loss leaves behind — writes after the
+/// last sync stay in the simulated page cache and are not part of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SimDiskImage {
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl SimDiskImage {
+    /// Durable bytes of one path, if that file was synced.
+    pub fn get(&self, path: &str) -> Option<&[u8]> {
+        self.files.get(path).map(Vec::as_slice)
+    }
+
+    /// Every durable path, in path order.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    /// Whether nothing was ever synced.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// Bounded number of settle turns granted after the last task finished while
+/// the kernel still has a pending operation with a scheduled completion
+/// (for example a cancelled op's terminal completion). Without this window the
+/// residue oracle fires on the turn the last task ends, before the kernel has
+/// had a chance to retire what was cancelled on the way out.
+const RESIDUE_SETTLE_STEPS: u64 = 64;
+
 /// Outcome of one simulated run.
 #[derive(Debug, Clone)]
 pub struct SimReport {
@@ -537,6 +570,32 @@ impl Simulator {
         Self::with_decisions(config, decisions)
     }
 
+    /// Creates a simulator whose simulated disk starts from a durable image —
+    /// the machine after a power-off and restart: only what was `fsync`ed
+    /// before the crash exists, everything else is gone.
+    pub fn with_disk(config: SimConfig, image: SimDiskImage) -> Self {
+        let sim = Self::new(config);
+        sim.shared
+            .kernel
+            .borrow_mut()
+            .install_durable_image(&image.files);
+        sim
+    }
+
+    /// Durable (fsynced) contents of the simulated disk right now, i.e. what a
+    /// power loss at this instant would leave behind.
+    pub fn disk_image(&self) -> SimDiskImage {
+        SimDiskImage {
+            files: self.shared.kernel.borrow().durable_image(),
+        }
+    }
+
+    /// Cuts power without an orderly shutdown: every file rolls back to its
+    /// last `fsync`ed bytes and the page cache is dropped.
+    pub fn power_loss(&mut self) {
+        self.shared.kernel.borrow_mut().power_cycle();
+    }
+
     /// Creates a simulator that replays `decisions` before falling back to the
     /// seeded stream (for journals longer than the recorded run, see
     /// [`rng::DecisionSource`]).
@@ -602,6 +661,7 @@ impl Simulator {
     /// calls the production loop and its driver owns time advancement).
     fn run_single(&mut self) -> SimReport {
         let mut steps = 0u64;
+        let mut settle_steps = 0u64;
         loop {
             if self.shared.task_panic.get() {
                 let snapshot = self.cores[0].core.sim_termination_snapshot();
@@ -617,12 +677,22 @@ impl Simulator {
             }
             let snapshot = self.cores[0].core.sim_termination_snapshot();
             if snapshot.task_arena_len == 0 {
-                let failure = if snapshot.is_zero() {
-                    None
-                } else {
-                    Some(SimFailure::Residue)
+                if snapshot.is_zero() {
+                    return self.finish(steps, None, vec![snapshot]);
+                }
+                // Tasks are gone but resources remain. An operation that was
+                // cancelled on the way out still owes its terminal completion
+                // (the kernel retires it on a later drain), so give the world
+                // a bounded number of settle turns before calling it residue.
+                let kernel_can_settle = {
+                    let kernel = self.shared.kernel.borrow();
+                    snapshot.pending_operations > 0 && kernel.has_timed_events()
                 };
-                return self.finish(steps, failure, vec![snapshot]);
+                if kernel_can_settle && settle_steps < RESIDUE_SETTLE_STEPS {
+                    settle_steps += 1;
+                } else {
+                    return self.finish(steps, Some(SimFailure::Residue), vec![snapshot]);
+                }
             }
             let stuck = {
                 let kernel = self.shared.kernel.borrow();
@@ -640,6 +710,20 @@ impl Simulator {
                 return self.finish(steps, Some(SimFailure::BudgetExhausted), vec![snapshot]);
             }
             let now = self.shared.kernel.borrow().now_instant();
+            let timer_hint = self.cores[0]
+                .core
+                .sim_next_timer_deadline()
+                .map(|deadline| {
+                    deadline
+                        .saturating_duration_since(now)
+                        .as_micros()
+                        .min(u128::from(u64::MAX)) as u64
+                })
+                .map(|delta| self.shared.kernel.borrow().now_us().saturating_add(delta));
+            self.shared
+                .kernel
+                .borrow_mut()
+                .set_timer_deadline_hint(timer_hint);
             let _clock = VirtualClockGuard::enter(now);
             let sim_core = &mut self.cores[0];
             let _handle = crate::multicore::sim_enter_core_handle(sim_core.handle.clone());
@@ -660,6 +744,7 @@ impl Simulator {
     /// (by the park timeout or to the next kernel event) and retries.
     fn run_multi(&mut self) -> SimReport {
         let mut steps = 0u64;
+        let mut settle_steps = 0u64;
         loop {
             if self.shared.task_panic.get() {
                 return self.finish(steps, Some(SimFailure::TaskPanic), self.snapshots());
@@ -668,6 +753,12 @@ impl Simulator {
                 return self.finish(steps, Some(SimFailure::Oracle(tag)), self.snapshots());
             }
             self.shared.kernel.borrow_mut().process_due();
+            // The timer hint is per-park; clear it so the stuck oracle only
+            // sees a timer that a shard's wheel actually holds.
+            self.shared
+                .kernel
+                .borrow_mut()
+                .set_timer_deadline_hint(None);
             if let Err(tag) = self.shared.kernel.borrow().check_invariants() {
                 return self.finish(steps, Some(SimFailure::Invariant(tag)), self.snapshots());
             }
@@ -691,12 +782,24 @@ impl Simulator {
             if runnable.is_empty() {
                 let all_tasks_done = snapshots.iter().all(|snap| snap.task_arena_len == 0);
                 if all_tasks_done {
-                    let failure = if snapshots.iter().all(|snap| snap.is_zero()) {
-                        None
-                    } else {
-                        Some(SimFailure::Residue)
-                    };
-                    return self.finish(steps, failure, snapshots);
+                    if snapshots.iter().all(|snap| snap.is_zero()) {
+                        return self.finish(steps, None, snapshots);
+                    }
+                    // Same settle window as the single-shard loop: a cancelled
+                    // op's terminal completion may still be scheduled.
+                    let pending_ops: usize =
+                        snapshots.iter().map(|snap| snap.pending_operations).sum();
+                    if pending_ops > 0
+                        && self.shared.kernel.borrow().has_timed_events()
+                        && settle_steps < RESIDUE_SETTLE_STEPS
+                    {
+                        settle_steps += 1;
+                        let park_timeout = self.config.park_timeout;
+                        let _ = self.shared.kernel.borrow_mut().park(park_timeout);
+                        steps += 1;
+                        continue;
+                    }
+                    return self.finish(steps, Some(SimFailure::Residue), snapshots);
                 }
                 let stuck = snapshots.iter().all(|snap| snap.timer_count == 0)
                     && !self.shared.kernel.borrow().has_timed_events();
@@ -707,7 +810,28 @@ impl Simulator {
                     return self.finish(steps, Some(SimFailure::BudgetExhausted), snapshots);
                 }
                 let park_timeout = self.config.park_timeout;
-                let _ = self.shared.kernel.borrow_mut().park(park_timeout);
+                // Idle world: jump to the earliest wheel deadline across the
+                // shards instead of spinning one park timeout per step.
+                let timer_hint = self
+                    .cores
+                    .iter()
+                    .filter_map(|sim_core| sim_core.core.sim_next_timer_deadline())
+                    .min()
+                    .map(|deadline| {
+                        let delta = deadline.saturating_duration_since(now).as_micros();
+                        self.shared
+                            .kernel
+                            .borrow()
+                            .now_us()
+                            .saturating_add(delta.min(u128::from(u64::MAX)) as u64)
+                    });
+                {
+                    let mut kernel = self.shared.kernel.borrow_mut();
+                    kernel.set_timer_deadline_hint(timer_hint);
+                    let _ = kernel.park(park_timeout);
+                }
+                let now = self.shared.kernel.borrow().now_instant();
+                crate::clock::VirtualClockGuard::set_virtual_now(now);
                 steps += 1;
                 continue;
             }

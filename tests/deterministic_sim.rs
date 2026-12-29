@@ -223,8 +223,12 @@ fn same_seed_replays_identically_and_the_digest_is_pinned() {
     // Golden determinism pin: the digest is a pure function of the seed, the
     // scenario and this crate's simulation code. Update deliberately when that
     // code changes; never by rerunning until green.
+    //
+    // Updated 2026-12-29: the idle park now fast-forwards straight to the next
+    // timer/kernel wake source instead of spinning one 1 ms `Parked` turn per
+    // millisecond, so the recorded event trace (and this digest) is shorter.
     assert_eq!(
-        first.trace_digest, 0x4952_6f7a_fecf_06cd,
+        first.trace_digest, 0xb7a5_27f4_379c_91f0,
         "seed=7 golden digest changed; update deliberately after reviewing why"
     );
 
@@ -457,9 +461,16 @@ fn timers_and_kernel_timeouts_respect_virtual_deadlines() {
         assert!(report.is_ok(), "{protocol:?}: {}", report.failure_detail());
         assert_eq!(
             report.counters.kernel_timeouts_delivered, 1,
-            "{protocol:?}: only the uncancelled timeout may deliver ETIME"
+            "{protocol:?}: only the uncancelled timeout may deliver ETIME ({:?})",
+            report.counters
         );
-        assert!(report.virtual_time_us >= 10_000, "{protocol:?}");
+        assert!(
+            report.virtual_time_us >= 10_000,
+            "{protocol:?}: vt={} steps={} {:?}",
+            report.virtual_time_us,
+            report.steps,
+            report.counters
+        );
         assert_eq!(report.counters.cancel_requests, 1, "{protocol:?}");
     }
 }
@@ -2920,4 +2931,230 @@ fn simulated_multi_core_stuck_and_residue_are_reported() {
     );
     assert_eq!(residue.failure, Some(SimFailure::Residue));
     assert!(residue.core_snapshots[1].timer_count >= 1);
+}
+
+#[test]
+fn idle_sleep_advances_time_in_one_jump_without_burning_steps() {
+    for cores in [1usize, 2] {
+        let report = Simulator::run_scenario(SimConfig::seeded(1).with_cores(cores), |sim| {
+            sim.spawn(async {
+                rust_miniss::timer::sleep(Duration::from_secs(3600)).await;
+            });
+        });
+        assert!(report.is_ok(), "cores={cores}: {}", report.failure_detail());
+        assert!(report.virtual_time_us >= 3_600_000_000, "cores={cores}");
+        assert!(
+            report.steps <= 16,
+            "cores={cores}: an idle sleep burned {} steps",
+            report.steps
+        );
+    }
+}
+
+#[test]
+fn close_signal_does_not_cross_a_partition() {
+    for close_by_drop in [false, true] {
+        let seen = Rc::new(RefCell::new(None::<(u64, String)>));
+        let seen_out = seen.clone();
+        let report = Simulator::run_scenario(SimConfig::seeded(1), |sim| {
+            let ctx = sim.context();
+            let mut listener =
+                AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_ctx = ctx.clone();
+            sim.spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8];
+                let res = stream.read(&mut buf).await;
+                *seen_out.borrow_mut() = Some((server_ctx.now_us() / 1000, format!("{res:?}")));
+            });
+            sim.spawn(async move {
+                let stream = AsyncTcpStream::connect(addr).await.unwrap();
+                rust_miniss::timer::sleep(Duration::from_millis(10)).await;
+                ctx.set_partitioned(true);
+                rust_miniss::timer::sleep(Duration::from_millis(10)).await;
+                if close_by_drop {
+                    drop(stream);
+                } else {
+                    stream.shutdown_write().await.unwrap();
+                    std::mem::forget(stream);
+                }
+                rust_miniss::timer::sleep(Duration::from_millis(500)).await;
+                ctx.set_partitioned(false);
+            });
+        });
+        assert!(report.is_ok(), "{}", report.failure_detail());
+        let (at_ms, result) = seen
+            .borrow()
+            .clone()
+            .expect("peer read completed after the partition healed");
+        assert!(
+            at_ms >= 500,
+            "close={close_by_drop}: EOF leaked across the partition at {at_ms} ms ({result})"
+        );
+    }
+}
+
+#[test]
+fn connect_pays_the_network_latency() {
+    let faults = SimFaults {
+        network: SimNetworkFaults {
+            latency_us: (50_000, 50_000),
+            ..SimNetworkFaults::default()
+        },
+        ..SimFaults::default()
+    };
+    let elapsed = Rc::new(RefCell::new(0u64));
+    let out = elapsed.clone();
+    let report = Simulator::run_scenario(SimConfig::seeded(1).with_faults(faults), |sim| {
+        let ctx = sim.context();
+        let mut listener =
+            AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        sim.spawn(async move {
+            let _ = listener.accept().await;
+        });
+        sim.spawn(async move {
+            let start = ctx.now_us();
+            let _stream = AsyncTcpStream::connect(addr).await.unwrap();
+            *out.borrow_mut() = ctx.now_us() - start;
+        });
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert!(
+        *elapsed.borrow() >= 50_000,
+        "connect took {} us with a 50 ms one-way link",
+        *elapsed.borrow()
+    );
+}
+
+#[test]
+fn close_with_unread_data_resets_the_peer() {
+    let result = Rc::new(RefCell::new(None::<Option<i32>>));
+    let out = result.clone();
+    let report = Simulator::run_scenario(SimConfig::seeded(1), |sim| {
+        let mut listener =
+            AsyncTcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        sim.spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            rust_miniss::timer::sleep(Duration::from_millis(10)).await;
+            drop(stream);
+        });
+        sim.spawn(async move {
+            let mut stream = AsyncTcpStream::connect(addr).await.unwrap();
+            stream.write_all(b"unread").await.unwrap();
+            rust_miniss::timer::sleep(Duration::from_millis(50)).await;
+            let mut buf = [0u8; 8];
+            *out.borrow_mut() = Some(
+                stream
+                    .read(&mut buf)
+                    .await
+                    .err()
+                    .and_then(|e| e.raw_os_error()),
+            );
+        });
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert_eq!(
+        (*result.borrow()).flatten(),
+        Some(libc::ECONNRESET),
+        "peer closed with unread data: read must fail with ECONNRESET"
+    );
+}
+
+#[test]
+fn cancelled_operation_settles_before_residue_is_declared() {
+    let faults = SimFaults {
+        latency_us: (1, 50),
+        ..SimFaults::default()
+    };
+    let report = Simulator::run_scenario(SimConfig::seeded(1).with_faults(faults), |sim| {
+        sim.spawn(async {
+            let token = with_io_state(|state| {
+                state.io_backend.submit(Op::KernelTimeout {
+                    duration: Duration::from_millis(50),
+                })
+            })
+            .expect("submit");
+            let mut pending = Box::pin(IoFuture::new(token));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending));
+            // Drop the waiter (cancels the op) and finish at once: the kernel
+            // still owes the cancel its terminal completion.
+            drop(pending);
+        });
+    });
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert_eq!(report.counters.cancel_requests, 1);
+}
+
+#[test]
+fn fsync_is_the_durability_boundary_and_restart_keeps_only_synced_bytes() {
+    use rust_miniss::fs::{AsyncFile, OPEN_CREATE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_TRUNCATE};
+    let mut sim = Simulator::new(SimConfig::seeded(1));
+    sim.spawn(async {
+        let file = AsyncFile::open_at("/data", OPEN_READ_WRITE | OPEN_CREATE | OPEN_TRUNCATE)
+            .await
+            .expect("open");
+        file.write_at(0, b"v1").await.expect("write v1");
+        file.sync_all().await.expect("fsync");
+        // Overwrite without syncing: it stays in the page cache only.
+        file.write_at(0, b"v2-unsynced").await.expect("write v2");
+        let lost = AsyncFile::open_at("/lost", OPEN_READ_WRITE | OPEN_CREATE | OPEN_TRUNCATE)
+            .await
+            .expect("open lost");
+        lost.write_at(0, b"never synced").await.expect("write lost");
+    });
+    let report = sim.run();
+    assert!(report.is_ok(), "{}", report.failure_detail());
+
+    let image = sim.disk_image();
+    assert_eq!(image.get("/data"), Some(&b"v1"[..]));
+    assert_eq!(image.get("/lost"), None, "an unsynced file is not durable");
+
+    let read_back = Rc::new(RefCell::new(None::<Vec<u8>>));
+    let out = read_back.clone();
+    let mut restarted = Simulator::with_disk(SimConfig::seeded(1), image);
+    restarted.spawn(async move {
+        let file = AsyncFile::open_at("/data", OPEN_READ_ONLY)
+            .await
+            .expect("open");
+        let (n, buf) = file.read_at(0, 64).await.expect("read");
+        *out.borrow_mut() = Some(buf[..n].to_vec());
+    });
+    let report = restarted.run();
+    assert!(report.is_ok(), "{}", report.failure_detail());
+    assert_eq!(
+        read_back.borrow().as_deref(),
+        Some(&b"v1"[..]),
+        "restart must see the last fsynced bytes only"
+    );
+
+    // In-place power loss returns the live filesystem to the same boundary.
+    let mut sim = Simulator::new(SimConfig::seeded(1));
+    sim.spawn(async {
+        let file = AsyncFile::open_at("/data", OPEN_READ_WRITE | OPEN_CREATE | OPEN_TRUNCATE)
+            .await
+            .expect("open");
+        file.write_at(0, b"synced").await.expect("write");
+        file.sync_all().await.expect("fsync");
+        file.write_at(0, b"dirty-page-cache")
+            .await
+            .expect("write dirty");
+    });
+    assert!(sim.run().is_ok());
+    sim.power_loss();
+    let after = Rc::new(RefCell::new(None::<Vec<u8>>));
+    let out = after.clone();
+    sim.spawn(async move {
+        let file = AsyncFile::open_at("/data", OPEN_READ_ONLY)
+            .await
+            .expect("open");
+        let (n, buf) = file.read_at(0, 64).await.expect("read");
+        *out.borrow_mut() = Some(buf[..n].to_vec());
+    });
+    assert!(sim.run().is_ok());
+    assert_eq!(after.borrow().as_deref(), Some(&b"synced"[..]));
 }

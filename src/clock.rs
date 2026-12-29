@@ -47,6 +47,21 @@ impl VirtualClockGuard {
         let previous = VIRTUAL_NOW.with(|cell| cell.replace(Some(at)));
         Self { previous }
     }
+
+    /// Moves the installed virtual instant forward.
+    ///
+    /// The simulator's driver advances kernel time *inside* a turn (a park
+    /// delivers completions and timer wakeups and those tasks are polled
+    /// before the turn returns). The turn's clock guard must follow, or a task
+    /// woken by that park would read the pre-park time and schedule its next
+    /// deadline in the past. A no-op when no virtual clock is installed.
+    pub(crate) fn set_virtual_now(at: Instant) {
+        VIRTUAL_NOW.with(|cell| {
+            if cell.get().is_some() {
+                cell.set(Some(at));
+            }
+        });
+    }
 }
 
 impl Drop for VirtualClockGuard {

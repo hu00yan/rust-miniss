@@ -102,6 +102,11 @@ pub(crate) struct SimFs {
     inodes: BTreeMap<u64, Inode>,
     names: BTreeMap<String, u64>,
     next_inode: u64,
+    /// Bytes that reached stable storage: the value of an inode's data as of
+    /// its last successful `fsync`/`fdatasync`. Writes after the last sync
+    /// live only in `Inode::data` (the page cache), so a power loss rolls the
+    /// inode back to this snapshot and a never-synced file has none at all.
+    durable: BTreeMap<u64, Vec<u8>>,
 }
 
 impl SimFs {
@@ -127,7 +132,60 @@ impl SimFs {
             inodes,
             names,
             next_inode: ROOT_INODE + 1,
+            durable: BTreeMap::new(),
         }
+    }
+
+    /// `fsync`/`fdatasync` an inode: its current bytes become durable.
+    pub(crate) fn sync_inode(&mut self, inode: u64) -> Result<(), i32> {
+        let data = self.inodes.get(&inode).ok_or(libc::EBADF)?.data.clone();
+        self.durable.insert(inode, data);
+        Ok(())
+    }
+
+    /// The durable disk contents: every named file that was synced at least
+    /// once, with the bytes that were stable at its last sync. Unsynced
+    /// writes (and files created after the last sync) are absent — they were
+    /// only ever in the page cache and do not survive a power loss.
+    pub(crate) fn durable_image(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut image = BTreeMap::new();
+        for (path, inode) in &self.names {
+            if let Some(data) = self.durable.get(inode) {
+                image.insert(path.clone(), data.clone());
+            }
+        }
+        image
+    }
+
+    /// Power off and restart: roll every inode back to its last synced bytes
+    /// and drop the page-cache contents that never reached stable storage.
+    pub(crate) fn power_cycle(&mut self) {
+        let durable = std::mem::take(&mut self.durable);
+        for (inode, node) in self.inodes.iter_mut() {
+            node.data = durable.get(inode).cloned().unwrap_or_default();
+        }
+        self.durable = durable;
+    }
+
+    /// Build a fresh filesystem from a durable image (a restarted machine).
+    pub(crate) fn from_durable_image(image: &BTreeMap<String, Vec<u8>>) -> Result<Self, i32> {
+        let mut fs = Self::new();
+        for (path, data) in image {
+            let comps: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+            if comps.is_empty() {
+                continue;
+            }
+            let mut prefix = String::new();
+            for dir in &comps[..comps.len() - 1] {
+                prefix.push('/');
+                prefix.push_str(dir);
+                let _ = fs.mkdir("/", &prefix, 0o755, 0);
+            }
+            let spec = fs.open("/", path, libc::O_RDWR | libc::O_CREAT, 0o644, 0, 0)?;
+            fs.write(spec.inode, 0, data, false, 0)?;
+            fs.sync_inode(spec.inode)?;
+        }
+        Ok(fs)
     }
 
     fn path_key(comps: &[String]) -> String {

@@ -490,6 +490,9 @@ struct SimStream {
     read_closed: bool,
     /// The endpoint descriptor was released.
     closed: bool,
+    /// The peer sent a reset: queued data is discarded and every read fails
+    /// with `ECONNRESET` (the model's close-with-unread-data behaviour).
+    reset: bool,
     /// Pending ops waiting on this endpoint, in submission order.
     waiters: Vec<u64>,
     /// Ordered delivery horizon for TCP data addressed to this endpoint.
@@ -516,11 +519,25 @@ struct SimUdpSocket {
     closed: bool,
 }
 
+/// One ordered TCP segment on the wire: data bytes, a FIN (peer closed its
+/// write side) or a RST (peer closed with unread data / aborted).
+#[derive(Debug)]
+enum TcpSegment {
+    Data(Vec<u8>),
+    Fin,
+    Rst,
+}
+
 #[derive(Debug)]
 enum PacketKind {
     TcpData {
         stream: u32,
         bytes: Vec<u8>,
+    },
+    /// FIN/RST delivered to `stream` (the receiving endpoint).
+    TcpSignal {
+        stream: u32,
+        reset: bool,
     },
     UdpDatagram {
         socket: u32,
@@ -547,9 +564,11 @@ struct SimNetwork {
     udp_sockets: BTreeMap<u32, SimUdpSocket>,
     packets: Vec<SimPacket>,
     next_packet_seq: u64,
-    /// TCP data accepted while the network is partitioned, per destination
-    /// endpoint, released in order when the partition heals.
-    partitioned_tcp: BTreeMap<u32, VecDeque<Vec<u8>>>,
+    /// TCP segments (data, FIN, RST) accepted while the network is
+    /// partitioned, per destination endpoint, released in order when the
+    /// partition heals — a close signal cannot cross a partition any more
+    /// than data can.
+    partitioned_tcp: BTreeMap<u32, VecDeque<TcpSegment>>,
     partitioned: bool,
 }
 
@@ -890,6 +909,8 @@ enum IoAction {
 pub(crate) struct SimKernel {
     origin: Instant,
     now_us: u64,
+    /// Next production timer-wheel deadline (see `set_timer_deadline_hint`).
+    timer_deadline_hint_us: Option<u64>,
     protocol: IoProtocol,
     faults: SimFaults,
     decisions: DecisionSource,
@@ -923,6 +944,7 @@ impl SimKernel {
         Self {
             origin,
             now_us: 0,
+            timer_deadline_hint_us: None,
             protocol,
             faults,
             decisions,
@@ -945,6 +967,26 @@ impl SimKernel {
 
     pub(crate) fn now_us(&self) -> u64 {
         self.now_us
+    }
+
+    /// Durable (fsynced) filesystem contents, see [`SimFs::durable_image`].
+    pub(crate) fn durable_image(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        self.fs.durable_image()
+    }
+
+    /// Roll the whole world back to durable storage (power loss).
+    pub(crate) fn power_cycle(&mut self) {
+        self.fs.power_cycle();
+    }
+
+    /// Replace the filesystem with a durable image (a restarted machine).
+    pub(crate) fn install_durable_image(
+        &mut self,
+        image: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        if let Ok(fs) = SimFs::from_durable_image(image) {
+            self.fs = fs;
+        }
     }
 
     pub(crate) fn now_instant(&self) -> Instant {
@@ -979,6 +1021,15 @@ impl SimKernel {
         self.next_event_us().is_some()
     }
 
+    /// Hint from the simulated shard's production timer wheel: the next wheel
+    /// deadline (microseconds since origin). The wheel lives in `CpuCore`, not
+    /// in the kernel, so the single-shard loop publishes it before each turn
+    /// and `park` treats it as a wake source: an idle shard jumps straight to
+    /// its next timer instead of spinning one park-timeout step per millisecond.
+    pub(crate) fn set_timer_deadline_hint(&mut self, deadline_us: Option<u64>) {
+        self.timer_deadline_hint_us = deadline_us;
+    }
+
     fn record(&mut self, event: SimEvent) {
         self.digest = digest_event(self.digest, &event);
         self.events += 1;
@@ -1001,11 +1052,15 @@ impl SimKernel {
             .filter_map(|entry| entry.ready_at_us.or(entry.deadline_us))
             .min();
         let packet_next = self.network.packets.iter().map(|packet| packet.at_us).min();
-        match (op_next, packet_next) {
+        let kernel_next = match (op_next, packet_next) {
             (Some(op), Some(packet)) => Some(op.min(packet)),
             (Some(op), None) => Some(op),
             (None, Some(packet)) => Some(packet),
             (None, None) => None,
+        };
+        match (kernel_next, self.timer_deadline_hint_us) {
+            (Some(kernel), Some(timer)) => Some(kernel.min(timer)),
+            (kernel, timer) => kernel.or(timer),
         }
     }
 
@@ -1368,7 +1423,18 @@ impl SimKernel {
             KernOp::Connect { fd, addr } => {
                 let result = self.execute_connect(fd, addr);
                 entry.op = KernOp::Connect { fd, addr };
-                self.schedule_completion(entry, result);
+                if result.is_ok() {
+                    // A successful handshake pays the link's one-way latency,
+                    // the same delay data and control segments do. A refused
+                    // or unreachable connect fails immediately (as a local
+                    // error), so it keeps the generic op latency.
+                    let delay = self.draw_network_delay_us();
+                    let at = self.now_us.saturating_add(delay);
+                    Self::set_ready(&mut entry, at, result);
+                    self.finish(entry);
+                } else {
+                    self.schedule_completion(entry, result);
+                }
             }
             KernOp::SocketBindListener {
                 addr,
@@ -1858,11 +1924,13 @@ impl SimKernel {
                 self.create_sim_pipe()
             }
             KernOp::Fsync { fd } => {
-                let _ = self.file_desc(*fd).map_err(io_error)?;
+                let (inode, _, _) = self.file_desc(*fd).map_err(io_error)?;
+                self.fs.sync_inode(inode).map_err(io_error)?;
                 Ok(CompletionKind::Fsync)
             }
             KernOp::Fdatasync { fd } => {
-                let _ = self.file_desc(*fd).map_err(io_error)?;
+                let (inode, _, _) = self.file_desc(*fd).map_err(io_error)?;
+                self.fs.sync_inode(inode).map_err(io_error)?;
                 Ok(CompletionKind::Fdatasync)
             }
             KernOp::Fallocate {
@@ -2690,6 +2758,7 @@ impl SimKernel {
                 write_finished: false,
                 read_closed: false,
                 closed: false,
+                reset: false,
                 waiters: Vec::new(),
                 next_delivery_us: 0,
             },
@@ -2726,9 +2795,7 @@ impl SimKernel {
         };
         if shut_write {
             if let Some(peer_id) = peer {
-                if let Some(peer_state) = self.network.streams.get_mut(&peer_id) {
-                    peer_state.peer_fin = true;
-                }
+                self.schedule_tcp_signal(peer_id, false);
             }
         }
         self.pump_stream(stream);
@@ -2833,16 +2900,41 @@ impl SimKernel {
         if bytes.is_empty() {
             return;
         }
+        self.schedule_tcp_segment(target_stream, TcpSegment::Data(bytes));
+    }
+
+    /// Schedule a FIN (`reset == false`) or RST (`reset == true`) for the
+    /// destination endpoint. The signal crosses the same wire as data: it
+    /// waits out a partition and pays the link delay, so a partition hides a
+    /// close exactly as it hides bytes.
+    fn schedule_tcp_signal(&mut self, target_stream: u32, reset: bool) {
+        self.schedule_tcp_segment(
+            target_stream,
+            if reset {
+                TcpSegment::Rst
+            } else {
+                TcpSegment::Fin
+            },
+        );
+    }
+
+    fn schedule_tcp_segment(&mut self, target_stream: u32, segment: TcpSegment) {
         if self.network.partitioned {
             self.network
                 .partitioned_tcp
                 .entry(target_stream)
                 .or_default()
-                .push_back(bytes);
+                .push_back(segment);
             return;
         }
+        self.enqueue_tcp_segment(target_stream, segment);
+    }
+
+    fn enqueue_tcp_segment(&mut self, target_stream: u32, segment: TcpSegment) {
         let mut delay = self.draw_network_delay_us();
-        if self.decisions.chance_pct(self.faults.network.loss_pct) {
+        if matches!(segment, TcpSegment::Data(_))
+            && self.decisions.chance_pct(self.faults.network.loss_pct)
+        {
             delay = delay.saturating_add(self.faults.network.retransmit_us);
             self.counters.tcp_retransmits += 1;
         }
@@ -2857,14 +2949,21 @@ impl SimKernel {
         };
         let seq = self.network.next_packet_seq;
         self.network.next_packet_seq += 1;
-        self.network.packets.push(SimPacket {
-            at_us,
-            seq,
-            kind: PacketKind::TcpData {
+        let kind = match segment {
+            TcpSegment::Data(bytes) => PacketKind::TcpData {
                 stream: target_stream,
                 bytes,
             },
-        });
+            TcpSegment::Fin => PacketKind::TcpSignal {
+                stream: target_stream,
+                reset: false,
+            },
+            TcpSegment::Rst => PacketKind::TcpSignal {
+                stream: target_stream,
+                reset: true,
+            },
+        };
+        self.network.packets.push(SimPacket { at_us, seq, kind });
     }
 
     pub(crate) fn set_partitioned(&mut self, partitioned: bool) {
@@ -2876,25 +2975,9 @@ impl SimKernel {
             return;
         }
         let held = std::mem::take(&mut self.network.partitioned_tcp);
-        for (stream, chunks) in held {
-            for bytes in chunks {
-                let delay = self.draw_network_delay_us();
-                let base = self.now_us.saturating_add(delay);
-                let at_us = match self.network.streams.get_mut(&stream) {
-                    Some(state) => {
-                        let at_us = base.max(state.next_delivery_us);
-                        state.next_delivery_us = at_us;
-                        at_us
-                    }
-                    None => base,
-                };
-                let seq = self.network.next_packet_seq;
-                self.network.next_packet_seq += 1;
-                self.network.packets.push(SimPacket {
-                    at_us,
-                    seq,
-                    kind: PacketKind::TcpData { stream, bytes },
-                });
+        for (stream, segments) in held {
+            for segment in segments {
+                self.enqueue_tcp_segment(stream, segment);
             }
         }
     }
@@ -2920,6 +3003,46 @@ impl SimKernel {
 
     fn deliver_packet(&mut self, packet: SimPacket) {
         match packet.kind {
+            PacketKind::TcpSignal { stream, reset } => {
+                if self.network.partitioned {
+                    let segment = if reset {
+                        TcpSegment::Rst
+                    } else {
+                        TcpSegment::Fin
+                    };
+                    self.network
+                        .partitioned_tcp
+                        .entry(stream)
+                        .or_default()
+                        .push_back(segment);
+                    return;
+                }
+                if reset {
+                    if let Some(state) = self.network.streams.get_mut(&stream) {
+                        state.reset = true;
+                        state.peer_fin = true;
+                        state.recv_buf.clear();
+                        state.in_flight = 0;
+                    }
+                    self.record(SimEvent::NetworkPacket {
+                        at_us: self.now_us,
+                        kind: "rst",
+                        bytes: 0,
+                        status: 1,
+                    });
+                } else {
+                    if let Some(state) = self.network.streams.get_mut(&stream) {
+                        state.peer_fin = true;
+                    }
+                    self.record(SimEvent::NetworkPacket {
+                        at_us: self.now_us,
+                        kind: "fin",
+                        bytes: 0,
+                        status: 1,
+                    });
+                }
+                self.pump_stream(stream);
+            }
             PacketKind::TcpData { stream, bytes } => {
                 let bytes_len = bytes.len() as u64;
                 if self.network.partitioned {
@@ -2927,7 +3050,7 @@ impl SimKernel {
                         .partitioned_tcp
                         .entry(stream)
                         .or_default()
-                        .push_back(bytes);
+                        .push_back(TcpSegment::Data(bytes));
                     return;
                 }
                 let delivered = match self.network.streams.get_mut(&stream) {
@@ -2995,7 +3118,7 @@ impl SimKernel {
     }
 
     fn close_stream_endpoint(&mut self, stream_id: u32) {
-        let peer = match self.network.streams.get_mut(&stream_id) {
+        let (peer, unread) = match self.network.streams.get_mut(&stream_id) {
             Some(state) => {
                 if state.closed {
                     return;
@@ -3003,14 +3126,14 @@ impl SimKernel {
                 state.closed = true;
                 state.read_closed = true;
                 state.write_finished = true;
-                state.peer
+                (state.peer, !state.recv_buf.is_empty())
             }
             None => return,
         };
         if let Some(peer_id) = peer {
-            if let Some(peer_state) = self.network.streams.get_mut(&peer_id) {
-                peer_state.peer_fin = true;
-            }
+            // Closing with unread data in the receive queue aborts the
+            // connection (RST); an empty queue sends an orderly FIN.
+            self.schedule_tcp_signal(peer_id, unread);
         }
         self.pump_stream(stream_id);
         if let Some(peer_id) = peer {
@@ -3157,6 +3280,9 @@ impl SimKernel {
                     if !stream.connected {
                         return Some((token_id, IoAction::Err(libc::ENOTCONN)));
                     }
+                    if stream.reset {
+                        return Some((token_id, IoAction::Err(libc::ECONNRESET)));
+                    }
                     if !stream.recv_buf.is_empty() {
                         return Some((
                             token_id,
@@ -3180,6 +3306,9 @@ impl SimKernel {
                     if !stream.connected {
                         return Some((token_id, IoAction::Err(libc::ENOTCONN)));
                     }
+                    if stream.reset {
+                        return Some((token_id, IoAction::Err(libc::ECONNRESET)));
+                    }
                     if stream.write_finished || stream.closed {
                         return Some((token_id, IoAction::Err(libc::EPIPE)));
                     }
@@ -3200,7 +3329,8 @@ impl SimKernel {
                 }
                 KernOp::PollAdd { events, .. } => {
                     let readable = stream.connected
-                        && (!stream.recv_buf.is_empty()
+                        && (stream.reset
+                            || !stream.recv_buf.is_empty()
                             || stream.read_closed
                             || (stream.peer_fin && stream.in_flight == 0));
                     let writable = stream.connected
@@ -3770,6 +3900,7 @@ impl SimKernel {
                 write_finished: false,
                 read_closed: false,
                 closed: false,
+                reset: false,
                 waiters: Vec::new(),
                 next_delivery_us: 0,
             },
@@ -3982,9 +4113,15 @@ impl SimKernel {
     pub(crate) fn park(&mut self, timeout: Duration) -> usize {
         self.counters.parks += 1;
         let timeout_us = timeout.as_micros().min(u128::from(u64::MAX)) as u64;
+        let deadline = self.now_us.saturating_add(timeout_us);
+        // An idle loop that would only spin through empty `timeout`-sized
+        // turns jumping toward the next wake source is fast-forwarded to that
+        // source in one park; intermediate turns observe nothing, so no
+        // decision or event is skipped. With no scheduled wake source the
+        // park still advances by the timeout.
         let target = match self.next_event_us() {
-            Some(next) => next.min(self.now_us.saturating_add(timeout_us)),
-            None => self.now_us.saturating_add(timeout_us),
+            Some(next) => next.max(self.now_us),
+            None => deadline,
         };
         if target > self.now_us {
             self.now_us = target;
@@ -4128,7 +4265,15 @@ impl SimKernel {
                 .network
                 .partitioned_tcp
                 .get(stream_id)
-                .map(|chunks| chunks.iter().map(Vec::len).sum())
+                .map(|segments| {
+                    segments
+                        .iter()
+                        .map(|segment| match segment {
+                            TcpSegment::Data(bytes) => bytes.len(),
+                            TcpSegment::Fin | TcpSegment::Rst => 0,
+                        })
+                        .sum()
+                })
                 .unwrap_or(0);
             if scheduled + held != stream.in_flight {
                 return Err("stream_inflight_mismatch");
@@ -4143,7 +4288,7 @@ impl SimKernel {
         }
         for packet in &self.network.packets {
             match &packet.kind {
-                PacketKind::TcpData { stream, .. } => {
+                PacketKind::TcpData { stream, .. } | PacketKind::TcpSignal { stream, .. } => {
                     if !self.network.streams.contains_key(stream) {
                         return Err("packet_stream_dangling");
                     }
@@ -4374,8 +4519,8 @@ impl IoProvider for SimIoProvider {
                     // which is the exclusive access `push_owner_completion`
                     // requires.
                     unsafe { state.push_owner_completion(task_id, token, result) };
-                    // SAFETY: same live shard-local token on the owner thread.
-                    let _ = unsafe { state.take_waker(token) };
+                    // The token's waker stays in its slot: a poll that does not
+                    // consume the completion parks it and needs the waker.
                 } else if let Some(waker) =
                     // SAFETY: `token` is live on this shard with no pending
                     // task, so the slot can hold the result for a later poll.
@@ -4418,12 +4563,16 @@ impl crate::io::EventLoopDriver for SimDriver {
     fn park(&mut self, timeout: Duration) -> usize {
         self.park_count += 1;
         let mut kernel = self.shared.kernel.borrow_mut();
-        if self.advance_time {
+        let ready = if self.advance_time {
             kernel.park(timeout)
         } else {
             kernel.process_due();
             kernel.ready_count_for(self.core_id)
-        }
+        };
+        // Park may have moved virtual time and woken tasks that this turn will
+        // poll; keep the turn's virtual clock on the same timeline.
+        crate::clock::VirtualClockGuard::set_virtual_now(kernel.now_instant());
+        ready
     }
 
     fn flush(&mut self) {
